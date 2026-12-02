@@ -76,7 +76,7 @@ try {
 
   // 2. WASM 빌드
   console.log('\n📦 2. WASM 빌드 중...')
-  runCommand('cargo build --target wasm32-unknown-unknown --release', { cwd: lz4Dir })
+  runCommand('cargo build --locked --target wasm32-unknown-unknown --release', { cwd: lz4Dir })
   
   if (!existsSync(wasmOutputPath)) {
     throw new Error(`WASM 파일이 생성되지 않았습니다: ${wasmOutputPath}`)
@@ -110,7 +110,7 @@ try {
   console.log(`   ✓ ${jsOutputPath} (non-SIMD)`)
   // 4-2. SIMD WASM 빌드
   console.log('\n📦 4-2. SIMD WASM 빌드 중...')
-  runCommand('cargo build --target wasm32-unknown-unknown --release', { 
+  runCommand('cargo build --locked --target wasm32-unknown-unknown --release', {
     cwd: lz4Dir,
     env: { ...process.env, RUSTFLAGS: '-C target-feature=+simd128' }
   })
@@ -133,14 +133,9 @@ try {
   console.log('\n🧹 5. 빌드 아티팩트 정리 중...')
   
   const targetDir = resolve(lz4Dir, 'target')
-  const lockFile = resolve(lz4Dir, 'Cargo.lock')
   if (existsSync(targetDir)) {
     rmSync(targetDir, { recursive: true })
     console.log('   ✓ target/ 디렉토리 삭제 완료')
-  }
-  if (existsSync(lockFile)) {
-    rmSync(lockFile)
-    console.log('   ✓ Cargo.lock 삭제 완료')
   }
 
   // 6. 결과 보고

@@ -1,6 +1,6 @@
 {
   "name": "jserial",
-  "version": "0.2.6",
+  "version": "0.2.7-dev.1",
   "main": "lib/jserial.js",
   "exports": {
     ".": "./lib/jserial.js",

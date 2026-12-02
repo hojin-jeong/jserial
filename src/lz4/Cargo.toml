@@ -8,7 +8,7 @@ name = "lz4"
 crate-type = ["cdylib"]
 
 [dependencies]
-lz4_flex = { version = "0.11", default-features = false, features = ["checked-decode"] }
+lz4_flex = { version = "=0.14.2", default-features = false, features = ["checked-decode", "safe-decode", "safe-encode", "alloc"] }
 talc = { version = "5", features = ["disable-realloc-in-place"] }
 
 [profile.release]
