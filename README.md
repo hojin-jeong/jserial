@@ -260,3 +260,7 @@ frame.destroy();
 | `frame.flush()` | Force compress and send buffered messages (Promise) |
 | `frame.destroy()` | Release WASM buffers and stream resources |
 | `frame.unwrap()` | Return underlying Node.js stream |
+
+### 선택적 Zstd API
+
+`require('jserial/zstd').encodePackedParts(parts)`는 MessagePack으로 이미 직렬화한 `Uint8Array` 조각들을 하나의 기존 JSerial 호환 프레임으로 구성하고, Zstd로 한 번 압축합니다. 반환값은 독립적인 `Uint8Array`이며, 압축 효과가 충분하지 않거나 범위를 벗어나면 `undefined`를 반환합니다. 이 경우 기존 직렬화 경로로 처리합니다. 기존 `serialize()` 및 `deserialize()`의 형식은 변경되지 않습니다. 이 API에서 반환하는 외부 Zstd 프레임은 먼저 Zstd 해제 후 기존 JSerial `deserialize()`에 전달합니다.

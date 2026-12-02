@@ -4,7 +4,8 @@
   "main": "lib/jserial.js",
   "exports": {
     ".": "./lib/jserial.js",
-    "./lz4": "./lib/lz4.js"
+    "./lz4": "./lib/lz4.js",
+    "./zstd": "./lib/zstd.js"
   },
   "files": [
     "lib",
@@ -22,7 +23,8 @@
   },
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
-    "test": "node tests/lz4-buffer-bound.test.js"
+    "test": "node tests/lz4-buffer-bound.test.js",
+    "build:zstd": "node scripts/build-zstd.mjs"
   },
   "keywords": [
     "json",
