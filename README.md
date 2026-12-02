@@ -9,7 +9,7 @@
 
 > [msgpackr](https://github.com/kriszyp/msgpackr) — MessagePack serialization  
 > [lz4_flex](https://github.com/PSeitz/lz4_flex) (Rust → WASM) — LZ4 compression  
-> *WASM memory layout inspired by [@evan/wasm](https://github.com/nicolo-ribaudo/evan-wasm)*
+> *WASM memory layout inspired by [@evan/wasm](https://github.com/evanwashere/wasm)*
 
 # Quick Start
 
