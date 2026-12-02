@@ -23,7 +23,7 @@
   },
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
-    "test": "node tests/lz4-buffer-bound.test.js",
+    "test": "node tests/lz4-buffer-bound.test.js && node tests/direct-pack.test.js",
     "build:zstd": "node scripts/build-zstd.mjs"
   },
   "keywords": [
