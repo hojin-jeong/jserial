@@ -22,8 +22,8 @@
     "lib": "lib"
   },
   "scripts": {
-    "build:wasm": "node scripts/build-wasm.mjs",
-    "test": "node tests/lz4-buffer-bound.test.js && node tests/direct-pack.test.js && node tests/stream.test.js && node tests/zstd-parts.test.js",
+    "build:core": "node scripts/build-core.mjs",
+    "test": "node tests/lz4-buffer-bound.test.js && node tests/direct-pack.test.js && node tests/stream.test.js && node tests/zstd-parts.test.js && node tests/robustness.test.js",
     "build:zstd": "node scripts/build-zstd.mjs"
   },
   "keywords": [
@@ -47,7 +47,7 @@
     "url": "https://github.com/hojin-jeong/jserial.git"
   },
   "engines": {
-    "node": ">=16"
+    "node": ">=20"
   },
   "dependencies": {
     "msgpackr": "2.1.4"
