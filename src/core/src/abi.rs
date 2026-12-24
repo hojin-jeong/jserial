@@ -1,0 +1,481 @@
+//! C ABI exported by the single WASM module (also callable from native tests).
+//!
+//! # Tape ABI
+//!
+//! A value is a forest in four lanes owned by the WASM instance:
+//! * words: `u32` lane; `word = payload << 4 | tag` (4-bit tag, 28-bit payload).
+//! * f64: `f64` lane (numbers that do not fit INT, DATE milliseconds).
+//! * utf8: concatenated UTF-8 bytes for STR.
+//! * bytes: binary / BigInt / typed-array data.
+//!
+//! Tags and preorder children:
+//! * 0 NULL
+//! * 1 FALSE
+//! * 2 TRUE
+//! * 3 UNDEF
+//! * 4 INT: signed 28-bit value in payload (`(word as i32) >> 4`)
+//! * 5 F64: consumes one f64
+//! * 6 STR: payload is UTF-16 code units; consumes UTF-8 bytes from `utf8`
+//! * 7 ARR: payload is element count; followed by that many nodes
+//! * 8 OBJ: payload is shape id (`js_shape`/`js_shape_keys`); followed by
+//!   `keys.len()` value nodes in shape key order
+//! * 9 BIN: payload is byte length; consumes bytes from `bytes`
+//! * 10 DATE: consumes one f64 (milliseconds since epoch, NaN = invalid Date)
+//! * 11 BIGINT: payload is byte length of minimal big-endian two's-complement
+//!   bytes; consumes bytes from `bytes` (at least one byte)
+//! * 12 SET: payload is element count; followed by that many value nodes
+//! * 13 TYPED: payload is msgpackr typed-array code (0..10,16,17); followed by
+//!   one raw, untagged `u32` byte-length word; consumes bytes from `bytes`
+//! * 14 MAP: payload is pair count; followed by `2 * count` nodes key,value
+//! * 15 EXT: payload is extension type; followed by exactly one value node
+//!   (Set/Error/RegExp/custom extension payload; write extensions encode as
+//!   `d4 type 00` + packed child value)
+//!
+//! Counts above 0x0fffffff are rejected, never wrapped.
+//!
+//! # Instance state and functions
+//!
+//! One WASM instance owns one `Codec` (shape cache, dictionary state,
+//! sequential structures, block buffers). JS creates one instance per
+//! JsonSerializer and per BlockFrameStream; Go/Rust create one per codec.
+//!
+//! All status returns put an error code in the low bits (0 = success); the
+//! high bit `FLAG_SHAPES_OVER` (0x80000000) may be set on a successful call
+//! when the shape cache crossed its limit. After consuming the tape/result,
+//! the host clears its shape/constructor caches and calls `js_shapes_clear`.
+//!
+//! Memory:
+//! * `js_alloc(size) -> ptr`, `js_free(ptr, size)`; `walloc`/`wfree` are the
+//!   same 8-byte-aligned allocator retained for `jserial/lz4`.
+//! * `js_tape_prepare(w,f,s,b)` clears all lanes and reserves capacity.
+//! * `js_tape_commit(w,f,s,b,ascii)` sets lane lengths and the ASCII hint.
+//! * `js_sync(out_ptr)` writes 18 u32s (72 bytes):
+//!   `[0..3]` words ptr,len,cap; `[3..6]` f64 ptr,len,cap;
+//!   `[6..9]` utf8 ptr,len,cap; `[9..12]` bytes ptr,len,cap;
+//!   `[12]` out ptr, `[13]` out len; `[14]` json ptr, `[15]` json len;
+//!   `[16]` aux ptr, `[17]` aux len. Pointers are byte offsets into linear
+//!   memory; lane len/cap are elements for words/f64 and bytes for utf8/bytes.
+//!   Call after every call that can allocate or change results; memory growth
+//!   detaches JS ArrayBuffers, so hosts must re-read pointers from memory.
+//! * `js_shapes_clear()` drops the shape cache (live sequential/dictionary
+//!   structures keep their key copies and re-intern cached ids lazily).
+//! * `js_shapes_over() -> 0|1`, `js_subtype() -> u32`.
+//!
+//! Shapes:
+//! * `js_shape(ptr, len) -> id`: JSON UTF-8 array of key strings; returns
+//!   `0xffffffff` on error.
+//! * `js_shape_keys(id) -> len`: writes JSON key array to `aux`; returns
+//!   `0xffffffff` if the id is not in the cache.
+//!
+//! Values:
+//! * `js_encode() -> status`: tape -> jserial frame in `out` (normal records).
+//! * `js_decode(ptr, len) -> status`: jserial frame -> tape.
+//! * `js_encode_json(ptr, len) -> status`: JSON text -> jserial frame in `out`.
+//! * `js_decode_json(ptr, len) -> status`: jserial frame -> JSON text in `json`;
+//!   JS-only types return E_UNSUPPORTED and `js_subtype()`:
+//!   `0..17` typed-array code, `0x100 | ext_type` for other extensions
+//!   (0x178 RegExp, 0x165 Error, 0x100 | custom type).
+//!   JSON conventions: Date -> ISO string or null, BigInt -> integer literal,
+//!   Set -> array, binary/Uint8Array(code 1) -> base64 string, undefined
+//!   dropped in objects / null in arrays/root, non-finite numbers -> null.
+//! * `js_dict_encode() -> status`, `js_dict_changed()`, `js_dict_save() -> status`
+//!   (shared structures frame in `out`), `js_dict_load(ptr, len) -> status`,
+//!   `js_dict_decode(ptr, len) -> status` (may return E_NEED_SHARED; host loads
+//!   structures and retries once).
+//! * `js_seq_pack() -> status` (sequential encode appended to pending block;
+//!   `js_seq_pending() -> len`), `js_seq_flush() -> status` (raw block frame
+//!   `[u32 LE decompressed][u32 LE compressed][LZ4]` in `out`),
+//!   `js_block_feed(ptr, len) -> status`, and `js_block_next() -> result`:
+//!   0 = need more input, 1 = one value decoded into tape, `0x100 | error` =
+//!   decode error (FLAG_SHAPES_OVER may be OR'd with 1).
+
+use crate::decode::DecodeMode;
+use crate::encode::EncodeMode;
+use crate::error::*;
+use crate::tape::Codec;
+
+static mut CODEC: Option<Codec> = None;
+
+#[inline]
+fn codec() -> &'static mut Codec {
+    unsafe {
+        let p = std::ptr::addr_of_mut!(CODEC);
+        if (*p).is_none() {
+            *p = Some(Codec::default());
+        }
+        (*p).as_mut().unwrap_unchecked()
+    }
+}
+
+const ALIGN: usize = 8;
+
+fn layout_for(size: usize) -> Option<std::alloc::Layout> {
+    std::alloc::Layout::from_size_align(size.max(1), ALIGN).ok()
+}
+
+#[no_mangle]
+pub extern "C" fn walloc(size: usize) -> *mut u8 {
+    if size == 0 {
+        return std::ptr::null_mut();
+    }
+    match layout_for(size) {
+        Some(layout) => unsafe { std::alloc::alloc(layout) },
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wfree(ptr: *mut u8, size: usize) {
+    if ptr.is_null() || size == 0 {
+        return;
+    }
+    if let Some(layout) = layout_for(size) {
+        unsafe { std::alloc::dealloc(ptr, layout) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_alloc(size: usize) -> *mut u8 {
+    walloc(size)
+}
+
+#[no_mangle]
+pub extern "C" fn js_free(ptr: *mut u8, size: usize) {
+    wfree(ptr, size)
+}
+
+fn finish(res: R<()>) -> u32 {
+    match res {
+        Ok(()) => {
+            let c = codec();
+            c.shapes.mark_over();
+            if c.shapes.over {
+                FLAG_SHAPES_OVER
+            } else {
+                0
+            }
+        }
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_tape_prepare(w_len: u32, f_len: u32, s_len: u32, b_len: u32) -> u32 {
+    let c = codec();
+    c.w.clear();
+    c.f.clear();
+    c.s.clear();
+    c.b.clear();
+    c.ascii = true;
+    if c.w.try_reserve(w_len as usize).is_err()
+        || c.f.try_reserve(f_len as usize).is_err()
+        || c.s.try_reserve(s_len as usize).is_err()
+        || c.b.try_reserve(b_len as usize).is_err()
+    {
+        return E_ALLOC;
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn js_tape_commit(
+    w_len: u32,
+    f_len: u32,
+    s_len: u32,
+    b_len: u32,
+    ascii: u32,
+) -> u32 {
+    let c = codec();
+    if w_len as usize > c.w.capacity()
+        || f_len as usize > c.f.capacity()
+        || s_len as usize > c.s.capacity()
+        || b_len as usize > c.b.capacity()
+    {
+        return E_TAPE;
+    }
+    unsafe {
+        c.w.set_len(w_len as usize);
+        c.f.set_len(f_len as usize);
+        c.s.set_len(s_len as usize);
+        c.b.set_len(b_len as usize);
+    }
+    c.ascii = ascii != 0;
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn js_sync(out_ptr: *mut u32) {
+    if out_ptr.is_null() {
+        return;
+    }
+    let c = codec();
+    let out_frame_ptr = if c.out_len > 0 {
+        unsafe { c.out.as_ptr().add(c.out_start) }
+    } else {
+        c.out.as_ptr()
+    };
+    let vals: [u32; 18] = [
+        c.w.as_ptr() as u32,
+        c.w.len() as u32,
+        c.w.capacity() as u32,
+        c.f.as_ptr() as u32,
+        c.f.len() as u32,
+        c.f.capacity() as u32,
+        c.s.as_ptr() as u32,
+        c.s.len() as u32,
+        c.s.capacity() as u32,
+        c.b.as_ptr() as u32,
+        c.b.len() as u32,
+        c.b.capacity() as u32,
+        out_frame_ptr as u32,
+        c.out_len as u32,
+        c.json.as_ptr() as u32,
+        c.json.len() as u32,
+        c.aux.as_ptr() as u32,
+        c.aux.len() as u32,
+    ];
+    unsafe {
+        for (i, v) in vals.iter().enumerate() {
+            *out_ptr.add(i) = *v;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_shapes_clear() -> u32 {
+    codec().clear_shapes();
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn js_shapes_over() -> u32 {
+    codec().shapes.over as u32
+}
+
+#[no_mangle]
+pub extern "C" fn js_subtype() -> u32 {
+    codec().subtype
+}
+
+#[no_mangle]
+pub extern "C" fn js_shape(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() && len > 0 {
+        return u32::MAX;
+    }
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    let keys: Vec<String> = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(_) => return u32::MAX,
+    };
+    let c = codec();
+    match c.shapes.intern_keys(&keys) {
+        Ok(id) => id,
+        Err(_) => u32::MAX,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_shape_keys(id: u32) -> u32 {
+    let c = codec();
+    let keys = match c.shapes.shapes.get(id as usize) {
+        Some(sh) => &sh.keys,
+        None => return u32::MAX,
+    };
+    match serde_json::to_vec(keys) {
+        Ok(v) => {
+            c.aux = v;
+            c.aux.len() as u32
+        }
+        Err(_) => u32::MAX,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_encode() -> u32 {
+    let c = codec();
+    c.out_len = 0;
+    c.json.clear();
+    finish(c.encode_frame(EncodeMode::Normal).map(|_| ()))
+}
+
+#[no_mangle]
+pub extern "C" fn js_encode_with_dict() -> u32 {
+    let c = codec();
+    c.out_len = 0;
+    c.json.clear();
+    let res = c.encode_frame(EncodeMode::Dict).map(|changed| {
+        c.dict_changed = changed;
+    });
+    finish(res)
+}
+
+#[no_mangle]
+pub extern "C" fn js_dict_changed() -> u32 {
+    codec().dict_changed as u32
+}
+
+#[no_mangle]
+pub extern "C" fn js_dict_save() -> u32 {
+    let c = codec();
+    c.out_len = 0;
+    c.json.clear();
+    match c.dict_save_frame() {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_dict_load(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() && len > 0 {
+        return E_HEADER;
+    }
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    let c = codec();
+    c.out_len = 0;
+    c.json.clear();
+    match c.dict_load_frame(bytes) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_seq_pack() -> u32 {
+    let c = codec();
+    c.out_len = 0;
+    c.json.clear();
+    finish(c.seq_pack(EncodeMode::Sequential).map(|_| ()))
+}
+
+#[no_mangle]
+pub extern "C" fn js_seq_pending() -> u32 {
+    let len = codec().block.len();
+    if len > u32::MAX as usize {
+        u32::MAX
+    } else {
+        len as u32
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_seq_flush() -> u32 {
+    let c = codec();
+    c.json.clear();
+    match c.seq_flush() {
+        Ok(()) => 0,
+        Err(e) => {
+            c.out_len = 0;
+            e
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_feed(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() && len > 0 {
+        return E_EOF;
+    }
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    match codec().block_feed(bytes) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_next() -> u32 {
+    let c = codec();
+    c.json.clear();
+    c.out_len = 0;
+    if c.shapes.over {
+        c.clear_shapes();
+    }
+    match c.block_next() {
+        Ok(0) => 0,
+        Ok(_) => {
+            c.shapes.mark_over();
+            if c.shapes.over {
+                1 | FLAG_SHAPES_OVER
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            if e & 0x4000_0000 != 0 {
+                0x100 | (e & 0x00ff_ffff)
+            } else {
+                0x100 | e
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_decode(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() || len < 2 {
+        return E_HEADER;
+    }
+    let frame = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let c = codec();
+    c.out_len = 0;
+    c.json.clear();
+    finish(c.decode_frame(frame, DecodeMode::Normal))
+}
+
+#[no_mangle]
+pub extern "C" fn js_decode_with_dict(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() || len < 2 {
+        return E_HEADER;
+    }
+    let frame = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let c = codec();
+    c.out_len = 0;
+    c.json.clear();
+    finish(c.decode_frame(frame, DecodeMode::Dict))
+}
+
+#[no_mangle]
+pub extern "C" fn js_encode_json(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() && len > 0 {
+        return E_JSON;
+    }
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    let c = codec();
+    c.out_len = 0;
+    c.json.clear();
+    match c.encode_json_frame(bytes) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_decode_json(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() || len < 2 {
+        return E_HEADER;
+    }
+    let frame = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let c = codec();
+    c.out_len = 0;
+    match c.decode_json_frame(frame) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}

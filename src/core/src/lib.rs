@@ -1,0 +1,341 @@
+//! jserial core: msgpack, record structures, LZ4 framing, sequential blocks,
+//! dictionary state and tape<->JSON conversion.
+//!
+//! The pure Rust API in this module is used by the native Rust binding; the
+//! C ABI exports in `abi` are shared by the JS and Go hosts.
+
+pub mod abi;
+pub mod bigint;
+pub mod date;
+pub mod decode;
+pub mod encode;
+pub mod error;
+pub mod json;
+pub mod lz4;
+pub mod shape;
+pub mod tape;
+pub mod util;
+
+pub use decode::{decode_frame_to_tape, decode_one_from_mp, DecodeMode};
+pub use encode::{encode_tape, EncodeMode};
+pub use error::*;
+pub use tape::{Codec, DictState};
+
+use crate::tape::{payload, SlotKeys, ARR, STR, T_MASK};
+use crate::util::{hdr, put_str, str_end};
+
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static ALLOC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
+
+/// Result of `block_next`: no complete value yet, one value decoded, or an error.
+pub const BLOCK_NEED_MORE: u32 = 0;
+pub const BLOCK_VALUE: u32 = 1;
+
+impl Codec {
+    fn ensure_out_len(&mut self, need: usize) -> R<()> {
+        if self.out.len() < need {
+            let add = need - self.out.len();
+            if self.out.try_reserve(add).is_err() {
+                return Err(E_ALLOC);
+            }
+            self.out.resize(need, 0);
+        }
+        Ok(())
+    }
+
+    /// Compress `self.mp` into a jserial frame in `self.out` (`out_start`, `out_len`).
+    pub fn compress_mp_frame(&mut self) -> R<()> {
+        let src_len = self.mp.len();
+        if src_len == 0 {
+            return Err(E_LZ4);
+        }
+        let bound = 10usize
+            .checked_add(lz4_flex::block::get_maximum_output_size(src_len))
+            .ok_or(E_LZ4)?;
+        self.ensure_out_len(bound)?;
+        let (start, total) = lz4::compress_frame_into(&self.mp, &mut self.out)?;
+        self.out_start = start;
+        self.out_len = total;
+        Ok(())
+    }
+
+    /// Encode the current tape lanes into a jserial frame in `self.out`.
+    /// Returns whether dictionary encoding added shared structures.
+    pub fn encode_frame(&mut self, mode: EncodeMode) -> R<bool> {
+        let changed = encode_tape(self, mode)?;
+        match self.compress_mp_frame() {
+            Ok(()) => Ok(changed),
+            Err(e) => {
+                self.out_len = 0;
+                Err(e)
+            }
+        }
+    }
+
+    /// Decode a jserial frame into the tape lanes.
+    pub fn decode_frame(&mut self, frame: &[u8], mode: DecodeMode) -> R<()> {
+        decode_frame_to_tape(self, frame, mode)
+    }
+
+    /// Encode a JSON text value directly into a jserial frame in `self.out`.
+    pub fn encode_json_frame(&mut self, json: &[u8]) -> R<bool> {
+        let res = json::json_in(self, json).and_then(|()| {
+            let changed = encode_tape(self, EncodeMode::Normal)?;
+            self.compress_mp_frame()?;
+            Ok(changed)
+        });
+        if res.is_err() {
+            self.out_len = 0;
+        }
+        self.clear_shapes();
+        res
+    }
+
+    /// Decode a jserial frame and convert its value to JSON text in `self.json`.
+    pub fn decode_json_frame(&mut self, frame: &[u8]) -> R<()> {
+        self.subtype = 0;
+        let res = decode_frame_to_tape(self, frame, DecodeMode::Normal)
+            .and_then(|()| json::json_out(self));
+        self.clear_shapes();
+        if res.is_err() {
+            self.json.clear();
+        }
+        res
+    }
+
+    /// Build the dictionary shared-structures frame in `self.out`.
+    pub fn dict_save_frame(&mut self) -> R<()> {
+        let mp = &mut self.mp;
+        mp.clear();
+        hdr(mp, self.dict.shared.len(), 0x90, 16, 0, 0xdc);
+        for slot in &self.dict.shared {
+            mp.extend_from_slice(&slot.enc);
+        }
+        self.compress_mp_frame()
+    }
+
+    /// Load shared structures from a dictionary structures frame.
+    /// The frame is the same jserial frame format; its value is an array of
+    /// key arrays. Bundled strings from 0.1.x files decode through the normal
+    /// tape decoder.
+    pub fn dict_load_frame(&mut self, frame: &[u8]) -> R<()> {
+        decode_frame_to_tape(self, frame, DecodeMode::Normal)?;
+        let w = &self.w;
+        let s = &self.s;
+        let mut wi = 0usize;
+        let mut si = 0usize;
+        let total = w.get(wi).copied().ok_or(E_DICT)?;
+        if total & T_MASK != ARR {
+            return Err(E_DICT);
+        }
+        wi += 1;
+        let n = payload(total);
+        if n > 32 {
+            return Err(E_DICT);
+        }
+        let mut slots: Vec<SlotKeys> = Vec::new();
+        if slots.try_reserve(n).is_err() {
+            return Err(E_ALLOC);
+        }
+        let mut by_enc = std::collections::HashMap::new();
+        if by_enc.try_reserve(n).is_err() {
+            return Err(E_ALLOC);
+        }
+        for idx in 0..n {
+            let wa = *w.get(wi).ok_or(E_DICT)?;
+            if wa & T_MASK != ARR {
+                return Err(E_DICT);
+            }
+            wi += 1;
+            let k = payload(wa);
+            let mut keys: Vec<String> = Vec::new();
+            if keys.try_reserve(k).is_err() {
+                return Err(E_ALLOC);
+            }
+            let mut enc = Vec::new();
+            hdr(&mut enc, k, 0x90, 16, 0, 0xdc);
+            for _ in 0..k {
+                let ws = *w.get(wi).ok_or(E_DICT)?;
+                if ws & T_MASK != STR {
+                    return Err(E_DICT);
+                }
+                wi += 1;
+                let units = payload(ws);
+                let end = str_end(s, si, units).ok_or(E_DICT)?;
+                let key = std::str::from_utf8(&s[si..end]).map_err(|_| E_UTF8)?;
+                put_str(&mut enc, key.as_bytes());
+                keys.push(key.to_string());
+                si = end;
+            }
+            by_enc.insert(enc.clone(), idx);
+            slots.push(SlotKeys {
+                keys,
+                enc,
+                cached: None,
+            });
+        }
+        if wi != w.len() || si != s.len() || !self.f.is_empty() || !self.b.is_empty() {
+            return Err(E_DICT);
+        }
+        self.dict.shared = slots;
+        self.dict.by_enc = by_enc;
+        self.dict.loaded = true;
+        self.dict_changed = false;
+        self.clear_tape();
+        Ok(())
+    }
+
+    /// Encode tape in sequential mode and append the msgpack bytes to the
+    /// pending block buffer. Returns the pending byte count.
+    pub fn seq_pack(&mut self, mode: EncodeMode) -> R<usize> {
+        encode_tape(self, mode)?;
+        if self.block.try_reserve(self.mp.len()).is_err() {
+            return Err(E_ALLOC);
+        }
+        self.block.extend_from_slice(&self.mp);
+        Ok(self.block.len())
+    }
+
+    /// Compress the pending block into `self.out` as
+    /// `[u32 LE decompressed][u32 LE compressed][raw LZ4]` and clear pending.
+    pub fn seq_flush(&mut self) -> R<()> {
+        let len = self.block.len();
+        if len == 0 {
+            self.out_start = 0;
+            self.out_len = 0;
+            return Ok(());
+        }
+        if len > u32::MAX as usize {
+            return Err(E_LZ4);
+        }
+        let comp_bound = lz4_flex::block::get_maximum_output_size(len);
+        let need = 8usize.checked_add(comp_bound).ok_or(E_LZ4)?;
+        self.ensure_out_len(need)?;
+        // Compress directly after the 8-byte block header.
+        let written =
+            lz4_flex::compress_into(&self.block, &mut self.out[8..]).map_err(|_| E_LZ4)?;
+        if written > u32::MAX as usize {
+            return Err(E_LZ4);
+        }
+        self.out[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        self.out[4..8].copy_from_slice(&(written as u32).to_le_bytes());
+        self.out_start = 0;
+        self.out_len = 8 + written;
+        self.block.clear();
+        Ok(())
+    }
+
+    /// Append incoming BlockFrameStream bytes.
+    pub fn block_feed(&mut self, chunk: &[u8]) -> R<()> {
+        if self.recv.try_reserve(chunk.len()).is_err() {
+            return Err(E_ALLOC);
+        }
+        self.recv.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn compact_recv(&mut self) {
+        if self.recv_pos == 0 {
+            return;
+        }
+        if self.recv_pos >= self.recv.len() {
+            self.recv.clear();
+            self.recv_pos = 0;
+        } else if self.recv_pos >= 65536 || self.recv_pos * 2 >= self.recv.len() {
+            let rest = self.recv.len() - self.recv_pos;
+            self.recv.copy_within(self.recv_pos.., 0);
+            self.recv.truncate(rest);
+            self.recv_pos = 0;
+        }
+    }
+
+    /// Decode the next value from buffered BlockFrameStream data.
+    /// Returns `BLOCK_VALUE` after decoding one value into the tape lanes,
+    /// `BLOCK_NEED_MORE` when more bytes are required, or an error status.
+    pub fn block_next(&mut self) -> R<u32> {
+        loop {
+            if self.block_pos < self.block_mp.len() {
+                let start = self.block_pos;
+                let mp = std::mem::take(&mut self.block_mp);
+                let res = decode_one_from_mp(self, &mp, start, DecodeMode::Sequential);
+                self.block_mp = mp;
+                match res {
+                    Ok(p) => {
+                        self.block_pos = p;
+                        return Ok(BLOCK_VALUE);
+                    }
+                    Err(e) => {
+                        self.block_mp.clear();
+                        self.block_pos = 0;
+                        return Err(e);
+                    }
+                }
+            }
+            if !self.block_mp.is_empty() {
+                self.block_mp.clear();
+                self.block_pos = 0;
+            }
+            loop {
+                let avail = self.recv.len().saturating_sub(self.recv_pos);
+                if avail < 8 {
+                    self.compact_recv();
+                    return Ok(BLOCK_NEED_MORE);
+                }
+                let p = self.recv_pos;
+                let dec_len = u32::from_le_bytes([
+                    self.recv[p],
+                    self.recv[p + 1],
+                    self.recv[p + 2],
+                    self.recv[p + 3],
+                ]) as usize;
+                let comp_len = u32::from_le_bytes([
+                    self.recv[p + 4],
+                    self.recv[p + 5],
+                    self.recv[p + 6],
+                    self.recv[p + 7],
+                ]) as usize;
+                const MAX_BLOCK: usize = 64 * 1024 * 1024;
+                if dec_len > MAX_BLOCK || comp_len > MAX_BLOCK {
+                    self.recv_pos = p + 8;
+                    self.compact_recv();
+                    continue;
+                }
+                let total = match 8usize.checked_add(comp_len) {
+                    Some(t) => t,
+                    None => {
+                        self.recv_pos = p + 8;
+                        continue;
+                    }
+                };
+                if avail < total {
+                    self.compact_recv();
+                    return Ok(BLOCK_NEED_MORE);
+                }
+                if dec_len == 0 {
+                    self.recv_pos = p + total;
+                    self.compact_recv();
+                    continue;
+                }
+                if self.block_mp.try_reserve(dec_len).is_err() {
+                    return Err(E_ALLOC);
+                }
+                self.block_mp.resize(dec_len, 0);
+                let compressed = &self.recv[p + 8..p + total];
+                let dec = lz4_flex::decompress_into(compressed, &mut self.block_mp);
+                self.recv_pos = p + total;
+                self.compact_recv();
+                match dec {
+                    Ok(written) if written == dec_len => {
+                        self.block_pos = 0;
+                        break;
+                    }
+                    _ => {
+                        self.block_mp.clear();
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+}

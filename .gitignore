@@ -7,3 +7,4 @@ yarn.lock
 docs
 src/lz4/target/
 src/lz4/Cargo.lock
+src/core/target/
