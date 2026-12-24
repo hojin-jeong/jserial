@@ -15,7 +15,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const crateDir = join(root, 'src/core')
 const jsOut = join(root, 'lib/core.wasm.js')
 const goOut = join(root, 'go/core.wasm')
-const TOOLCHAIN = '1.100.1'
+const TOOLCHAIN = '1.97.1'
 
 const home = homedir()
 const cargoHome = process.env.CARGO_HOME || join(home, '.cargo')

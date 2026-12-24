@@ -222,6 +222,11 @@ pub fn encode_tape(codec: &mut Codec, mode: EncodeMode) -> R<bool> {
                 } else if let Some(v) = bigint::to_u64(&canon) {
                     mp.push(0xcf);
                     mp.extend_from_slice(&v.to_be_bytes());
+                } else if mode == EncodeMode::Sequential {
+                    // Sequential FrameStream/BlockFrameStream packers use
+                    // msgpackr's default moreTypes: false, which rejects
+                    // BigInts outside the 64-bit range.
+                    return Err(crate::error::E_UNSUPPORTED);
                 } else {
                     let payload_bytes = bigint::to_ext_payload(&canon);
                     write_ext_data(mp, 0x42, &payload_bytes);
@@ -231,7 +236,9 @@ pub fn encode_tape(codec: &mut Codec, mode: EncodeMode) -> R<bool> {
                 if n > MAX_PAYLOAD {
                     return Err(E_TAPE);
                 }
-                mp.extend_from_slice(&[0xd4, 0x73, 0x00]);
+                if mode != EncodeMode::Sequential {
+                    mp.extend_from_slice(&[0xd4, 0x73, 0x00]);
+                }
                 hdr(mp, n, 0x90, 16, 0, 0xdc);
             }
             TYPED => {
@@ -245,17 +252,21 @@ pub fn encode_tape(codec: &mut Codec, mode: EncodeMode) -> R<bool> {
                 let end = bi.checked_add(len).ok_or(E_TAPE)?;
                 let bytes = b.get(bi..end).ok_or(E_TAPE)?;
                 bi = end;
-                let plen = len + 1;
-                if plen < 256 {
-                    mp.extend_from_slice(&[0xc7, plen as u8]);
-                } else if plen < 65536 {
-                    mp.push(0xc8);
-                    mp.extend_from_slice(&(plen as u16).to_be_bytes());
+                if mode == EncodeMode::Sequential {
+                    hdr(mp, len, 0, 0, 0xc4, 0xc5);
                 } else {
-                    mp.push(0xc9);
-                    mp.extend_from_slice(&(plen as u32).to_be_bytes());
+                    let plen = len + 1;
+                    if plen < 256 {
+                        mp.extend_from_slice(&[0xc7, plen as u8]);
+                    } else if plen < 65536 {
+                        mp.push(0xc8);
+                        mp.extend_from_slice(&(plen as u16).to_be_bytes());
+                    } else {
+                        mp.push(0xc9);
+                        mp.extend_from_slice(&(plen as u32).to_be_bytes());
+                    }
+                    mp.extend_from_slice(&[0x74, code as u8]);
                 }
-                mp.extend_from_slice(&[0x74, code as u8]);
                 mp.extend_from_slice(bytes);
             }
             MAP => {
@@ -278,6 +289,11 @@ pub fn encode_tape(codec: &mut Codec, mode: EncodeMode) -> R<bool> {
                 }
                 if i >= w.len() {
                     return Err(E_TAPE);
+                }
+                // Sequential streams follow msgpackr's moreTypes: false, so
+                // built-in Error/RegExp values are plain arrays.
+                if mode == EncodeMode::Sequential && (n == 0x65 || n == 0x78) {
+                    continue;
                 }
                 mp.extend_from_slice(&[0xd4, n as u8, 0]);
             }
