@@ -2048,6 +2048,151 @@ async function testBlockFrameStreamEdgeCases (Old, Candidate) {
   }
 }
 
+const REJECTED_WRITE_VALUES = {
+  getter: () => ({ get g () { throw new Error('write getter boom') } }),
+  symbol: () => ({ f: Symbol('write symbol') }),
+}
+
+const RANDOM_MIX_SEED = 123456789
+const RANDOM_MIX_SCRIPTS = 64
+
+function makeSeededRandom (seed) {
+  let state = seed >>> 0
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    return state / 0x100000000
+  }
+}
+
+function outcomeDetail (outcome) {
+  return outcome.error instanceof Error
+    ? `${outcome.error.name}: ${outcome.error.message}`
+    : valueText(outcome.error)
+}
+
+async function expectFulfilled (operation, context, step) {
+  const outcome = await settleWithTimeout(Promise.resolve().then(operation), 5000, `${context} ${step}`)
+  checks++
+  if (outcome.state !== 'fulfilled') {
+    fail(`${context} ${step}`, `${outcome.state} ${outcomeDetail(outcome)}`)
+    return false
+  }
+  return true
+}
+
+async function expectRejectedWrite (operation, context, step) {
+  const outcome = await settleWithTimeout(Promise.resolve().then(operation), 5000, `${context} ${step}`)
+  checks++
+  if (outcome.state !== 'rejected') {
+    fail(`${context} ${step}`, outcome.state === 'timeout' ? outcome.error.message : 'expected write to reject, but it resolved')
+    return false
+  }
+  if (!(outcome.error instanceof Error)) {
+    fail(`${context} ${step}`, `rejection was not an Error: ${valueText(outcome.error)}`)
+  }
+  return true
+}
+
+async function runRejectedWritePlacement (Lib, placement, kind, context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    const accepted = []
+    if (placement === 'after-flush') {
+      if (!(await expectFulfilled(() => stream.write({ i: 0, phase: 'setup' }), context, 'setup-write'))) return
+      if (!(await expectFulfilled(() => stream.flush(), context, 'setup-flush'))) return
+      accepted.push({ i: 0, phase: 'setup' })
+    } else if (placement === 'after-writeV') {
+      const setup = [{ i: 0, phase: 'setup' }, { i: 1, phase: 'setup' }]
+      if (!(await expectFulfilled(() => stream.writeV(setup), context, 'setup-writeV'))) return
+      accepted.push(...setup)
+    }
+    if (!(await expectRejectedWrite(() => stream.write(REJECTED_WRITE_VALUES[kind]()), context, 'rejected-write'))) return
+    const viaV = [{ i: 10, phase: 'writeV' }, { i: 11, phase: 'writeV' }]
+    if (!(await expectFulfilled(() => stream.writeV(viaV), context, 'writeV'))) return
+    accepted.push(...viaV)
+    const viaWrite = { i: 20, phase: 'write' }
+    if (!(await expectFulfilled(() => stream.write(viaWrite), context, 'write'))) return
+    accepted.push(viaWrite)
+    if (!(await expectFulfilled(() => stream.flush(), context, 'flush'))) return
+    const readOk = await expectStreamValues(stream, accepted, context)
+    if (readOk) {
+      const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+      if (endIssue) fail(`${context} eof`, endIssue)
+    }
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+// 0.2.8 itself can mis-encode after rejected writes with complex shapes; compare only with accepted messages.
+async function runRandomWriteMix (Old, Candidate, context) {
+  const random = makeSeededRandom(RANDOM_MIX_SEED)
+  const ri = (n) => Math.floor(random() * n)
+  const pick = (list) => list[ri(list.length)]
+  let nextId = 0
+  const makeGood = () => ({ i: nextId++, tag: pick(['a', 'b', '한글', null]), n: pick([1, -2, 2.5, 42]) })
+  const makeBad = () => pick([REJECTED_WRITE_VALUES.getter, REJECTED_WRITE_VALUES.symbol])()
+  for (let script = 0; script < RANDOM_MIX_SCRIPTS; script++) {
+    const { sink, chunks } = makeChunkSink()
+    const writer = Candidate.createBlockFrameStream(sink, {
+      blockSize: pick([256, 1024, 65536]),
+      flushInterval: 0,
+    })
+    const accepted = []
+    const scriptContext = `${context} script=${script}`
+    try {
+      const opCount = 5 + ri(8)
+      for (let op = 0; op < opCount; op++) {
+        const stepContext = `${scriptContext} op=${op}`
+        const roll = ri(20)
+        if (roll < 8) {
+          const value = makeGood()
+          if (!(await expectFulfilled(() => writer.write(value), stepContext, 'write'))) return
+          accepted.push(value)
+        } else if (roll < 11) {
+          if (!(await expectRejectedWrite(() => writer.write(makeBad()), stepContext, 'rejected-write'))) return
+        } else if (roll < 17) {
+          const values = Array.from({ length: ri(3) }, makeGood)
+          if (!(await expectFulfilled(() => writer.writeV(values), stepContext, 'writeV'))) return
+          accepted.push(...values)
+        } else {
+          if (!(await expectFulfilled(() => writer.flush(), stepContext, 'flush'))) return
+        }
+      }
+      if (!(await expectFulfilled(() => writer.flush(), scriptContext, 'final-flush'))) return
+    } finally {
+      try { writer.destroy() } catch {}
+      try { sink.destroy() } catch {}
+    }
+    const wire = Buffer.concat(chunks)
+    const failureCount = failures.length
+    readBlockWire(Old, wire, accepted, `${scriptContext} reader=old`)
+    readBlockWire(Candidate, wire, accepted, `${scriptContext} reader=candidate`)
+    if (failures.length > failureCount) return
+  }
+}
+
+async function testBlockFrameStreamRejectedWrite (Old, Candidate) {
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    for (const placement of ['new', 'after-flush', 'after-writeV']) {
+      for (const kind of Object.keys(REJECTED_WRITE_VALUES)) {
+        const context = `feature=blockFrameStream version=${label} case=rejected-write placement=${placement} bad=${kind}`
+        await runRejectedWritePlacement(Lib, placement, kind, context)
+      }
+    }
+  }
+  const mixContext = `feature=blockFrameStream version=candidate case=random-mix seed=${RANDOM_MIX_SEED}`
+  try {
+    await runRandomWriteMix(Old, Candidate, mixContext)
+  } catch (err) {
+    fail(mixContext, err)
+  }
+}
+
 async function main () {
   if (!process.env.JSERIAL_OLD) {
     console.error('FAIL JSERIAL_OLD must point to the 0.2.8 lib/jserial.js')
@@ -2080,6 +2225,7 @@ async function main () {
   testNoCodegenChild()
   testNativeAccelerationStates()
   await testBlockFrameStreamEdgeCases(Old, Candidate)
+  await testBlockFrameStreamRejectedWrite(Old, Candidate)
   if (failures.length > 0) {
     console.error(`FAIL ${failures.length} check(s) failed:`)
     for (const failure of failures) console.error(`- ${failure}`)
