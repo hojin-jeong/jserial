@@ -656,6 +656,15 @@ impl<'a> Decoder<'a> {
                     if n > self.b.len().saturating_sub(self.p) / 2 {
                         return Err(E_EOF);
                     }
+                    if self.mode == DecodeMode::Sequential {
+                        // Sequential msgpackr unpackers leave mapsAsObjects
+                        // unset, so maps decode to Map with arbitrary keys.
+                        if n > MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        self.push_word(word(MAP, n))?;
+                        return self.push_frame(stack, Frame::Values(n as u64 * 2));
+                    }
                     let at = self.w.len();
                     self.push_word(0)?;
                     return self.push_frame(
