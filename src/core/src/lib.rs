@@ -262,7 +262,21 @@ impl Codec {
             return Err(E_ALLOC);
         }
         self.block.extend_from_slice(mp);
+        // `mp` may redefine record slots, so later writes must define their own.
+        self.seq_enc = crate::tape::SeqEnc::default();
         Ok(self.block.len())
+    }
+
+    /// Move the pending block into `self.out` uncompressed and clear pending.
+    pub fn seq_take_raw(&mut self) -> R<()> {
+        let len = self.block.len();
+        self.ensure_out_len(len)?;
+        self.out[..len].copy_from_slice(&self.block);
+        self.out_start = 0;
+        self.out_len = len;
+        self.block.clear();
+        self.seq_enc = crate::tape::SeqEnc::default();
+        Ok(())
     }
 
     /// Append incoming BlockFrameStream bytes.

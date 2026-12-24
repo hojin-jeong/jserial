@@ -90,6 +90,8 @@
 //! * `js_seq_pack() -> status` (sequential encode appended to pending block;
 //!   `js_seq_pending() -> len`), `js_seq_flush() -> status` (raw block frame
 //!   `[u32 LE decompressed][u32 LE compressed][LZ4]` in `out`),
+//!   `js_seq_take_raw() -> status` (pending msgpack bytes in `out`),
+//!   `js_seq_append_raw(ptr, len) -> status` (append msgpack bytes),
 //! * `js_block_feed(ptr, len) -> status`, and `js_block_next() -> result`:
 //!   0 = need more input, 1 = one value decoded into tape, `0x100 | error` =
 //!   decode error (FLAG_SHAPES_OVER may be OR'd with 1).
@@ -488,6 +490,14 @@ pub extern "C" fn js_seq_append_raw(ptr: *const u8, len: usize) -> u32 {
     c.json.clear();
     match c.seq_append_raw(bytes) {
         Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_seq_take_raw() -> u32 {
+    match codec().seq_take_raw() {
+        Ok(()) => 0,
         Err(e) => e,
     }
 }

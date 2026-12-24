@@ -3,6 +3,7 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { EventEmitter } = require('node:events')
 const { PassThrough, Writable } = require('node:stream')
 const { spawnSync } = require('node:child_process')
 const LZ4 = require('../lib/lz4')
@@ -2606,7 +2607,7 @@ async function runReviewBlockNested (Lib, mode, context) {
       }
     }), 2000, `${context} write value`)
     for (const promise of nestedPromises) {
-      try { await withTimeout(promise, 2000, `${context} nested`) } catch {}
+      await withTimeout(promise, 2000, `${context} nested`)
     }
     await withTimeout(stream.write('after'), 2000, `${context} write after`)
     await withTimeout(stream.flush(), 2000, `${context} flush`)
@@ -2851,9 +2852,286 @@ async function testReviewFrameErrorValue (Old, Candidate) {
   }
 }
 
+class NonInverseExt {
+  constructor (n) {
+    this.n = n
+  }
+}
+
+const nonInverseCounts = { write: 0, read: 0 }
+
+function registerNonInverseExtension (Lib) {
+  if (typeof Lib.addExtension !== 'function') throw new Error('addExtension is unavailable')
+  Lib.addExtension({
+    Class: NonInverseExt,
+    type: 43,
+    write (value) {
+      nonInverseCounts.write++
+      return value.n
+    },
+    read (value) {
+      nonInverseCounts.read++
+      return new NonInverseExt(value + 1)
+    },
+  })
+}
+
+async function runReviewNestedNonInverse (mode, context) {
+  nonInverseCounts.write = 0
+  nonInverseCounts.read = 0
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Candidate.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  let nested = null
+  try {
+    await withTimeout(stream.write(new NonInverseExt(1)), 2000, `${context} first write`)
+    const target = { v: new NonInverseExt(1) }
+    await withTimeout(stream.write({
+      a: 1,
+      get g () {
+        nested = mode === 'writeV'
+          ? stream.writeV([target, new NonInverseExt(5)])
+          : stream.write(target)
+        nested.catch((err) => errors.push(err))
+        target.v = null
+        return 1
+      },
+    }), 2000, `${context} outer write`)
+    await withTimeout(nested, 2000, `${context} nested write`)
+    await withTimeout(stream.flush(), 2000, `${context} flush`)
+    const count = mode === 'writeV' ? 4 : 3
+    const expected = mode === 'writeV'
+      ? [new NonInverseExt(2), { a: 1, g: 1 }, { v: new NonInverseExt(2) }, new NonInverseExt(6)]
+      : [new NonInverseExt(2), { a: 1, g: 1 }, { v: new NonInverseExt(2) }]
+    let values = null
+    try {
+      values = await withTimeout(stream.readV(count), 2000, `${context} readV`)
+    } catch (err) {
+      fail(`${context} readV`, `${err.name}: ${err.message}`)
+    }
+    if (values) {
+      const issue = compareValues(values, expected)
+      check(`${context} values`, !issue, issue || '')
+    }
+    const expectedCalls = mode === 'writeV' ? 3 : 2
+    check(`${context} write calls`, nonInverseCounts.write === expectedCalls, `got ${nonInverseCounts.write}`)
+    check(`${context} read calls`, nonInverseCounts.read === expectedCalls, `got ${nonInverseCounts.read}`)
+    const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+    check(`${context} eof`, !endIssue, endIssue || '')
+    check(`${context} errors`, errors.length === 0, `got ${errors.length} errors`)
+  } catch (err) {
+    check(context, false, err)
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+class ReentryExt {
+  constructor (n) {
+    this.n = n
+  }
+}
+
+let reentryHook = () => {}
+
+function registerReentryExtension (Lib) {
+  if (typeof Lib.addExtension !== 'function') throw new Error('addExtension is unavailable')
+  Lib.addExtension({
+    Class: ReentryExt,
+    type: 44,
+    write (value) {
+      return value.n
+    },
+    read (value) {
+      reentryHook(value)
+      return new ReentryExt(value)
+    },
+  })
+}
+
+function makeRawBlock (payload) {
+  const literal = Buffer.from(payload)
+  const compressed = Buffer.concat([Buffer.from([literal.length << 4]), literal])
+  const header = Buffer.alloc(8)
+  header.writeUInt32LE(literal.length, 0)
+  header.writeUInt32LE(compressed.length, 4)
+  return Buffer.concat([header, compressed])
+}
+
+async function runReviewStreamReentry (WireLib, Lib, mode, copyBuffers, context) {
+  const { sink, chunks } = makeChunkSink()
+  const errors = []
+  const nested = []
+  const track = (promise) => {
+    promise.catch((err) => errors.push(err))
+    nested.push(promise)
+    return promise
+  }
+  sink.on('error', (err) => {
+    errors.push(err)
+    if (mode.startsWith('error') && errors.length === 1) {
+      track(stream.write({ nack: 1, why: 'bad', f: [1.5] }))
+      if (mode === 'error-flush') track(stream.flush())
+    }
+  })
+  const stream = Lib.createBlockFrameStream(sink, {
+    blockSize: 1 << 20,
+    flushInterval: 0,
+    packrOptions: { copyBuffers },
+  })
+  try {
+    await withTimeout(stream.write({ before: 1, s: 'x' }), 5000, `${context} write before`)
+    let expectedInbound
+    let expectedSent
+    if (mode.startsWith('callback')) {
+      const wire = await writeBlockWithOptions(WireLib, {}, {
+        p: new ReentryExt(1),
+        after: 'after text',
+        f: 3.25,
+        q: new ReentryExt(2),
+        b: Buffer.from('abcd'),
+        t: 'tail',
+      })
+      let k = 0
+      reentryHook = (n) => {
+        if (k++ < 2) {
+          track(stream.write({ ack: n, text: 'yyy', a: [1.5] }))
+          if (mode === 'callback-flush') track(stream.flush())
+        }
+      }
+      sink.emit('data', wire)
+      reentryHook = () => {}
+      expectedInbound = [{
+        p: new ReentryExt(1),
+        after: 'after text',
+        f: 3.25,
+        q: new ReentryExt(2),
+        b: Buffer.from('abcd'),
+        t: 'tail',
+      }]
+      expectedSent = [
+        { before: 1, s: 'x' },
+        { ack: 1, text: 'yyy', a: [1.5] },
+        { ack: 2, text: 'yyy', a: [1.5] },
+        { before: 2, s: 'y' },
+      ]
+    } else {
+      const wire1 = await writeBlockWithOptions(WireLib, {}, { p: new ReentryExt(1) })
+      const wire2 = await writeBlockWithOptions(WireLib, {}, { p: new ReentryExt(2) })
+      sink.emit('data', Buffer.concat([makeRawBlock([7, 0x82, 0xa1]), wire1]))
+      sink.emit('data', wire2)
+      expectedInbound = [7, { p: new ReentryExt(1) }, { p: new ReentryExt(2) }]
+      expectedSent = [
+        { before: 1, s: 'x' },
+        { nack: 1, why: 'bad', f: [1.5] },
+        { before: 2, s: 'y' },
+      ]
+    }
+    for (const promise of nested) await withTimeout(promise, 5000, `${context} nested`)
+    await withTimeout(stream.write({ before: 2, s: 'y' }), 5000, `${context} write before 2`)
+    await withTimeout(stream.flush(), 5000, `${context} flush`)
+    await expectStreamValues(stream, expectedInbound, `${context} inbound`)
+    const expectedErrors = mode.startsWith('error') ? 1 : 0
+    check(`${context} errors`, errors.length === expectedErrors,
+      `expected ${expectedErrors} errors, got ${errors.length}: ${errors.map((err) => err.message).join(', ')}`)
+    await readBlockWire(Lib, Buffer.concat(chunks), expectedSent, `${context} peer`)
+  } catch (err) {
+    check(context, false, err)
+  } finally {
+    reentryHook = () => {}
+    try { stream.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function testReviewBlockReentry (Old, Candidate) {
+  registerReentryExtension(Old)
+  registerReentryExtension(Candidate)
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    for (const copyBuffers of [true, false]) {
+      for (const mode of ['callback-write', 'callback-flush', 'error-write', 'error-flush']) {
+        const context = `review=block-reentry version=${label} mode=${mode} copyBuffers=${copyBuffers}`
+        await runReviewStreamReentry(Old, Lib, mode, copyBuffers, context)
+      }
+    }
+  }
+}
+
+async function runReviewSyncPeer (context) {
+  const a = new EventEmitter()
+  const b = new EventEmitter()
+  a.write = (data, cb) => {
+    b.emit('data', Buffer.from(data))
+    if (cb) cb()
+    return true
+  }
+  b.write = (data, cb) => {
+    a.emit('data', Buffer.from(data))
+    if (cb) cb()
+    return true
+  }
+  const errors = []
+  const nested = []
+  const track = (promise) => {
+    promise.catch((err) => errors.push(err))
+    nested.push(promise)
+    return promise
+  }
+  a.on('error', (err) => errors.push(err))
+  b.on('error', (err) => errors.push(err))
+  const streamA = Candidate.createBlockFrameStream(a, { blockSize: 1 << 20, flushInterval: 0 })
+  const streamB = Candidate.createBlockFrameStream(b, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    reentryHook = (n) => {
+      if (n < 100) {
+        track(streamB.write({ ack: new ReentryExt(n + 100), s: 'ack text' }))
+        track(streamB.flush())
+      } else if (n < 200) {
+        track(streamA.write({ fin: new ReentryExt(n + 100), s: 'fin text' }))
+        track(streamA.flush())
+      }
+    }
+    await withTimeout(streamA.write({
+      p: new ReentryExt(1),
+      after: 'after text',
+      q: new ReentryExt(2),
+      t: 'tail',
+    }), 5000, `${context} write first`)
+    await withTimeout(streamA.write({ x: 'second' }), 5000, `${context} write second`)
+    await withTimeout(streamA.flush(), 5000, `${context} flush`)
+    for (const promise of nested) await withTimeout(promise, 5000, `${context} nested`)
+    const expectedA = [
+      { ack: new ReentryExt(101), s: 'ack text' },
+      { ack: new ReentryExt(102), s: 'ack text' },
+    ]
+    const expectedB = [
+      { p: new ReentryExt(1), after: 'after text', q: new ReentryExt(2), t: 'tail' },
+      { x: 'second' },
+      { fin: new ReentryExt(201), s: 'fin text' },
+      { fin: new ReentryExt(202), s: 'fin text' },
+    ]
+    await expectStreamValues(streamA, expectedA, `${context} A`)
+    await expectStreamValues(streamB, expectedB, `${context} B`)
+    check(`${context} errors`, errors.length === 0, `got ${errors.length} errors: ${errors.map((err) => err.message).join(', ')}`)
+  } catch (err) {
+    check(context, false, err)
+  } finally {
+    reentryHook = () => {}
+    try { streamA.destroy() } catch {}
+    try { streamB.destroy() } catch {}
+  }
+}
+
 async function testReviewCoreFixes (Old, Candidate) {
   testReviewViewShapeGrowth(Old, Candidate)
   await testReviewBlockStreamIsolation(Old, Candidate)
+  registerNonInverseExtension(Candidate)
+  await runReviewNestedNonInverse('write', 'review=block-nested-non-inverse mode=write version=candidate')
+  await runReviewNestedNonInverse('writeV', 'review=block-nested-non-inverse mode=writeV version=candidate')
+  await testReviewBlockReentry(Old, Candidate)
+  await runReviewSyncPeer('review=block-sync-peer version=candidate')
   await testReviewFrameErrorValue(Old, Candidate)
 }
 

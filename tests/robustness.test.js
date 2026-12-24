@@ -708,6 +708,49 @@ async function readBlockWire (chunks, count, label, end = false) {
   }
 }
 
+async function readCorruptBlockMiddle (chunks, label, readAfter) {
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  receive.on('error', (err) => {
+    errors.push(err)
+    noteTrap(`${label} stream`, err)
+  })
+  const reader = Json.createBlockFrameStream(receive, { blockSize: 1 << 20, flushInterval: 0 })
+  const pending = readAfter ? [] : [reader.read(), reader.read()]
+  try {
+    for (const wire of chunks) {
+      for (let offset = 0; offset < wire.length; offset += 19) {
+        receive.write(wire.subarray(offset, Math.min(offset + 19, wire.length)))
+      }
+    }
+    if (readAfter) {
+      await withTimeout(new Promise((resolve) => setImmediate(resolve)), READ_TIMEOUT_MS, `${label} settle`)
+    }
+    const values = []
+    for (let i = 0; i < 2; i++) {
+      try {
+        values.push(await withTimeout(readAfter ? reader.read() : pending[i], READ_TIMEOUT_MS, `${label} read[${i}]`))
+      } catch (err) {
+        if (!noteTrap(label, err)) {
+          fail(`${label} read[${i}]`, `${err.name}: ${err.message}; input=${chunks.map(inputHex).join(',')}`)
+        }
+        return { values, next: null, errors }
+      }
+    }
+    if (readAfter || values[1] !== null) return { values, next: null, errors }
+    try {
+      const next = await withTimeout(reader.read(), READ_TIMEOUT_MS, `${label} next`)
+      return { values, next, errors }
+    } catch (err) {
+      if (!noteTrap(label, err)) fail(`${label} next`, `${err.name}: ${err.message}`)
+      return { values, next: null, errors }
+    }
+  } finally {
+    try { reader.destroy() } catch {}
+    try { receive.destroy() } catch {}
+  }
+}
+
 async function testCorruptBlockStreams () {
   const serializer = new Json({ options: { copyBuffers: true } })
   try {
@@ -736,13 +779,34 @@ async function testCorruptBlockStreams () {
     for (const [name, hex] of rawMalformed) {
       const bad = makeRawBlock(Buffer.from(hex, 'hex'))
       const label = `corrupt-block-middle-${name}`
-      const { values } = await readBlockWire([blocks[0], bad, blocks[1]], 2, label)
-      check(`${label} count`, values.length === 2,
-        `expected 2 values, got ${values.length}: ${values.map(valueText).join(', ')}; input=${inputHex(bad)}`)
-      if (values.length === 2) {
-        check(`${label} first`, isDeepStrictEqual(values[0], value1), `got ${valueText(values[0])}; input=${inputHex(bad)}`)
-        check(`${label} second`, isDeepStrictEqual(values[1], value2), `got ${valueText(values[1])}; input=${inputHex(bad)}`)
+      const chunks = [blocks[0], bad, blocks[1]]
+      const pending = await readCorruptBlockMiddle(chunks, label, false)
+      check(`${label} count`, pending.values.length === 2,
+        `expected 2 values, got ${pending.values.length}: ${pending.values.map(valueText).join(', ')}; input=${inputHex(bad)}`)
+      if (pending.values.length === 2) {
+        check(`${label} first`, isDeepStrictEqual(pending.values[0], value1),
+          `got ${valueText(pending.values[0])}; input=${inputHex(bad)}`)
+        check(`${label} waiting`, pending.values[1] === null,
+          `expected null, got ${valueText(pending.values[1])}; input=${inputHex(bad)}`)
+        if (pending.values[1] === null) {
+          check(`${label} next`, isDeepStrictEqual(pending.next, value2),
+            `got ${valueText(pending.next)}; input=${inputHex(bad)}`)
+        }
       }
+      check(`${label} errors`, pending.errors.length === 1 && pending.errors[0] instanceof Error,
+        `expected 1 error, got ${pending.errors.length}: ${pending.errors.map((err) => err.message).join(', ')}`)
+
+      const after = await readCorruptBlockMiddle(chunks, `${label}-read-after`, true)
+      check(`${label} read-after count`, after.values.length === 2,
+        `expected 2 values, got ${after.values.length}: ${after.values.map(valueText).join(', ')}; input=${inputHex(bad)}`)
+      if (after.values.length === 2) {
+        check(`${label} read-after first`, isDeepStrictEqual(after.values[0], value1),
+          `got ${valueText(after.values[0])}; input=${inputHex(bad)}`)
+        check(`${label} read-after second`, isDeepStrictEqual(after.values[1], value2),
+          `got ${valueText(after.values[1])}; input=${inputHex(bad)}`)
+      }
+      check(`${label} read-after errors`, after.errors.length === 1 && after.errors[0] instanceof Error,
+        `expected 1 error, got ${after.errors.length}: ${after.errors.map((err) => err.message).join(', ')}`)
     }
 
     const corruptFirst = Buffer.from(blocks[0])
