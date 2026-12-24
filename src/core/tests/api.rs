@@ -331,7 +331,7 @@ fn serde_typed_roundtrip() {
                 .map(|(_, v)| v.clone());
             assert!(
                 matches!(big, Some(Value::BigInt(_))),
-                "big should be BigInt"
+                "big should be BigInt, got {big:?}"
             );
             let neg_big = entries
                 .iter()
