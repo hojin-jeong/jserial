@@ -1,0 +1,1722 @@
+'use strict'
+
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { PassThrough, Writable } = require('node:stream')
+const { spawnSync } = require('node:child_process')
+const LZ4 = require('../lib/lz4')
+const Candidate = require('../lib/jserial')
+
+const CANDIDATE_PATH = path.resolve(__dirname, '../lib/jserial.js')
+const STORAGE_ROOTS = ['/dev/shm/jserial', '/run/shm/jserial', path.join(os.tmpdir(), 'jserial')]
+let namespaceCounter = 0
+const failures = []
+let checks = 0
+
+function fail (label, issue) {
+  failures.push(`${label} :: ${issue && issue.message ? issue.message : String(issue)}`)
+}
+
+function check (label, condition, issue) {
+  checks++
+  if (!condition) fail(label, issue || 'check failed')
+}
+
+function nextNamespace (prefix) {
+  return `jsl-${prefix}-${process.pid}-${Date.now()}-${namespaceCounter++}`
+}
+
+function cleanupNamespace (namespace) {
+  for (const root of STORAGE_ROOTS) {
+    try {
+      fs.rmSync(path.join(root, namespace), { recursive: true, force: true })
+    } catch {}
+  }
+}
+
+function withTimeout (promise, ms, label) {
+  let timer
+  return Promise.race([
+    Promise.resolve(promise).finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+    }),
+  ])
+}
+
+function protoName (value) {
+  if (value === null) return 'null'
+  const proto = Object.getPrototypeOf(value)
+  const ctor = proto && proto.constructor
+  return ctor && ctor.name ? ctor.name : '(unknown)'
+}
+
+function valueText (value) {
+  if (typeof value === 'string') {
+    const text = value.length > 60 ? `${value.slice(0, 60)}...(${value.length})` : value
+    return `string(${JSON.stringify(text)})`
+  }
+  if (typeof value === 'number' && Object.is(value, -0)) return '-0'
+  if (value === null || typeof value !== 'object') return `${typeof value} ${String(value)}`
+  if (value instanceof Error) return `${protoName(value)}(${JSON.stringify(value.message)})`
+  if (value instanceof Date) return `Date(${String(value.getTime())})`
+  return `${protoName(value)}`
+}
+
+function compareValues (actual, expected, at = '$', seen = new Map()) {
+  if (Object.is(actual, expected)) return null
+  if (actual === null || expected === null || typeof actual !== 'object' || typeof expected !== 'object') {
+    return `${at}: expected ${valueText(expected)}, got ${valueText(actual)}`
+  }
+  const actualProto = Object.getPrototypeOf(actual)
+  const expectedProto = Object.getPrototypeOf(expected)
+  if (actualProto !== expectedProto) {
+    return `${at}: prototype expected ${protoName(expected)}, got ${protoName(actual)}`
+  }
+  const previous = seen.get(expected)
+  if (previous) return previous === actual ? null : `${at}: reference identity expected same earlier object, got a different object`
+  seen.set(expected, actual)
+  if (actual instanceof Date) {
+    if (!Object.is(actual.getTime(), expected.getTime())) {
+      return `${at}: Date expected ${String(expected.getTime())}, got ${String(actual.getTime())}`
+    }
+  } else if (actual instanceof RegExp) {
+    if (actual.source !== expected.source || actual.flags !== expected.flags || !Object.is(actual.lastIndex, expected.lastIndex)) {
+      return `${at}: RegExp expected ${String(expected)}@${expected.lastIndex}, got ${String(actual)}@${actual.lastIndex}`
+    }
+  } else if (actual instanceof Error) {
+    if (actual.name !== expected.name || actual.message !== expected.message) {
+      return `${at}: error expected ${expected.name}(${JSON.stringify(expected.message)}), got ${actual.name}(${JSON.stringify(actual.message)})`
+    }
+    if (('cause' in actual) !== ('cause' in expected)) {
+      return `${at}: error cause presence expected ${'cause' in expected}, got ${'cause' in actual}`
+    }
+    if ('cause' in actual) {
+      const causeIssue = compareValues(actual.cause, expected.cause, `${at}.cause`)
+      if (causeIssue) return causeIssue
+    }
+    if (actual instanceof AggregateError || expected instanceof AggregateError) {
+      if (!(actual instanceof AggregateError) || !(expected instanceof AggregateError)) {
+        return `${at}: AggregateError expected ${expected instanceof AggregateError}, got ${actual instanceof AggregateError}`
+      }
+      const errorsIssue = compareValues(actual.errors, expected.errors, `${at}.errors`)
+      if (errorsIssue) return errorsIssue
+    }
+    return null
+  } else if (actual instanceof Set) {
+    if (actual.size !== expected.size) return `${at}: Set size expected ${expected.size}, got ${actual.size}`
+    return compareValues([...actual], [...expected], `${at}<Set>`)
+  } else if (actual instanceof Map) {
+    if (actual.size !== expected.size) return `${at}: Map size expected ${expected.size}, got ${actual.size}`
+    return compareValues([...actual.entries()], [...expected.entries()], `${at}<Map>`)
+  } else if (actual instanceof ArrayBuffer) {
+    const a = Buffer.from(actual)
+    const e = Buffer.from(expected)
+    if (a.length !== e.length || !a.equals(e)) return `${at}: ArrayBuffer bytes expected ${e.toString('hex')}, got ${a.toString('hex')}`
+    return null
+  } else if (ArrayBuffer.isView(actual)) {
+    if (actual.byteLength !== expected.byteLength) {
+      return `${at}: ${protoName(actual)} byteLength expected ${expected.byteLength}, got ${actual.byteLength}`
+    }
+    const a = Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength)
+    const e = Buffer.from(expected.buffer, expected.byteOffset, expected.byteLength)
+    if (!a.equals(e)) return `${at}: ${protoName(actual)} bytes expected ${e.toString('hex')}, got ${a.toString('hex')}`
+    return null
+  }
+  const actualKeys = Object.keys(actual)
+  const expectedKeys = Object.keys(expected)
+  if (actualKeys.length !== expectedKeys.length || actualKeys.some((key, i) => key !== expectedKeys[i])) {
+    return `${at}: keys expected [${expectedKeys.join(',')}], got [${actualKeys.join(',')}]`
+  }
+  for (const key of expectedKeys) {
+    const descriptor = Object.getOwnPropertyDescriptor(actual, key)
+    const expectedDescriptor = Object.getOwnPropertyDescriptor(expected, key)
+    if (!descriptor || !expectedDescriptor) return `${at}[${JSON.stringify(key)}]: missing own property`
+    const issue = compareValues(descriptor.value, expectedDescriptor.value, `${at}[${JSON.stringify(key)}]`, seen)
+    if (issue) return issue
+  }
+  return null
+}
+
+function expectedDecodedError (Ctor, message, causeMessage) {
+  const error = new Ctor(message)
+  const cause = new Error(causeMessage)
+  cause.cause = undefined
+  error.cause = cause
+  return error
+}
+
+function compareErrors (actual, expected) {
+  if (!(actual instanceof Error) || !(expected instanceof Error)) {
+    return `expected ${valueText(expected)}, got ${valueText(actual)}`
+  }
+  if (Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) {
+    return `error prototype expected ${protoName(expected)}, got ${protoName(actual)}`
+  }
+  if (actual.name !== expected.name || actual.message !== expected.message) {
+    return `error expected ${expected.name}(${JSON.stringify(expected.message)}), got ${actual.name}(${JSON.stringify(actual.message)})`
+  }
+  return null
+}
+
+function runPair (from, to, value) {
+  let frame
+  try {
+    frame = from.serialize(value)
+  } catch (err) {
+    return { stage: 'serialize-throw', error: err }
+  }
+  if (frame instanceof Error) return { stage: 'serialize-return-error', error: frame }
+  if (!(frame instanceof Uint8Array)) return { stage: 'serialize-value', value: frame }
+  try {
+    return { stage: 'value', value: to.deserialize(frame) }
+  } catch (err) {
+    return { stage: 'deserialize-throw', error: err }
+  }
+}
+
+function outcomeDiff (actual, expected) {
+  if (actual.stage !== expected.stage) {
+    return `stage expected ${expected.stage}${expected.error ? ` (${valueText(expected.error)})` : ''}, got ${actual.stage}${actual.error ? ` (${valueText(actual.error)})` : ''}`
+  }
+  if (actual.stage === 'value' || actual.stage === 'serialize-value') {
+    return compareValues(actual.value, expected.value)
+  }
+  return compareErrors(actual.error, expected.error)
+}
+
+class PlainClass {
+  constructor () {
+    this.own = 1
+    this.label = 'plain'
+  }
+}
+
+class InstanceToJSON {
+  constructor () {
+    this.a = 1
+    this.b = 'toJSON'
+  }
+
+  toJSON () {
+    return { converted: true, n: this.a }
+  }
+}
+
+class InheritedToJSON {
+  constructor () {
+    this.a = 2
+  }
+}
+
+InheritedToJSON.prototype.toJSON = function () {
+  return { converted: 'inherited', n: this.a }
+}
+
+class DateToJSON extends Date {
+  toJSON () {
+    return { dateToJSON: true }
+  }
+}
+
+class SimpleExt {
+  constructor (value) {
+    this.value = value
+  }
+}
+
+class NestedExt {
+  constructor (value, tag) {
+    this.value = value
+    this.tag = tag
+  }
+}
+
+function registerSimpleExtension (Json) {
+  if (typeof Json.addExtension !== 'function') return
+  Json.addExtension({
+    Class: SimpleExt,
+    type: 33,
+    write (value) {
+      return { value: value.value }
+    },
+    read (data) {
+      return new SimpleExt(data.value)
+    },
+  })
+}
+
+function makeValues () {
+  const smallBytes = Uint8Array.from([1, 2, 3, 254, 255])
+  const arrayBuffer = Uint8Array.from([10, 20, 30, 40, 50]).buffer
+  const dataView = new DataView(Uint8Array.from([7, 8, 9, 10]).buffer, 1, 2)
+  const shared = { sharedKey: 'x', n: 1 }
+  const inherited = Object.create({ inherited: 'parent', inheritedGetter: 1 })
+  inherited.own = 2
+  const protoKey = JSON.parse('{"__proto__":{"nested":1},"normal":2}')
+  const cycle = { name: 'cycle' }
+  cycle.self = cycle
+  cycle.list = [cycle]
+  const getterObject = {
+    get computed () {
+      return 42
+    },
+    normal: 'ok',
+  }
+  const throwingGetter = {
+    get bad () {
+      throw new Error('getter boom')
+    },
+    ok: 1,
+  }
+  const sparse = []
+  sparse[0] = 'a'
+  sparse[2] = 'c'
+  sparse.length = 4
+  const errors = ['EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError'].map(
+    (name) => new globalThis[name](`${name} boom`, { cause: new Error(`cause ${name}`) })
+  )
+  errors.push(new Error('base with cause', { cause: new RangeError('root', { cause: new TypeError('deep') }) }))
+  errors.push(new AggregateError([new TypeError('agg one'), new RangeError('agg two')], 'aggregate boom', { cause: new Error('agg cause') }))
+  const unknownNameError = new Error('unknown name boom', { cause: new Error('unknown cause') })
+  unknownNameError.name = 'CustomError'
+  errors.push(unknownNameError)
+  const symbolValue = Symbol('token')
+  const symbolKeyObject = { a: 1 }
+  symbolKeyObject[symbolValue] = 2
+  const regularExpression = /ab/g
+  regularExpression.lastIndex = 3
+  const largeShapesFrame = []
+  for (let i = 0; i < 70; i++) {
+    largeShapesFrame.push({ [`shape_${i}`]: i, common: i })
+  }
+  return [
+    {
+      name: 'numbers',
+      value: [
+        -0, 0, 1, -1, 31, 32, 63, 64, 127, 128, 255, 256, 65535, 65536, 0xffffffff, 0x100000000,
+        Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, 2 ** 53, -(2 ** 53), 2 ** 31 - 1, 2 ** 31, -(2 ** 31), -(2 ** 31) - 1,
+        1e300, -1e300, Number.MIN_VALUE, NaN, Infinity, -Infinity,
+      ],
+    },
+    {
+      name: 'strings',
+      value: {
+        long: 'long text '.repeat(7000),
+        korean: '한글 문자열 '.repeat(500),
+        bom: '\ufeffbom start\ufeffmid',
+        lone: 'a\ud800b\udc00c',
+        escaped: '\\"\n\r\t\0',
+        adjacent: ['\ud83d', '\ude00'],
+        emoji: '😀🧪',
+      },
+    },
+    { name: 'loneSurrogateKey', value: { 'key\ud800tail': 1, normal: 2 } },
+    {
+      name: 'dates',
+      value: [new Date(0), new Date(1234567890123), new Date(-1), new Date(-123456789), new Date('invalid')],
+    },
+    {
+      name: 'bigints',
+      value: [0n, 1n, -1n, 2n ** 63n - 1n, 2n ** 63n, -(2n ** 63n), 2n ** 64n, 1n << 200n, -(1n << 200n)],
+    },
+    {
+      name: 'mapSet',
+      value: {
+        map: new Map([['a', 1], ['b', { x: 2 }]]),
+        mapPrimitiveKeys: new Map([[1, 'one'], [true, 't'], [null, 'n']]),
+        set: new Set([1, 'a', { x: 2 }]),
+      },
+    },
+    {
+      name: 'binary',
+      value: {
+        buffer: Buffer.from(smallBytes),
+        longBuffer: Buffer.alloc(1024, 0xab),
+        u8: Uint8Array.from(smallBytes),
+        arrayBuffer,
+        dataView,
+      },
+    },
+    {
+      name: 'typedArrays',
+      value: {
+        i8: new Int8Array([1, -2]),
+        u8: new Uint8Array([1, 2]),
+        u8c: new Uint8ClampedArray([1, 255]),
+        i16: new Int16Array([1, -2]),
+        u16: new Uint16Array([1, 65535]),
+        i32: new Int32Array([1, -2]),
+        u32: new Uint32Array([1, 2]),
+        f32: new Float32Array([1.5, -0, NaN]),
+        f64: new Float64Array([1.5, -0, NaN, Infinity]),
+        i64: new BigInt64Array([1n, -2n]),
+        u64: new BigUint64Array([1n, 2n]),
+        arrayBuffer,
+        dataView,
+      },
+    },
+    { name: 'regexps', value: [/abc/gi, /한글/u, regularExpression] },
+    { name: 'errors', value: errors },
+    { name: 'undefined', value: { undef: undefined, array: [undefined, 1] } },
+    { name: 'topUndefined', value: undefined },
+    { name: 'functions', value: [function topFn () {}, { fn: function () {}, ok: 1 }, [function () {}, 2]] },
+    { name: 'symbol', value: Symbol('top') },
+    { name: 'symbolProperty', value: { symbol: Symbol('value'), ok: 1 } },
+    { name: 'symbolKey', value: symbolKeyObject },
+    { name: 'classes', value: [new PlainClass(), new SimpleExt(7)] },
+    {
+      name: 'toJSON',
+      value: {
+        plain: { a: 1, toJSON () { return { fromToJSON: true } } },
+        instance: new InstanceToJSON(),
+        inherited: new InheritedToJSON(),
+        dateSubclass: new DateToJSON(0),
+      },
+    },
+    { name: 'getters', value: getterObject },
+    { name: 'throwingGetter', value: throwingGetter },
+    { name: 'inheritedKeys', value: inherited },
+    { name: 'protoKeys', value: protoKey },
+    { name: 'nullPrototype', value: Object.assign(Object.create(null), { a: 1, b: 'two' }) },
+    { name: 'sharedReferences', value: { a: shared, b: shared, array: [shared, shared] } },
+    { name: 'cyclic', value: cycle },
+    { name: 'sparseArray', value: sparse },
+    { name: 'largeShapesFrame', value: largeShapesFrame },
+  ]
+}
+
+function testValues (Old, Candidate) {
+  const values = makeValues()
+  for (const copyBuffers of [true, false]) {
+    const opts = { options: { copyBuffers } }
+    const oldBase = new Old(opts)
+    const oldWrite = new Old(opts)
+    const oldRead = new Old(opts)
+    const newBase = new Candidate(opts)
+    const newWrite = new Candidate(opts)
+    const newRead = new Candidate(opts)
+    for (const entry of values) {
+      const expected = runPair(oldBase, oldBase, entry.value)
+      const results = [
+        ['old->new', runPair(oldWrite, newRead, entry.value)],
+        ['new->old', runPair(newWrite, oldRead, entry.value)],
+        ['new->new', runPair(newBase, newBase, entry.value)],
+      ]
+      for (const [direction, actual] of results) {
+        const label = `values copyBuffers=${copyBuffers} case=${entry.name} direction=${direction}`
+        checks++
+        const issue = outcomeDiff(actual, expected)
+        if (issue) fail(label, issue)
+      }
+    }
+  }
+}
+
+function testManyShapes (Old, Candidate) {
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const serializer = new Lib({ options: { copyBuffers: true } })
+    for (let i = 0; i < 300; i++) {
+      const value = { [`shape_key_${i}`]: i, common: i % 7, label: `shape ${i}` }
+      const caseLabel = `manyShapes ${label} case=${i}`
+      checks++
+      try {
+        const frame = serializer.serialize(value)
+        if (frame instanceof Error) throw frame
+        const got = serializer.deserialize(frame)
+        if (got instanceof Error) throw got
+        const issue = compareValues(got, value)
+        if (issue) fail(caseLabel, issue)
+      } catch (err) {
+        fail(caseLabel, `${err.name}: ${err.message}`)
+        break
+      }
+    }
+  }
+}
+
+function makeFrame (payload) {
+  const lz = LZ4.createInstance()
+  const src = Buffer.from(payload)
+  const capacity = 64 + src.length + Math.ceil(src.length / 10)
+  const srcPtr = lz.Alloc(src.length)
+  const dstPtr = lz.Alloc(capacity)
+  try {
+    lz.U8(srcPtr, src.length).set(src)
+    const packed = lz.CompressWithHeader(srcPtr, src.length, dstPtr, capacity)
+    if (!packed) throw new Error('LZ4 compression failed')
+    const start = packed & 0x1f
+    const total = packed >>> 5
+    return Buffer.from(lz.U8(dstPtr, start + total).slice(start, start + total))
+  } finally {
+    lz.Free(srcPtr, src.length)
+    lz.Free(dstPtr, capacity)
+  }
+}
+
+function testInvalidFrames (Old, Candidate) {
+  const oldSerializer = new Old({ options: { copyBuffers: true } })
+  const newSerializer = new Candidate({ options: { copyBuffers: true } })
+  const badSequences = [
+    ['ff', [0xff]],
+    ['e2-82', [0xe2, 0x82]],
+    ['ed-a0-80', [0xed, 0xa0, 0x80]],
+    ['c0-80', [0xc0, 0x80]],
+  ]
+  for (const [name, bytes] of badSequences) {
+    const short = makeFrame([0xa0 | bytes.length, ...bytes])
+    const longBody = [...Buffer.from('a'.repeat(300)), ...bytes]
+    const long = makeFrame([0xda, longBody.length >> 8, longBody.length & 0xff, ...longBody])
+    for (const [kind, frame] of [['short', short], ['long', long]]) {
+      const label = `invalidUtf8 ${kind} case=${name}`
+      checks++
+      const expected = (() => {
+        try {
+          return { stage: 'value', value: oldSerializer.deserialize(frame) }
+        } catch (err) {
+          return { stage: 'throw', error: err }
+        }
+      })()
+      const actual = (() => {
+        try {
+          return { stage: 'value', value: newSerializer.deserialize(frame) }
+        } catch (err) {
+          return { stage: 'throw', error: err }
+        }
+      })()
+      const issue = outcomeDiff(actual, expected)
+      if (issue) fail(label, issue)
+    }
+  }
+  const validFrame = Buffer.from(oldSerializer.serialize({ a: 1 }))
+  const invalidFrames = [
+    ['empty', new Uint8Array(0)],
+    ['short', Uint8Array.of(1)],
+    ['badHeader', Uint8Array.of(1, 1)],
+    ['zeroHeader', Uint8Array.of(0, 0, 0, 0)],
+    ['truncated', validFrame.subarray(0, validFrame.length - 1)],
+  ]
+  for (const [name, frame] of invalidFrames) {
+    const label = `invalidFrame case=${name}`
+    checks++
+    const expected = (() => {
+      try {
+        return { stage: 'value', value: oldSerializer.deserialize(frame) }
+      } catch (err) {
+        return { stage: 'throw', error: err }
+      }
+    })()
+    const actual = (() => {
+      try {
+        return { stage: 'value', value: newSerializer.deserialize(frame) }
+      } catch (err) {
+        return { stage: 'throw', error: err }
+      }
+    })()
+    const issue = outcomeDiff(actual, expected)
+    if (issue) fail(label, issue)
+  }
+}
+
+function runNested (Candidate) {
+  function fresh () {
+    return new Candidate({ options: { copyBuffers: true } })
+  }
+  let nestedSerializer = null
+  if (typeof Candidate.addExtension === 'function') {
+    try {
+      Candidate.addExtension({
+        Class: NestedExt,
+        type: 34,
+        write (value) {
+          return { tag: value.tag, frame: nestedSerializer.serialize({ inner: value.value }) }
+        },
+        read (data) {
+          return new NestedExt(nestedSerializer.deserialize(data.frame).inner, data.tag)
+        },
+      })
+    } catch (err) {
+      fail('nested register extension', `${err.name}: ${err.message}`)
+    }
+  }
+  function runCase (name, body) {
+    const serializer = fresh()
+    try {
+      body(serializer)
+    } catch (err) {
+      fail(`nested case=${name}`, `${err && err.name}: ${err && err.message}`)
+    }
+    try {
+      const after = { after: name, ok: 1 }
+      const got = serializer.deserialize(serializer.serialize(after))
+      const issue = compareValues(got, after)
+      if (issue) fail(`nested case=${name} after`, issue)
+    } catch (err) {
+      fail(`nested case=${name} after`, `${err && err.name}: ${err && err.message}`)
+    }
+  }
+  function expectInner (serializer, outer, innerExpected, label) {
+    if (!outer || typeof outer !== 'object') throw new Error(`outer corrupted: ${valueText(outer)}`)
+    if (!(outer.nested instanceof Uint8Array)) throw new Error(`outer nested frame missing: ${valueText(outer.nested)}`)
+    const issue = compareValues(serializer.deserialize(outer.nested), innerExpected)
+    if (issue) throw new Error(issue)
+    if (outer.id === undefined || outer.tail !== label) throw new Error(`outer fields corrupted: ${valueText(outer)}`)
+  }
+  runCase('getter-serialize-same', (s) => {
+    const outer = {
+      id: 1,
+      get nested () {
+        return s.serialize({ inner: 7 })
+      },
+      tail: 'same',
+    }
+    const decoded = s.deserialize(s.serialize(outer))
+    expectInner(s, decoded, { inner: 7 }, 'same')
+    check('nested getter-serialize-same outer', decoded.id === 1)
+  })
+  runCase('getter-serialize-other', (s) => {
+    const other = fresh()
+    const outer = {
+      id: 1,
+      get nested () {
+        return other.serialize({ inner: 8 })
+      },
+      tail: 'other',
+    }
+    const decoded = s.deserialize(s.serialize(outer))
+    expectInner(s, decoded, { inner: 8 }, 'other')
+  })
+  runCase('getter-deserialize-same', (s) => {
+    const innerFrame = Buffer.from(s.serialize({ inner: 9 }))
+    const outer = {
+      id: 2,
+      get nested () {
+        return s.deserialize(innerFrame)
+      },
+      tail: 'same',
+    }
+    const decoded = s.deserialize(s.serialize(outer))
+    const issue = compareValues(decoded, { id: 2, nested: { inner: 9 }, tail: 'same' })
+    if (issue) throw new Error(issue)
+  })
+  runCase('getter-deserialize-other', (s) => {
+    const other = fresh()
+    const innerFrame = Buffer.from(other.serialize({ inner: 10 }))
+    const outer = {
+      id: 2,
+      get nested () {
+        return other.deserialize(innerFrame)
+      },
+      tail: 'other',
+    }
+    const decoded = s.deserialize(s.serialize(outer))
+    const issue = compareValues(decoded, { id: 2, nested: { inner: 10 }, tail: 'other' })
+    if (issue) throw new Error(issue)
+  })
+  runCase('toJSON-serialize-same', (s) => {
+    class ToJSONSame {
+      toJSON () {
+        return { id: 3, inner: s.serialize({ inner: 11 }), tail: 'same' }
+      }
+    }
+    const decoded = s.deserialize(s.serialize(new ToJSONSame()))
+    if (!decoded || decoded.id !== 3 || decoded.tail !== 'same' || !(decoded.inner instanceof Uint8Array)) {
+      throw new Error(`outer corrupted: ${valueText(decoded)}`)
+    }
+    const issue = compareValues(s.deserialize(decoded.inner), { inner: 11 })
+    if (issue) throw new Error(issue)
+  })
+  runCase('toJSON-serialize-other', (s) => {
+    const other = fresh()
+    class ToJSONOther {
+      toJSON () {
+        return { id: 3, inner: other.serialize({ inner: 12 }), tail: 'other' }
+      }
+    }
+    const decoded = s.deserialize(s.serialize(new ToJSONOther()))
+    if (!decoded || decoded.id !== 3 || decoded.tail !== 'other' || !(decoded.inner instanceof Uint8Array)) {
+      throw new Error(`outer corrupted: ${valueText(decoded)}`)
+    }
+    const issue = compareValues(s.deserialize(decoded.inner), { inner: 12 })
+    if (issue) throw new Error(issue)
+  })
+  runCase('extension-same-serializer', (s) => {
+    nestedSerializer = s
+    const decoded = s.deserialize(s.serialize(new NestedExt(13, 'tag')))
+    if (!(decoded instanceof NestedExt)) throw new Error(`expected NestedExt, got ${valueText(decoded)}`)
+    const issue = compareValues([decoded.value, decoded.tag], [13, 'tag'])
+    if (issue) throw new Error(issue)
+  })
+  nestedSerializer = null
+}
+
+function makeDictionaryValues () {
+  return [
+    { name: 'profile', value: { profile: { id: 1, name: 'alpha', nested: { a: 1, b: 'x' } }, tags: ['a', 'b'] } },
+    { name: 'order', value: { order: { id: 10, total: 99.5, paid: true }, items: [{ sku: 'sku-a', qty: 2 }] } },
+    { name: 'device', value: { device: { name: 'sensor-1', location: 'seoul', active: true }, readings: [1, 2, 3] } },
+  ]
+}
+
+function createDictionaryWriter (Lib, namespace) {
+  return new Lib({ namespace, options: { copyBuffers: true } })
+}
+
+function writeDictionaryFrames (Lib, namespace, values, context) {
+  const serializer = createDictionaryWriter(Lib, namespace)
+  const frames = []
+  for (const entry of values) {
+    try {
+      const frame = serializer.serializeWithDictionary(entry.value)
+      if (frame instanceof Error) throw frame
+      if (!(frame instanceof Uint8Array)) throw new Error(`expected frame bytes, got ${valueText(frame)}`)
+      frames.push(Buffer.from(frame))
+    } catch (err) {
+      fail(`${context} case=${entry.name}`, `serializeWithDictionary failed: ${err.name}: ${err.message}`)
+      return null
+    }
+  }
+  return frames
+}
+
+function readDictionaryFrames (Lib, namespace, frames, values, context, requireValues = true) {
+  const serializer = new Lib({ namespace, options: { copyBuffers: true } })
+  const out = []
+  for (let i = 0; i < frames.length; i++) {
+    const entry = values[i]
+    try {
+      const got = serializer.deserializeWithDictionary(frames[i])
+      if (got instanceof Error) throw got
+      out.push(got)
+      if (requireValues) {
+        const issue = compareValues(got, entry.value)
+        if (issue) fail(`${context} case=${entry.name}`, issue)
+      }
+    } catch (err) {
+      fail(`${context} case=${entry ? entry.name : i}`, `deserializeWithDictionary failed: ${err.name}: ${err.message}`)
+      return { ok: false, values: out }
+    }
+  }
+  return { ok: true, values: out }
+}
+
+function libraryHasNamespaceFile (namespace) {
+  return STORAGE_ROOTS.some((root) => fs.existsSync(path.join(root, namespace, 'SharedStructures.data')))
+}
+
+function testDictionaryInProcess (Old, Candidate) {
+  const values = makeDictionaryValues()
+  const directions = [
+    ['old->new', Old, Candidate],
+    ['new->old', Candidate, Old],
+    ['new->new', Candidate, Candidate],
+    ['old->old', Old, Old],
+  ]
+  for (const [direction, Writer, Reader] of directions) {
+    const namespace = nextNamespace('dict')
+    const context = `feature=dictionary direction=${direction} writer=${Writer === Old ? 'old' : 'candidate'} reader=${Reader === Old ? 'old' : 'candidate'}`
+    try {
+      const frames = writeDictionaryFrames(Writer, namespace, values, context)
+      if (!frames) continue
+      check(`${context} file`, libraryHasNamespaceFile(namespace), `no SharedStructures.data created`)
+      if (Writer === Candidate) {
+        const emptyNamespace = nextNamespace('empty')
+        try {
+          const probeContext = `${context} case=profile`
+          const emptySerializer = new Old({ namespace: emptyNamespace, options: { copyBuffers: true } })
+          let recovered = false
+          try {
+            const probe = emptySerializer.deserializeWithDictionary(frames[0])
+            if (!(probe instanceof Error) && compareValues(probe, values[0].value) === null) recovered = true
+          } catch {}
+          check(probeContext, !recovered, 'old reader without dictionary namespace recovered the profile')
+        } finally {
+          cleanupNamespace(emptyNamespace)
+        }
+      }
+      checks++
+      readDictionaryFrames(Reader, namespace, frames, values, context)
+    } finally {
+      cleanupNamespace(namespace)
+    }
+  }
+}
+
+function runDictChild (libPath, namespace, mode, payload) {
+  const result = spawnSync(process.execPath, [
+    __filename,
+    '--dict-child',
+    libPath,
+    namespace,
+    mode,
+    JSON.stringify(payload),
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, JSERIAL_OLD: process.env.JSERIAL_OLD || '' },
+    timeout: 30000,
+  })
+  if (result.status !== 0) {
+    throw new Error(`dict child ${mode} failed: ${(result.stderr || result.stdout || '').trim().split('\n')[0]}`)
+  }
+  const lines = (result.stdout || '').trim().split('\n')
+  return JSON.parse(lines[lines.length - 1])
+}
+
+function dictChildMain () {
+  const [libPath, namespace, mode, payloadText] = process.argv.slice(3)
+  const Json = require(path.resolve(libPath))
+  const payload = JSON.parse(payloadText)
+  try {
+    const serializer = new Json({ namespace, options: { copyBuffers: true } })
+    if (mode === 'write') {
+      const frames = payload.map((value) => {
+        const frame = serializer.serializeWithDictionary(value)
+        if (frame instanceof Error) throw frame
+        return Buffer.from(frame).toString('base64')
+      })
+      process.stdout.write(JSON.stringify({ frames }))
+    } else if (mode === 'read') {
+      const values = payload.map((b64) => {
+        const value = serializer.deserializeWithDictionary(Buffer.from(b64, 'base64'))
+        if (value instanceof Error) throw value
+        return value
+      })
+      process.stdout.write(JSON.stringify({ values }))
+    } else if (mode === 'write-one') {
+      const frame = serializer.serializeWithDictionary(payload)
+      if (frame instanceof Error) throw frame
+      process.stdout.write(JSON.stringify({ frame: Buffer.from(frame).toString('base64') }))
+    } else {
+      throw new Error(`unknown dict child mode ${mode}`)
+    }
+  } catch (err) {
+    process.stderr.write(`${err && err.name}: ${err && err.message}\n`)
+    process.exitCode = 1
+  }
+}
+
+function testDictionaryAcrossProcesses (Old, Candidate) {
+  const values = makeDictionaryValues().map((entry) => entry.value)
+  const oldPath = path.resolve(process.env.JSERIAL_OLD)
+  const cases = [
+    ['old-writes-new-reads', oldPath, CANDIDATE_PATH],
+    ['new-writes-old-reads', CANDIDATE_PATH, oldPath],
+  ]
+  for (const [direction, writerPath, readerPath] of cases) {
+    const namespace = nextNamespace('proc')
+    const context = `feature=dictionary direction=${direction}`
+    try {
+      const written = runDictChild(writerPath, namespace, 'write', values)
+      const read = runDictChild(readerPath, namespace, 'read', written.frames)
+      checks++
+      const issue = compareValues(read.values, values)
+      if (issue) fail(context, issue)
+    } catch (err) {
+      fail(context, err)
+    } finally {
+      cleanupNamespace(namespace)
+    }
+  }
+  const modules = [['old', Old, oldPath], ['candidate', Candidate, CANDIDATE_PATH]]
+  for (const [label, Lib, libPath] of modules) {
+    const namespace = nextNamespace('stale')
+    const context = `feature=dictionary direction=shared-process-${label}`
+    try {
+      const a = createDictionaryWriter(Lib, namespace)
+      const firstFrame = a.serializeWithDictionary({ a: 1 })
+      if (firstFrame instanceof Error) throw firstFrame
+      const child = runDictChild(libPath, namespace, 'write-one', { b: 2 })
+      const secondFrame = a.serializeWithDictionary({ c: 3 })
+      if (secondFrame instanceof Error) throw secondFrame
+      const fresh = new Lib({ namespace, options: { copyBuffers: true } })
+      const gotSecond = fresh.deserializeWithDictionary(Buffer.from(child.frame, 'base64'))
+      const gotFirst = fresh.deserializeWithDictionary(secondFrame)
+      checks++
+      const issue = compareValues(gotSecond, { c: 2 })
+      if (issue) fail(`${context} case=stale-child-frame`, issue)
+      checks++
+      const issue2 = compareValues(gotFirst, { c: 3 })
+      if (issue2) fail(`${context} case=second-frame`, issue2)
+      cleanupNamespace(namespace)
+    } catch (err) {
+      fail(context, err)
+    } finally {
+      cleanupNamespace(namespace)
+    }
+  }
+}
+
+async function testBlockStreams (Old, Candidate) {
+  const values = []
+  for (let i = 0; i < 70; i++) {
+    values.push({ [`shape_${i}`]: i, id: i, label: `value ${i}` })
+  }
+  const pairs = [
+    ['old->new', Old, Candidate],
+    ['new->old', Candidate, Old],
+    ['new->new', Candidate, Candidate],
+    ['old->old', Old, Old],
+  ]
+  for (const [direction, Writer, Reader] of pairs) {
+    const context = `feature=blockFrameStream direction=${direction}`
+    const chunks = []
+    const sink = new Writable({
+      highWaterMark: 1 << 20,
+      write (chunk, encoding, callback) {
+        chunks.push(Buffer.from(chunk))
+        callback()
+      },
+    })
+    let writer
+    let writeOk = true
+    try {
+      writer = Writer.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+      for (let i = 0; i < values.length; i++) {
+        try {
+          await withTimeout(writer.write(values[i]), 5000, 'BlockFrameStream write')
+          if (i === 16 || i === 51) await withTimeout(writer.flush(), 5000, 'BlockFrameStream flush')
+        } catch (err) {
+          fail(`${context} case=write-${i}`, `${err.name}: ${err.message}`)
+          writeOk = false
+          break
+        }
+      }
+      if (writeOk) {
+        try {
+          await withTimeout(writer.flush(), 5000, 'BlockFrameStream flush')
+        } catch (err) {
+          fail(`${context} case=flush`, `${err.name}: ${err.message}`)
+          writeOk = false
+        }
+      }
+    } finally {
+      try { writer && writer.destroy() } catch {}
+      try { sink.destroy() } catch {}
+    }
+    if (!writeOk) continue
+    const wire = Buffer.concat(chunks)
+    const receive = new PassThrough({ highWaterMark: 1 << 20 })
+    let sourceError = null
+    receive.on('error', (err) => { sourceError = err })
+    const reader = Reader.createBlockFrameStream(receive, { blockSize: 1 << 20, flushInterval: 0 })
+    let readOk = true
+    try {
+      for (let offset = 0; offset < wire.length; offset += 37) {
+        receive.write(wire.subarray(offset, Math.min(offset + 37, wire.length)))
+      }
+      if (sourceError) {
+        fail(`${context} case=feed`, `source error: ${sourceError.message}`)
+        readOk = false
+      }
+      for (let i = 0; readOk && i < values.length; i++) {
+        let got
+        try {
+          got = await withTimeout(reader.read(), 5000, 'BlockFrameStream read')
+        } catch (err) {
+          fail(`${context} case=value-${i}`, `${err.name}: ${err.message}`)
+          readOk = false
+          break
+        }
+        if (sourceError) {
+          fail(`${context} case=value-${i}`, `source error: ${sourceError.message}`)
+          readOk = false
+          break
+        }
+        checks++
+        const issue = compareValues(got, values[i])
+        if (issue) {
+          fail(`${context} case=value-${i}`, issue)
+          readOk = false
+          break
+        }
+      }
+      if (readOk) {
+        const pending = reader.read()
+        receive.end()
+        let got
+        try {
+          got = await withTimeout(pending, 5000, 'BlockFrameStream eof')
+        } catch (err) {
+          fail(`${context} case=eof`, `${err.name}: ${err.message}`)
+          readOk = false
+        }
+        if (sourceError) {
+          fail(`${context} case=eof`, `source error: ${sourceError.message}`)
+          readOk = false
+        }
+        if (got !== null && got !== undefined) {
+          fail(`${context} case=eof`, `expected clean end of stream, got ${valueText(got)}`)
+        }
+      }
+    } finally {
+      try { reader.destroy() } catch {}
+      try { receive.destroy() } catch {}
+    }
+  }
+}
+
+function serializeOutcome (serializer, value) {
+  let frame
+  try {
+    frame = serializer.serialize(value)
+  } catch (err) {
+    return { stage: 'serialize-throw', error: err }
+  }
+  if (frame instanceof Error) return { stage: 'serialize-return-error', error: frame }
+  return { stage: 'frame', frame: Buffer.from(frame) }
+}
+
+function outcomeText (outcome) {
+  if (outcome.error) return `${outcome.stage} ${outcome.error.name}: ${outcome.error.message}`
+  return outcome.stage
+}
+
+function fullRoundTrip (WriterLib, ReaderLib, options, value) {
+  const writer = new WriterLib({ options })
+  const reader = new ReaderLib({ options })
+  let outcome
+  const serialized = serializeOutcome(writer, value)
+  if (serialized.stage !== 'frame') {
+    outcome = serialized
+  } else {
+    try {
+      const decoded = reader.deserialize(serialized.frame)
+      outcome = decoded instanceof Error
+        ? { stage: 'deserialize-return-error', error: decoded, frame: serialized.frame }
+        : { stage: 'value', value: decoded, frame: serialized.frame }
+    } catch (err) {
+      outcome = { stage: 'deserialize-throw', error: err, frame: serialized.frame }
+    }
+  }
+  return {
+    outcome,
+    cleanup () {
+      try { writer.destroy && writer.destroy() } catch {}
+      try { reader.destroy && reader.destroy() } catch {}
+    },
+  }
+}
+
+function testJsonSerializerOptions (Old, Candidate) {
+  const shared = { x: 1 }
+  const cyclic = { name: 'cyc' }
+  cyclic.self = cyclic
+  const values = {
+    map: new Map([['a', 1], ['b', { c: 2 }]]),
+    big: 1234567890123456789n,
+    shared: { a: shared, b: shared },
+    cyclic,
+    binary: { bin: Buffer.from([1, 2, 3, 4]) },
+  }
+  const cases = [
+    { name: 'useRecords', options: { useRecords: false }, entries: ['map', 'shared'], changesWriting: true },
+    { name: 'mapsAsObjects', options: { mapsAsObjects: false }, entries: ['map'], effect: 'map' },
+    { name: 'int64AsType', options: { int64AsType: 'number' }, entries: ['big'], effect: 'number' },
+    { name: 'structuredClone', options: { structuredClone: true }, entries: ['shared', 'cyclic'], changesWriting: true, effect: 'clone' },
+    { name: 'copyBuffers', options: { copyBuffers: false }, entries: ['binary'] },
+  ]
+  for (const testCase of cases) {
+    for (const valueName of testCase.entries) {
+      const value = values[valueName]
+      const context = `feature=jsonOptions option=${testCase.name} value=${valueName}`
+      const expectedRun = fullRoundTrip(Old, Old, testCase.options, value)
+      try {
+        checks++
+        if (expectedRun.outcome.stage !== 'value') {
+          fail(context, `0.2.8 baseline failed: ${outcomeText(expectedRun.outcome)}`)
+          continue
+        }
+        const runs = {}
+        for (const [direction, Writer, Reader] of [
+          ['old->new', Old, Candidate],
+          ['new->old', Candidate, Old],
+          ['new->new', Candidate, Candidate],
+        ]) {
+          const run = fullRoundTrip(Writer, Reader, testCase.options, value)
+          try {
+            checks++
+            const issue = outcomeDiff(run.outcome, expectedRun.outcome)
+            if (issue) fail(`${context} direction=${direction}`, issue)
+            runs[direction] = run.outcome
+          } finally {
+            run.cleanup()
+          }
+        }
+        if (testCase.changesWriting) {
+          const newFrame = runs['new->new'] && runs['new->new'].frame
+          const oldFrame = expectedRun.outcome.frame
+          if (!newFrame) {
+            fail(`${context} bytes`, `new->new did not produce frame: ${outcomeText(runs['new->new'])}`)
+          } else {
+            checks++
+            if (!oldFrame.equals(newFrame)) {
+              fail(`${context} bytes`, `written bytes differ old=${oldFrame.toString('hex')} new=${newFrame.toString('hex')}`)
+            }
+            const defaultRun = fullRoundTrip(Old, Old, {}, value)
+            try {
+              if (defaultRun.outcome.stage === 'value') {
+                checks++
+                if (oldFrame.equals(defaultRun.outcome.frame)) {
+                  fail(`${context} effect`, 'option did not change written bytes in 0.2.8')
+                }
+              } else if (testCase.effect !== 'clone' || valueName !== 'cyclic') {
+                fail(`${context} effect`, `0.2.8 default serialization failed: ${outcomeText(defaultRun.outcome)}`)
+              }
+            } finally {
+              defaultRun.cleanup()
+            }
+          }
+        }
+        if (testCase.effect === 'map') {
+          const defaultRun = fullRoundTrip(Old, Old, {}, value)
+          try {
+            checks++
+            if (!(expectedRun.outcome.value instanceof Map)) fail(`${context} effect`, '0.2.8 mapsAsObjects:false did not produce Map')
+            checks++
+            if (defaultRun.outcome.stage !== 'value' || defaultRun.outcome.value instanceof Map) {
+              fail(`${context} effect`, '0.2.8 default did not differ from mapsAsObjects:false')
+            }
+          } finally {
+            defaultRun.cleanup()
+          }
+        } else if (testCase.effect === 'number') {
+          const defaultRun = fullRoundTrip(Old, Old, {}, value)
+          try {
+            checks++
+            if (typeof expectedRun.outcome.value !== 'number' || expectedRun.outcome.value !== 1234567890123456800) {
+              fail(`${context} effect`, `0.2.8 int64AsType:number produced ${valueText(expectedRun.outcome.value)}`)
+            }
+            checks++
+            if (defaultRun.outcome.stage !== 'value' || typeof defaultRun.outcome.value !== 'bigint') {
+              fail(`${context} effect`, '0.2.8 default did not produce BigInt')
+            }
+          } finally {
+            defaultRun.cleanup()
+          }
+        } else if (testCase.effect === 'clone') {
+          if (valueName === 'shared') {
+            const defaultRun = fullRoundTrip(Old, Old, {}, value)
+            try {
+              checks++
+              if (expectedRun.outcome.value.a !== expectedRun.outcome.value.b) {
+                fail(`${context} effect`, '0.2.8 structuredClone:true did not preserve shared reference')
+              }
+              checks++
+              if (defaultRun.outcome.stage !== 'value' || defaultRun.outcome.value.a === defaultRun.outcome.value.b) {
+                fail(`${context} effect`, '0.2.8 default unexpectedly preserved shared reference')
+              }
+            } finally {
+              defaultRun.cleanup()
+            }
+          } else {
+            const defaultRun = fullRoundTrip(Old, Old, {}, value)
+            try {
+              checks++
+              if (expectedRun.outcome.value.self !== expectedRun.outcome.value) {
+                fail(`${context} effect`, '0.2.8 structuredClone:true did not preserve cycle')
+              }
+              checks++
+              if (defaultRun.outcome.stage !== 'serialize-throw' || defaultRun.outcome.error.name !== 'RangeError') {
+                fail(`${context} effect`, `0.2.8 default cyclic outcome was ${outcomeText(defaultRun.outcome)}`)
+              }
+            } finally {
+              defaultRun.cleanup()
+            }
+          }
+        }
+      } finally {
+        expectedRun.cleanup()
+      }
+    }
+  }
+}
+
+function testCopyBuffersAlias (Old, Candidate) {
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    for (const copyBuffers of [false, true]) {
+      const context = `feature=copyBuffers api=JsonSerializer version=${label} copyBuffers=${copyBuffers}`
+      const serializer = new Lib({ options: { copyBuffers } })
+      try {
+        const first = serializer.deserialize(serializer.serialize({ bin: Buffer.from([1, 2, 3, 4]) }))
+        checks++
+        if (!(first.bin instanceof Uint8Array) || first.bin.join(',') !== '1,2,3,4') {
+          fail(context, `initial decoded binary was ${valueText(first.bin)}`)
+        }
+        const backing = first.bin.buffer.byteLength
+        if (copyBuffers) {
+          checks++
+          if (backing > 256 * 1024) fail(context, `copyBuffers:true output backing is ${backing}`)
+        } else {
+          checks++
+          if (backing <= 256 * 1024) fail(context, `copyBuffers:false output did not view core memory (${backing})`)
+        }
+        serializer.deserialize(serializer.serialize({ bin: Buffer.from([9, 9, 9]) }))
+        const expected = copyBuffers ? '1,2,3,4' : '9,9'
+        const actual = first.bin.join(',')
+        checks++
+        if (copyBuffers ? actual !== expected : !actual.startsWith(expected)) {
+          fail(context, `after next decode expected ${copyBuffers ? expected : expected + ',...'}, got ${actual}`)
+        }
+      } catch (err) {
+        fail(context, `${err && err.name}: ${err && err.message}`)
+      } finally {
+        try { serializer.destroy && serializer.destroy() } catch {}
+      }
+    }
+  }
+}
+
+async function writeBlockWithOptions (Writer, packrOptions, value) {
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  const writer = Writer.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0, packrOptions })
+  try {
+    await withTimeout(writer.write(value), 5000, 'BlockFrameStream option write')
+    await withTimeout(writer.flush(), 5000, 'BlockFrameStream option flush')
+    return Buffer.concat(chunks)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function readBlockWithOptions (Reader, packrOptions, wire) {
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  let sourceError = null
+  receive.on('error', (err) => { sourceError = err })
+  const reader = Reader.createBlockFrameStream(receive, { blockSize: 1 << 20, flushInterval: 0, packrOptions })
+  try {
+    for (let offset = 0; offset < wire.length; offset += 41) {
+      receive.write(wire.subarray(offset, Math.min(offset + 41, wire.length)))
+    }
+    if (sourceError) return { error: sourceError }
+    let value
+    try {
+      value = await withTimeout(reader.read(), 5000, 'BlockFrameStream option read')
+    } catch (err) {
+      return { error: sourceError || err }
+    }
+    if (sourceError) return { error: sourceError }
+    const pending = reader.read()
+    receive.end()
+    let end
+    try {
+      end = await withTimeout(pending, 5000, 'BlockFrameStream option eof')
+    } catch (err) {
+      return { error: sourceError || err }
+    }
+    if (sourceError) return { error: sourceError }
+    if (end !== null && end !== undefined) return { error: new Error(`expected clean end, got ${valueText(end)}`) }
+    return { value }
+  } finally {
+    try { reader.destroy() } catch {}
+    try { receive.destroy() } catch {}
+  }
+}
+
+async function testBlockPackrOptions (Old, Candidate) {
+  const shared = { x: 1 }
+  const cyclic = { name: 'cyc' }
+  cyclic.self = cyclic
+  const values = {
+    map: new Map([['a', 1], ['b', { c: 2 }]]),
+    big: 1234567890123456789n,
+    shared: { a: shared, b: shared },
+    cyclic,
+    binary: { bin: Buffer.from([1, 2, 3, 4]) },
+  }
+  // mapsAsObjects:false alone is identical to 0.2.8 BlockFrameStream default
+  // (both decode maps as Map), so only JsonSerializer options covers that case.
+  const cases = [
+    { name: 'useRecords', packrOptions: { useRecords: false }, entries: ['map', 'shared'], changesWriting: true, effect: 'record' },
+    { name: 'int64AsType', packrOptions: { int64AsType: 'number' }, entries: ['big'], effect: 'number' },
+    { name: 'structuredClone', packrOptions: { structuredClone: true }, entries: ['shared', 'cyclic'], changesWriting: true, effect: 'clone' },
+    { name: 'copyBuffers', packrOptions: { copyBuffers: false }, entries: ['binary'], effect: 'copy' },
+  ]
+  for (const testCase of cases) {
+    for (const valueName of testCase.entries) {
+      const value = values[valueName]
+      const context = `feature=blockPackrOptions option=${testCase.name} value=${valueName}`
+      try {
+        const oldWire = await writeBlockWithOptions(Old, testCase.packrOptions, value)
+        const newWire = await writeBlockWithOptions(Candidate, testCase.packrOptions, value)
+        if (testCase.changesWriting) {
+          checks++
+          if (!oldWire.equals(newWire)) {
+            fail(`${context} bytes`, `wire bytes differ old=${oldWire.toString('hex')} new=${newWire.toString('hex')}`)
+          }
+        }
+        const baseline = await readBlockWithOptions(Old, testCase.packrOptions, oldWire)
+        if (baseline.error) {
+          checks++
+          fail(context, `0.2.8 baseline read failed: ${baseline.error.name}: ${baseline.error.message}`)
+          continue
+        }
+        const results = { 'old->old': baseline }
+        for (const [direction, Reader, wire] of [
+          ['old->new', Candidate, oldWire],
+          ['new->old', Old, newWire],
+          ['new->new', Candidate, newWire],
+        ]) {
+          const actual = await readBlockWithOptions(Reader, testCase.packrOptions, wire)
+          results[direction] = actual
+          checks++
+          if (actual.error) {
+            fail(`${context} direction=${direction}`, `${actual.error.name}: ${actual.error.message}`)
+          } else {
+            const issue = compareValues(actual.value, baseline.value)
+            if (issue) fail(`${context} direction=${direction}`, issue)
+          }
+        }
+        if (testCase.changesWriting) {
+          let defaultWire = null
+          let defaultError = null
+          try {
+            defaultWire = await writeBlockWithOptions(Old, {}, value)
+          } catch (err) {
+            defaultError = err
+          }
+          if (defaultWire) {
+            checks++
+            if (defaultWire.equals(oldWire)) fail(`${context} effect`, 'option did not change wire bytes in 0.2.8')
+          } else if (!(defaultError && defaultError.name === 'RangeError')) {
+            fail(`${context} effect`, `0.2.8 default block write failed with ${defaultError && defaultError.name}: ${defaultError && defaultError.message}`)
+          }
+        }
+        if (testCase.effect === 'record') {
+          checks++
+          if (valueName === 'map' && baseline.value instanceof Map) {
+            fail(`${context} effect`, '0.2.8 block useRecords:false decoded Map as Map')
+          }
+          if (valueName === 'shared' && baseline.value instanceof Map) {
+            fail(`${context} effect`, '0.2.8 block useRecords:false decoded shared object as Map')
+          }
+        } else if (testCase.effect === 'number') {
+          checks++
+          if (typeof baseline.value !== 'number' || baseline.value !== 1234567890123456800) {
+            fail(`${context} effect`, `0.2.8 block int64AsType:number produced ${valueText(baseline.value)}`)
+          }
+          const defaultRead = await readBlockWithOptions(Old, {}, oldWire)
+          checks++
+          if (defaultRead.error || typeof defaultRead.value !== 'bigint') {
+            fail(`${context} effect`, '0.2.8 default block read did not produce BigInt')
+          }
+        } else if (testCase.effect === 'clone') {
+          if (valueName === 'shared') {
+            checks++
+            if (baseline.value.a !== baseline.value.b) fail(`${context} effect`, '0.2.8 block structuredClone:true did not preserve shared reference')
+          } else {
+            checks++
+            if (baseline.value.self !== baseline.value) fail(`${context} effect`, '0.2.8 block structuredClone:true did not preserve cycle')
+          }
+        } else if (testCase.effect === 'copy') {
+          const baselineBacking = baseline.value.bin.buffer.byteLength
+          const newNew = results['new->new']
+          checks++
+          if (baselineBacking <= 256 * 1024) fail(`${context} effect`, `0.2.8 copyBuffers:false backing ${baselineBacking} is not an aliased core view`)
+          checks++
+          if (newNew.error || newNew.value.bin.buffer.byteLength <= 256 * 1024) {
+            fail(`${context} effect`, `new block copyBuffers:false backing ${newNew.error ? newNew.error.message : newNew.value.bin.buffer.byteLength}`)
+          }
+          const oldDefault = await readBlockWithOptions(Old, {}, oldWire)
+          const newDefault = await readBlockWithOptions(Candidate, {}, newWire)
+          checks++
+          if (oldDefault.error || oldDefault.value.bin.buffer.byteLength > 256 * 1024) {
+            fail(`${context} effect`, `0.2.8 block default backing ${oldDefault.error ? oldDefault.error.message : oldDefault.value.bin.buffer.byteLength}`)
+          }
+          checks++
+          if (newDefault.error || newDefault.value.bin.buffer.byteLength > 256 * 1024) {
+            fail(`${context} effect`, `new block default backing ${newDefault.error ? newDefault.error.message : newDefault.value.bin.buffer.byteLength}`)
+          }
+        }
+      } catch (err) {
+        fail(context, `${err && err.name}: ${err && err.message}`)
+      }
+    }
+  }
+}
+
+async function writeBlockMultiCopyBuffers (Lib, values) {
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  const writer = Lib.createBlockFrameStream(sink, {
+    blockSize: 1 << 20,
+    flushInterval: 0,
+    packrOptions: { copyBuffers: false },
+  })
+  try {
+    await withTimeout(writer.writeV(values), 5000, 'BlockFrameStream multi writeV')
+    await withTimeout(writer.flush(), 5000, 'BlockFrameStream multi flush')
+    return Buffer.concat(chunks)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function readBlockMultiCopyBuffers (Lib, wire, expected) {
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  let sourceError = null
+  receive.on('error', (err) => { sourceError = err })
+  const reader = Lib.createBlockFrameStream(receive, {
+    blockSize: 1 << 20,
+    flushInterval: 0,
+    packrOptions: { copyBuffers: false },
+  })
+  const issues = []
+  const got = []
+  const pending = reader.read()
+  receive.write(wire)
+  try {
+    for (let i = 0; i < expected.length; i++) {
+      let value
+      try {
+        value = await withTimeout(i === 0 ? pending : reader.read(), 5000, `BlockFrameStream multi read ${i}`)
+      } catch (err) {
+        issues.push(`read[${i}] ${err.name}: ${err.message}`)
+        break
+      }
+      got.push(value)
+      const issue = compareValues(value, expected[i])
+      if (issue) issues.push(`immediate[${i}] ${issue}`)
+    }
+    if (got.length === expected.length) {
+      await new Promise((resolve) => setImmediate(resolve))
+      for (let i = 0; i < got.length; i++) {
+        const issue = compareValues(got[i], expected[i])
+        if (issue) issues.push(`after-block[${i}] ${issue}`)
+      }
+    }
+    if (sourceError) issues.push(`source error ${sourceError.message}`)
+  } finally {
+    try { reader.destroy() } catch {}
+    try { receive.destroy() } catch {}
+  }
+  return { got, issues }
+}
+
+async function testBlockCopyBuffersMulti (Old, Candidate) {
+  const values = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, buf: Buffer.alloc(4, i + 1) }))
+  const wires = {}
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `feature=blockCopyBuffersMulti writer=${label}`
+    try {
+      const wire = await writeBlockMultiCopyBuffers(Lib, values)
+      checks++
+      if (wire.length < 8) {
+        fail(context, `wire too short: ${wire.length}`)
+        continue
+      }
+      const decompressedLen = wire.readUInt32LE(0)
+      const compressedLen = wire.readUInt32LE(4)
+      if (decompressedLen === 0 || wire.length !== 8 + compressedLen) {
+        fail(context, `expected one block, decompressedLen=${decompressedLen} compressedLen=${compressedLen} wireLength=${wire.length}`)
+      }
+      wires[label] = wire
+    } catch (err) {
+      fail(context, `${err && err.name}: ${err && err.message}`)
+    }
+  }
+  for (const [writerLabel, wire] of Object.entries(wires)) {
+    for (const [readerLabel, Lib] of [['old', Old], ['candidate', Candidate]]) {
+      const context = `feature=blockCopyBuffersMulti writer=${writerLabel} reader=${readerLabel}`
+      const { issues } = await readBlockMultiCopyBuffers(Lib, wire, values)
+      checks++
+      if (issues.length > 0) fail(context, issues.slice(0, 6).join('; '))
+    }
+  }
+}
+
+function testMsgpackrNotLoaded () {
+  const result = spawnSync(process.execPath, [__filename, '--no-msgpackr-child'], {
+    encoding: 'utf8',
+    env: { ...process.env, JSERIAL_OLD: process.env.JSERIAL_OLD || '' },
+    timeout: 30000,
+  })
+  checks++
+  if (result.status !== 0) {
+    const output = (result.stderr || result.stdout || '').trim().split('\n').slice(0, 3).join(' | ')
+    fail('msgpackr-not-loaded', output || `child exited ${result.status}`)
+  }
+}
+
+async function noMsgpackrChildMain () {
+  const Json = require('../lib/jserial')
+  registerSimpleExtension(Json)
+  const serializer = new Json({ options: { copyBuffers: true } })
+  const value = {
+    text: '한글 core',
+    when: new Date(1790000000123),
+    big: 1n << 80n,
+    set: new Set([1, 'two']),
+    binary: Buffer.from([1, 2, 3]),
+    typed: new Float64Array([1.5, -0]),
+    regex: /ab/gi,
+    error: new TypeError('core', { cause: new Error('cause') }),
+    ext: new SimpleExt(7),
+  }
+  const expected = {
+    ...value,
+    error: expectedDecodedError(TypeError, 'core', 'cause'),
+  }
+  const frame = serializer.serialize(value)
+  if (frame instanceof Error) throw frame
+  const got = serializer.deserialize(frame)
+  if (got instanceof Error) throw got
+  const issue = compareValues(got, expected)
+  if (issue) throw new Error(issue)
+  serializer.serializeView({ a: 1 })
+  serializer.deserializeView(serializer.serialize({ a: 1 }))
+  const optionValue = {
+    text: '한글 option',
+    when: new Date(1790000000123),
+    big: 1n << 40n,
+    set: new Set([1, 'two']),
+    binary: Buffer.from([1, 2, 3]),
+  }
+  for (const [label, config] of [
+    ['default constructor', {}],
+    ['empty options', { options: {} }],
+    ['copyBuffers false', { options: { copyBuffers: false } }],
+    ['copyBuffers true', { options: { copyBuffers: true } }],
+  ]) {
+    const optionSerializer = new Json(config)
+    try {
+      const optionFrame = optionSerializer.serialize(optionValue)
+      if (optionFrame instanceof Error) throw optionFrame
+      const optionGot = optionSerializer.deserialize(optionFrame)
+      if (optionGot instanceof Error) throw optionGot
+      const optionIssue = compareValues(optionGot, optionValue)
+      if (optionIssue) throw new Error(`JsonSerializer ${label}: ${optionIssue}`)
+    } finally {
+      try { optionSerializer.destroy && optionSerializer.destroy() } catch {}
+    }
+  }
+  const dictNamespace = nextNamespace('nomsg-dict')
+  try {
+    const dict = new Json({ namespace: dictNamespace, options: { copyBuffers: true } })
+    const dictValue = { profile: { id: 1, nested: { a: 1 } } }
+    const dictFrame = dict.serializeWithDictionary(dictValue)
+    if (dictFrame instanceof Error) throw dictFrame
+    const dictGot = dict.deserializeWithDictionary(dictFrame)
+    if (dictGot instanceof Error) throw dictGot
+    const dictIssue = compareValues(dictGot, dictValue)
+    if (dictIssue) throw new Error(dictIssue)
+  } finally {
+    cleanupNamespace(dictNamespace)
+  }
+  const stream = new PassThrough({ highWaterMark: 1 << 20 })
+  const frameStream = Json.createFrameStream(serializer, stream)
+  await withTimeout(frameStream.write({ frame: 1 }), 5000, 'FrameStream write')
+  const frameGot = await withTimeout(frameStream.read(), 5000, 'FrameStream read')
+  if (compareValues(frameGot, { frame: 1 })) throw new Error('FrameStream mismatch')
+  try { if (typeof frameStream.destroy === 'function') frameStream.destroy() } catch {}
+  stream.destroy()
+  const blockStream = new PassThrough({ highWaterMark: 1 << 20 })
+  const blockFrame = Json.createBlockFrameStream(blockStream, { blockSize: 4096, flushInterval: 0 })
+  await withTimeout(blockFrame.write({ block: 1 }), 5000, 'BlockFrameStream write')
+  await withTimeout(blockFrame.flush(), 5000, 'BlockFrameStream flush')
+  const blockGot = await withTimeout(blockFrame.readV(1), 5000, 'BlockFrameStream read')
+  const blockIssue = compareValues(blockGot, [{ block: 1 }])
+  if (blockIssue) throw new Error(blockIssue)
+  blockFrame.destroy()
+  blockStream.destroy()
+  for (const [label, packrOptions] of [
+    ['empty packrOptions', {}],
+    ['copyBuffers false', { copyBuffers: false }],
+    ['copyBuffers true', { copyBuffers: true }],
+  ]) {
+    const optionStream = new PassThrough({ highWaterMark: 1 << 20 })
+    const optionBlock = Json.createBlockFrameStream(optionStream, {
+      blockSize: 4096,
+      flushInterval: 0,
+      packrOptions,
+    })
+    const optionValue = {
+      block: label,
+      text: '한글 block option',
+      when: new Date(1790000000123),
+      big: 1n << 40n,
+      binary: Buffer.from([1, 2, 3]),
+    }
+    try {
+      await withTimeout(optionBlock.write(optionValue), 5000, `BlockFrameStream ${label} write`)
+      await withTimeout(optionBlock.flush(), 5000, `BlockFrameStream ${label} flush`)
+      const optionGot = await withTimeout(optionBlock.readV(1), 5000, `BlockFrameStream ${label} read`)
+      const optionIssue = compareValues(optionGot, [optionValue])
+      if (optionIssue) throw new Error(`BlockFrameStream ${label}: ${optionIssue}`)
+    } finally {
+      try { optionBlock.destroy() } catch {}
+      try { optionStream.destroy() } catch {}
+    }
+  }
+  const loaded = Object.keys(require.cache).filter((key) => /node_modules[\\/]msgpackr(?:[\\/]|$)/.test(key))
+  if (loaded.length > 0) throw new Error(`msgpackr was loaded: ${loaded.join(', ')}`)
+  process.stdout.write('PASS no msgpackr\n')
+}
+
+function testNativeAccelerationStates () {
+  for (const [name, disabled] of [['enabled', false], ['disabled', true]]) {
+    const env = { ...process.env }
+    delete env.MSGPACKR_NATIVE_ACCELERATION_DISABLED
+    if (disabled) env.MSGPACKR_NATIVE_ACCELERATION_DISABLED = 'true'
+    const result = spawnSync(process.execPath, [__filename, '--native-child'], {
+      encoding: 'utf8',
+      env,
+      timeout: 30000,
+    })
+    checks++
+    if (result.status !== 0) {
+      const output = (result.stderr || result.stdout || '').trim().split('\n').slice(0, 3).join(' | ')
+      fail(`native-acceleration case=${name}`, output || `child exited ${result.status}`)
+    }
+  }
+}
+
+function nativeChildMain () {
+  const Json = require('../lib/jserial')
+  const disabled = process.env.MSGPACKR_NATIVE_ACCELERATION_DISABLED === 'true'
+  const expectedEnabled = !disabled
+  if (Json.isNativeAccelerationEnabled !== expectedEnabled) {
+    throw new Error(`isNativeAccelerationEnabled expected ${expectedEnabled}, got ${String(Json.isNativeAccelerationEnabled)}`)
+  }
+  const serializer = new Json({ options: { copyBuffers: true } })
+  const value = {
+    text: '한글 native',
+    when: new Date(1790000000123),
+    big: 1n << 70n,
+    set: new Set([1, 'a']),
+    binary: Buffer.from([1, 2, 3]),
+    typed: new Float64Array([1.5, -0]),
+    regex: /ab/gi,
+  }
+  const frame = serializer.serialize(value)
+  if (frame instanceof Error) throw frame
+  const got = serializer.deserialize(frame)
+  if (got instanceof Error) throw got
+  const issue = compareValues(got, value)
+  if (issue) throw new Error(issue)
+  if (Json.isNativeAccelerationEnabled !== expectedEnabled) {
+    throw new Error(`isNativeAccelerationEnabled changed to ${String(Json.isNativeAccelerationEnabled)} after roundtrip`)
+  }
+  process.stdout.write(`PASS native child ${disabled ? 'disabled' : 'enabled'}\n`)
+}
+
+function testNoCodegenChild () {
+  const result = spawnSync(process.execPath, ['--disallow-code-generation-from-strings', __filename, '--codegen-child'], {
+    encoding: 'utf8',
+    env: { ...process.env, JSERIAL_OLD: process.env.JSERIAL_OLD || '' },
+    timeout: 30000,
+  })
+  checks++
+  if (result.status !== 0) {
+    const output = (result.stderr || result.stdout || '').trim().split('\n').slice(0, 3).join(' | ')
+    fail('codegen-child', output || `child exited ${result.status}`)
+  }
+}
+
+async function codegenChildMain () {
+  const Json = require('../lib/jserial')
+  registerSimpleExtension(Json)
+  const serializer = new Json({ options: { copyBuffers: true } })
+  const values = [
+    { text: '한글', date: new Date(1790000000123), big: 1n << 80n, set: new Set([1, 'a']) },
+    { buffer: Buffer.from([1, 2, 3]), u8: Uint8Array.from([4, 5]), typed: new Float64Array([1.5, -0]) },
+    { regex: /ab/gi, error: new TypeError('boom', { cause: new Error('cause') }) },
+    { ext: new SimpleExt(9), undef: undefined, fn: undefined },
+  ]
+  for (const value of values) {
+    const frame = serializer.serialize(value)
+    if (frame instanceof Error) throw frame
+    const got = serializer.deserialize(frame)
+    if (got instanceof Error) throw got
+    const expected = value.error instanceof Error
+      ? { ...value, error: expectedDecodedError(TypeError, 'boom', 'cause') }
+      : value
+    const issue = compareValues(got, expected)
+    if (issue) throw new Error(issue)
+  }
+  const namespace = nextNamespace('codegen')
+  try {
+    const dict = new Json({ namespace, options: { copyBuffers: true } })
+    const value = { profile: { id: 1, nested: { a: '한글' } } }
+    const frame = dict.serializeWithDictionary(value)
+    if (frame instanceof Error) throw frame
+    const got = dict.deserializeWithDictionary(frame)
+    if (got instanceof Error) throw got
+    const issue = compareValues(got, value)
+    if (issue) throw new Error(issue)
+  } finally {
+    cleanupNamespace(namespace)
+  }
+  process.stdout.write('PASS codegen child\n')
+}
+
+async function main () {
+  if (!process.env.JSERIAL_OLD) {
+    console.error('FAIL JSERIAL_OLD must point to the 0.2.8 lib/jserial.js')
+    process.exitCode = 1
+    return
+  }
+  let Old
+  try {
+    Old = require(path.resolve(process.env.JSERIAL_OLD))
+  } catch (err) {
+    console.error(`FAIL cannot load JSERIAL_OLD: ${err && err.message}`)
+    process.exitCode = 1
+    return
+  }
+  registerSimpleExtension(Candidate)
+  registerSimpleExtension(Old)
+  testValues(Old, Candidate)
+  testManyShapes(Old, Candidate)
+  testInvalidFrames(Old, Candidate)
+  runNested(Candidate)
+  testDictionaryInProcess(Old, Candidate)
+  testDictionaryAcrossProcesses(Old, Candidate)
+  testJsonSerializerOptions(Old, Candidate)
+  testCopyBuffersAlias(Old, Candidate)
+  await testBlockStreams(Old, Candidate)
+  await testBlockPackrOptions(Old, Candidate)
+  await testBlockCopyBuffersMulti(Old, Candidate)
+  testMsgpackrNotLoaded()
+  testNoCodegenChild()
+  testNativeAccelerationStates()
+  if (failures.length > 0) {
+    console.error(`FAIL ${failures.length} check(s) failed:`)
+    for (const failure of failures) console.error(`- ${failure}`)
+    process.exitCode = 1
+  } else {
+    console.log(`PASS core compatibility (${checks} checks)`)
+  }
+}
+
+if (require.main === module) {
+  const mode = process.argv[2]
+  const run = mode === '--dict-child'
+    ? async () => dictChildMain()
+    : mode === '--no-msgpackr-child'
+      ? noMsgpackrChildMain
+      : mode === '--codegen-child'
+        ? codegenChildMain
+        : mode === '--native-child'
+          ? nativeChildMain
+          : main
+  Promise.resolve().then(run).catch((err) => {
+    console.error(err && err.stack ? err.stack : String(err))
+    process.exit(1)
+  })
+}
