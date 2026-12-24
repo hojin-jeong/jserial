@@ -1,6 +1,5 @@
 'use strict'
 
-const fs = require('node:fs')
 const path = require('node:path')
 const { PassThrough, Writable } = require('node:stream')
 const { spawnSync } = require('node:child_process')
@@ -192,13 +191,13 @@ function directionsFor (Old, Candidate) {
   ]
 }
 
-async function compareBlockDirections (def, ctx, label) {
+async function compareDirections (def, ctx, label, runDirection) {
   let baseline = null
   for (const [dirLabel, WLib, RLib] of directionsFor(ctx.Old, ctx.Candidate)) {
     const context = `${def.id} ${label} direction=${dirLabel}`
     let outcome
     try {
-      outcome = await runBlockDirection(def, ctx, WLib, RLib, context)
+      outcome = await runDirection(WLib, RLib, context)
     } catch (err) {
       outcome = { results: [], error: `${err.name}: ${err.message}` }
     }
@@ -231,18 +230,28 @@ function registerBlockExtension (def, ctx) {
 
 async function runBlockDefinition (def, ctx) {
   registerBlockExtension(def, ctx)
-  await compareBlockDirections(def, ctx, 'block')
+  await compareDirections(def, ctx, 'block', (WLib, RLib, context) => runBlockDirection(def, ctx, WLib, RLib, context))
 }
 
 const sharedPackedDecoded = (x) => ({ x })
 
+function payloadFor (x, size) {
+  const payload = Buffer.allocUnsafe(size)
+  for (let i = 0; i < size; i++) payload[i] = (i * 37 + x * 11) & 0xff
+  return payload
+}
+
 function defineBlockDefinitions () {
-  const payloadDecoded = (x, c) => ({
-    len: c.size,
-    first: c.size > 0 ? x : null,
-    last: c.size > 0 ? x : null,
-    isBuffer: true,
-  })
+  const payloadDecoded = (x, c) => {
+    const payload = payloadFor(x, c.size)
+    return {
+      len: c.size,
+      payload,
+      first: payload.length > 0 ? payload[0] : null,
+      last: payload.length > 0 ? payload[payload.length - 1] : null,
+      isBuffer: true,
+    }
+  }
   const payloadExtension = (ExtValue, asUint8Array) => ({
     pack (value) {
       return asUint8Array ? Uint8Array.from(value.payload) : Buffer.from(value.payload)
@@ -250,6 +259,7 @@ function defineBlockDefinitions () {
     unpack (data) {
       return new ExtValue({
         len: data.length,
+        payload: Buffer.from(data),
         first: data.length > 0 ? data[0] : null,
         last: data.length > 0 ? data[data.length - 1] : null,
         isBuffer: Buffer.isBuffer(data),
@@ -261,7 +271,7 @@ function defineBlockDefinitions () {
       id: 'payload-buffer',
       kind: 'block',
       cases: PAYLOAD_SIZES.map((size) => ({ size })),
-      makeValue: (ExtValue, x, c) => new ExtValue({ payload: Buffer.alloc(c.size, x) }),
+      makeValue: (ExtValue, x, c) => new ExtValue({ payload: payloadFor(x, c.size) }),
       makeExtension: (ExtValue) => payloadExtension(ExtValue, false),
       decoded: payloadDecoded,
     },
@@ -269,7 +279,7 @@ function defineBlockDefinitions () {
       id: 'payload-u8',
       kind: 'block',
       cases: PAYLOAD_SIZES.map((size) => ({ size })),
-      makeValue: (ExtValue, x, c) => new ExtValue({ payload: Buffer.alloc(c.size, x) }),
+      makeValue: (ExtValue, x, c) => new ExtValue({ payload: payloadFor(x, c.size) }),
       makeExtension: (ExtValue) => payloadExtension(ExtValue, true),
       decoded: payloadDecoded,
     },
@@ -726,28 +736,7 @@ async function runWriteSurfaces (def, ctx) {
     ['block', (ctxForRun, WLib, RLib, context) => runBlockDirection(def, ctxForRun, WLib, RLib, context)],
   ]
   for (const [surfaceName, runSurface] of surfaces) {
-    let baseline = null
-    for (const [dirLabel, WLib, RLib] of directionsFor(Old, Candidate)) {
-      const context = `${def.id} ${surfaceName} direction=${dirLabel}`
-      let outcome
-      try {
-        outcome = await runSurface(ctx, WLib, RLib, context)
-      } catch (err) {
-        outcome = { results: [], error: `${err.name}: ${err.message}` }
-      }
-      if (outcome.error) {
-        report.fail(context, outcome.error)
-        continue
-      }
-      if (dirLabel === 'old->old') {
-        baseline = outcome.results
-        verifyBaseline(def, ctx, baseline, context)
-      } else if (!baseline) {
-        report.fail(`${context} baseline`, 'old->old direction did not produce a baseline')
-      } else {
-        compareResultSets(report, baseline, outcome.results, context)
-      }
-    }
+    await compareDirections(def, ctx, surfaceName, (WLib, RLib, context) => runSurface(ctx, WLib, RLib, context))
   }
 }
 
@@ -829,16 +818,28 @@ async function runNewPackUndefined (def, ctx) {
   const writer = createBlockWriter(New, def.id)
   try {
     let rejected = null
+    let timedOut = null
     try {
-      await withTimeout(writer.writer.write(new ExtValue({ x: 7 })), CANDIDATE_TIMEOUT, `${def.id} write`)
+      const attempt = await withTimeout(
+        Promise.resolve().then(() => writer.writer.write(new ExtValue({ x: 7 }))).then(() => ({ error: null }), (error) => ({ error })),
+        CANDIDATE_TIMEOUT, `${def.id} write`)
+      rejected = attempt.error
     } catch (err) {
-      rejected = err
+      timedOut = err
+    }
+    if (timedOut) {
+      report.fail(`${def.id} write`, `timed out: ${timedOut.message}`)
+      return
     }
     if (!rejected) {
       try {
-        await withTimeout(writer.writer.flush(), CANDIDATE_TIMEOUT, `${def.id} flush`)
+        const attempt = await withTimeout(
+          Promise.resolve().then(() => writer.writer.flush()).then(() => ({ error: null }), (error) => ({ error })),
+          CANDIDATE_TIMEOUT, `${def.id} flush`)
+        rejected = attempt.error
       } catch (err) {
-        rejected = err
+        report.fail(`${def.id} flush`, `timed out: ${err.message}`)
+        return
       }
     }
     report.check(`${def.id} rejects`, rejected instanceof Error, rejected ? `got ${rejected.name}: ${rejected.message}` : 'pack undefined was accepted')
