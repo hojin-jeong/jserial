@@ -327,28 +327,35 @@ impl<'a> Enc<'a> {
                     i += 1;
                     let len = raw_len as usize;
                     let code = n;
-                    if code > 255 {
-                        return Err(E_TAPE);
-                    }
                     let end = self.bi.checked_add(len).ok_or(E_TAPE)?;
                     let bytes = self.b.get(self.bi..end).ok_or(E_TAPE)?;
                     self.bi = end;
-                    if self.mode == EncodeMode::Sequential {
-                        hdr(self.mp, len, 0, 0, 0xc4, 0xc5);
-                    } else {
-                        let plen = len + 1;
-                        if plen < 256 {
-                            self.mp.extend_from_slice(&[0xc7, plen as u8]);
-                        } else if plen < 65536 {
-                            self.mp.push(0xc8);
-                            self.mp.extend_from_slice(&(plen as u16).to_be_bytes());
-                        } else {
-                            self.mp.push(0xc9);
-                            self.mp.extend_from_slice(&(plen as u32).to_be_bytes());
+                    if code >= 0x100 {
+                        if code > 0x1ff {
+                            return Err(E_TAPE);
                         }
-                        self.mp.extend_from_slice(&[0x74, code as u8]);
+                        write_ext_data(self.mp, (code & 0xff) as u8, bytes);
+                    } else {
+                        if code > 255 {
+                            return Err(E_TAPE);
+                        }
+                        if self.mode == EncodeMode::Sequential {
+                            hdr(self.mp, len, 0, 0, 0xc4, 0xc5);
+                        } else {
+                            let plen = len + 1;
+                            if plen < 256 {
+                                self.mp.extend_from_slice(&[0xc7, plen as u8]);
+                            } else if plen < 65536 {
+                                self.mp.push(0xc8);
+                                self.mp.extend_from_slice(&(plen as u16).to_be_bytes());
+                            } else {
+                                self.mp.push(0xc9);
+                                self.mp.extend_from_slice(&(plen as u32).to_be_bytes());
+                            }
+                            self.mp.extend_from_slice(&[0x74, code as u8]);
+                        }
+                        self.mp.extend_from_slice(bytes);
                     }
-                    self.mp.extend_from_slice(bytes);
                 }
                 MAP => {
                     if n > MAX_PAYLOAD {

@@ -218,6 +218,9 @@ pub struct Codec {
     pub frame_recv: Vec<u8>,
     /// Read offset into `frame_recv` (frames consumed from the front).
     pub frame_pos: usize,
+    /// Extension decoding kinds indexed by msgpack extension type:
+    /// 0 unknown, 1 write/read marker (fixext1 + child), 2 raw pack/unpack.
+    pub ext_kinds: [u8; 256],
 
     // Last unsupported subtype (JS-only type) for JSON-text errors
     pub subtype: u32,
@@ -253,6 +256,7 @@ impl Default for Codec {
             recv_pos: 0,
             frame_recv: Vec::new(),
             frame_pos: 0,
+            ext_kinds: [0; 256],
             subtype: 0,
         }
     }
