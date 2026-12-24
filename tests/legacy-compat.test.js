@@ -648,6 +648,30 @@ async function readCases (readerStream, source, baseContext, cases, expectedFor,
   }
 }
 
+async function expectCleanEnd (readerStream, source, baseContext, label, checkRead = true) {
+  const context = `${baseContext} case=eof`
+  activeContext = context
+  if (source.state.error) fail(context, source.state.error)
+  if (!checkRead) {
+    // 0.1.17 FrameStream has no end handling, so its read() would never settle.
+    source.stream.end()
+    await new Promise(resolve => setImmediate(resolve))
+    if (source.state.error) fail(context, source.state.error)
+    return
+  }
+  const pending = readerStream.read()
+  source.stream.end()
+  let got
+  try {
+    got = await withTimeout(pending, STREAM_TIMEOUT_MS, label)
+  } catch (err) {
+    if (source.state.error) fail(context, new Error(`${err.message}; stream error: ${source.state.error.message}`))
+    fail(context, err)
+  }
+  if (source.state.error) fail(context, source.state.error)
+  if (got !== null) fail(context, `expected clean end of stream, got ${describe(got)}`)
+}
+
 async function withReader (Reader, create, test) {
   const stream = new PassThrough()
   const source = { stream, state: { error: null } }
@@ -714,8 +738,8 @@ async function testFrameStreams (Candidate, oldClasses) {
           await withReader(Reader, (R, stream) => R.createFrameStream(new R(), stream), async (readerStream, source) => {
             activeContext = `${baseContext} case=feed`
             feedChunks(source.stream, wire, chunkSize)
-            source.stream.end()
             await readCases(readerStream, source, baseContext, values, expectedOf, 'FrameStream read', 'frameStream', `${writer}->${reader}@${chunkSize}`)
+            await expectCleanEnd(readerStream, source, baseContext, 'FrameStream eof', reader !== '0.1.17')
             activeContext = null
           })
         })
@@ -814,7 +838,7 @@ async function testBlockFrameStreams (Candidate, oldClasses) {
               await readCases(readerStream, source, baseContext, [testCase], expectedFor, 'BlockFrameStream read', 'blockFrameStream', countKey)
             }
           }
-          source.stream.end()
+          await expectCleanEnd(readerStream, source, baseContext, 'BlockFrameStream eof')
           activeContext = null
         })
       })
@@ -854,15 +878,25 @@ function assertDictionaryFile (storageRoot, namespace, context) {
 function writeWithDictionary (which, namespace, setName, expectedCount, context) {
   const args = setName ? ['mixed-write', which, namespace, setName] : ['dict-write', which, namespace]
   const result = runWorker(args, undefined, context)
+  if (result && result.failures && result.failures.length > 0) {
+    const failure = result.failures[0]
+    fail(`${context} case=${failure.case}`, failure.message)
+  }
   if (!result || !Array.isArray(result.frames) || result.frames.length !== expectedCount) {
     fail(context, 'writer returned unexpected frame list')
   }
   return result
 }
 
-function readWithDictionary (which, namespace, mode, input, context) {
+function readWithDictionaryResult (which, namespace, mode, input, context) {
   const result = runWorker([mode, which, namespace], input, context)
-  if (result.failures && result.failures.length > 0) {
+  if (!result || !Array.isArray(result.failures)) fail(context, 'reader returned unexpected result')
+  return result
+}
+
+function readWithDictionary (which, namespace, mode, input, context) {
+  const result = readWithDictionaryResult(which, namespace, mode, input, context)
+  if (result.failures.length > 0) {
     const failure = result.failures[0]
     fail(`${context} case=${failure.case}`, failure.message)
   }
@@ -884,7 +918,8 @@ async function testDictionary (storageRoot, createdNamespaces, nextNamespace) {
   const caseNames = dictionaryCases.map(c => c.name)
   // 0.2.6 is excluded as a dictionary writer: not even 0.2.6 can read a frame that introduces a new structure.
   const writers = ['0.1.16', '0.1.17', CANDIDATE]
-  const readers = [CANDIDATE, '0.1.16', '0.1.17', '0.2.6']
+  const readers = ['0.1.16', '0.1.17', '0.2.6', CANDIDATE]
+  const profileIndex = caseNames.indexOf('profile')
   for (const writer of writers) {
     for (const reader of readers) {
       const namespace = nextNamespace('dict')
@@ -895,6 +930,19 @@ async function testDictionary (storageRoot, createdNamespaces, nextNamespace) {
         const frames = writeResult.frames.map(b64 => Buffer.from(b64, 'base64'))
         assertDictionaryFile(storageRoot, namespace, context)
         checkWriterBundles(writer, frames, caseNames, context, ['manyBundles'])
+        if (writer === CANDIDATE && reader !== CANDIDATE) {
+          const emptyNamespace = nextNamespace('empty')
+          createdNamespaces.add(emptyNamespace)
+          const probeContext = `${context} case=profile`
+          try {
+            const probe = readWithDictionaryResult(reader, emptyNamespace, 'dict-read', { frames: [writeResult.frames[profileIndex]] }, probeContext)
+            if (probe.failures.length === 0) {
+              fail(probeContext, `reader ${reader} recovered the profile without the dictionary namespace`)
+            }
+          } finally {
+            cleanupNamespace(storageRoot, emptyNamespace, createdNamespaces)
+          }
+        }
         readWithDictionary(reader, namespace, 'dict-read', { frames: writeResult.frames }, context)
         count('dictionary', `${writer}->${reader}`, frames.length)
       } finally {
@@ -998,12 +1046,22 @@ function workerMain () {
   if (mode === 'dict-write' || mode === 'mixed-write') {
     const serializer = new C(namespace)
     const cases = mode === 'dict-write' ? makeDictionaryCases() : makeMixedSets()[setName]
-    const frames = cases.map((testCase) => {
-      const frame = serializer.serializeWithDictionary(testCase.value)
-      if (!(frame instanceof Uint8Array)) throw new Error(`serializeWithDictionary failed for ${testCase.name}: ${frame && frame.message ? frame.message : String(frame)}`)
-      return Buffer.from(frame).toString('base64')
-    })
-    process.stdout.write(JSON.stringify({ frames }))
+    const frames = []
+    const failures = []
+    for (const testCase of cases) {
+      const caseName = (mode === 'mixed-write' ? `${setName}:` : '') + testCase.name
+      try {
+        const frame = serializer.serializeWithDictionary(testCase.value)
+        if (!(frame instanceof Uint8Array)) {
+          throw new Error(`serializeWithDictionary failed: ${frame && frame.message ? frame.message : String(frame)}`)
+        }
+        frames.push(Buffer.from(frame).toString('base64'))
+      } catch (err) {
+        failures.push({ case: caseName, message: err && err.message ? err.message : String(err) })
+        break
+      }
+    }
+    process.stdout.write(JSON.stringify({ frames, failures }))
     return
   }
   if (mode === 'dict-read' || mode === 'mixed-read') {
