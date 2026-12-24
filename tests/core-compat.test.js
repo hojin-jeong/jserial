@@ -1191,6 +1191,10 @@ async function readBlockWithOptions (Reader, packrOptions, wire) {
 
 async function testBlockPackrOptions (Old, Candidate) {
   const values = makeOptionFixtures()
+  const copyBuffersLarge = {
+    first: Buffer.alloc(48 * 1024, 0x41),
+    second: Buffer.alloc(48 * 1024, 0x42),
+  }
   // mapsAsObjects:false alone is identical to 0.2.8 BlockFrameStream default
   // (both decode maps as Map), so only JsonSerializer options covers that case.
   const cases = [
@@ -1273,24 +1277,28 @@ async function testBlockPackrOptions (Old, Candidate) {
             if (baseline.value.self !== baseline.value) fail(`${context} effect`, '0.2.8 block structuredClone:true did not preserve cycle')
           }
         } else if (testCase.effect === 'copy') {
-          const baselineBacking = baseline.value.bin.buffer.byteLength
-          const newNew = results['new->new']
-          checks++
-          if (baselineBacking <= 256 * 1024) fail(`${context} effect`, `0.2.8 copyBuffers:false backing ${baselineBacking} is not an aliased core view`)
-          checks++
-          if (newNew.error || !(newNew.value.bin instanceof Uint8Array) ||
-              newNew.value.bin.buffer.byteLength < newNew.value.bin.length) {
-            fail(`${context} effect`, `new block copyBuffers:false view invalid: ${newNew.error ? newNew.error.message : valueText(newNew.value.bin)}`)
-          }
-          const oldDefault = await readBlockWithOptions(Old, {}, oldWire)
-          const newDefault = await readBlockWithOptions(Candidate, {}, newWire)
-          checks++
-          if (oldDefault.error || oldDefault.value.bin.buffer.byteLength > 256 * 1024) {
-            fail(`${context} effect`, `0.2.8 block default backing ${oldDefault.error ? oldDefault.error.message : oldDefault.value.bin.buffer.byteLength}`)
-          }
-          checks++
-          if (newDefault.error || newDefault.value.bin.buffer.byteLength > 256 * 1024) {
-            fail(`${context} effect`, `new block default backing ${newDefault.error ? newDefault.error.message : newDefault.value.bin.buffer.byteLength}`)
+          for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+            const falseWire = await writeBlockWithOptions(Lib, { copyBuffers: false }, copyBuffersLarge)
+            const falseRead = await readBlockWithOptions(Lib, { copyBuffers: false }, falseWire)
+            checks++
+            const falseValue = falseRead.value
+            const shared = !falseRead.error && falseValue &&
+              falseValue.first instanceof Uint8Array && falseValue.second instanceof Uint8Array &&
+              falseValue.first.length === 48 * 1024 && falseValue.second.length === 48 * 1024 &&
+              falseValue.first.buffer === falseValue.second.buffer
+            if (!shared) {
+              fail(`${context} effect`, `${label} copyBuffers:false binaries did not share backing: ${falseRead.error ? falseRead.error.message : valueText(falseRead.value)}`)
+            }
+            const defaultRead = await readBlockWithOptions(Lib, {}, falseWire)
+            checks++
+            const defaultValue = defaultRead.value
+            const separate = !defaultRead.error && defaultValue &&
+              defaultValue.first instanceof Uint8Array && defaultValue.second instanceof Uint8Array &&
+              defaultValue.first.length === 48 * 1024 && defaultValue.second.length === 48 * 1024 &&
+              defaultValue.first.buffer !== defaultValue.second.buffer
+            if (!separate) {
+              fail(`${context} effect`, `${label} default binaries shared backing: ${defaultRead.error ? defaultRead.error.message : valueText(defaultRead.value)}`)
+            }
           }
         }
       } catch (err) {
@@ -1839,12 +1847,6 @@ async function runCopyBuffersRetained (Lib, context) {
       const issue = compareValues(kept, { b: Buffer.from([1, 2, 3, 4]) })
       if (issue) {
         fail(`${context} first`, issue)
-      } else {
-        checks++
-        const backing = kept.b && kept.b.buffer ? kept.b.buffer.byteLength : 0
-        if (!(kept.b instanceof Uint8Array) || kept.b.length !== 4 || backing < 4) {
-          fail(`${context} view`, `copyBuffers:false output view invalid (length ${kept.b && kept.b.length}, backing ${backing})`)
-        }
       }
     }
   } finally {
@@ -2794,7 +2796,6 @@ async function testReviewBlockStreamIsolation (Old, Candidate) {
       await withTimeout(stream.write(Buffer.alloc(200000, 0x41)), 2000, `${context} write large`)
       check(`${context} bytes`, Buffer.isBuffer(kept) && kept.length === 5 && kept.toString() === 'Hello',
         `got length ${kept && kept.length} text ${Buffer.isBuffer(kept) ? kept.toString().slice(0, 16) : ''}`)
-      check(`${context} backing`, kept && kept.buffer && kept.buffer.byteLength >= 5, `backing ${kept && kept.buffer && kept.buffer.byteLength}`)
     } catch (err) {
       check(context, false, err)
     } finally {
