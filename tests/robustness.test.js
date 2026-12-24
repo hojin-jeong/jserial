@@ -1170,20 +1170,29 @@ async function testBlockShapeRollback () {
   }
   const core = trackedInstances[0]
   try {
+    check('shape-rollback core captured', !!core, `trackedInstances.length=${trackedInstances.length}`)
     await writer.write({ keep: 1 })
     let rejected = 0
+    let unexpected = 0
     for (let i = 0; i < 2000; i++) {
       try {
-        await writer.write({ ['id' + i]: Symbol() })
-      } catch {
-        rejected++
+        await withTimeout(writer.write({ ['id' + i]: Symbol() }), READ_TIMEOUT_MS, `shape-rollback reject[${i}]`)
+        unexpected++
+      } catch (err) {
+        if (err instanceof Error && err.name === 'Error' && err.message === 'Unknown type: symbol') {
+          rejected++
+        } else {
+          unexpected++
+          if (!noteTrap('shape-rollback reject', err)) fail('shape-rollback reject', `${err && err.name}: ${err && err.message}`)
+        }
       }
     }
-    check('shape-rollback rejected', rejected === 2000, `rejected ${rejected}/2000`)
+    check('shape-rollback rejected', rejected === 2000 && unexpected === 0,
+      `rejected ${rejected}/2000 unexpected ${unexpected}`)
     await writer.write(5)
     await writer.flush()
-    const entries = core && core.shapeRoot && core.shapeRoot.m ? core.shapeRoot.m.size : 0
-    check('shape-rollback trie', entries <= 1, `shapeRoot.m.size=${entries}`)
+    const entries = core && core.shapeRoot && core.shapeRoot.m ? core.shapeRoot.m.size : -1
+    check('shape-rollback trie', entries >= 0 && entries <= 1, `shapeRoot.m.size=${entries}`)
     const { values } = await readBlockWire(chunks, 2, 'shape-rollback-read')
     check('shape-rollback values', values.length === 2 &&
       isDeepStrictEqual(values[0], { keep: 1 }) && values[1] === 5,

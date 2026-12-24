@@ -2589,8 +2589,8 @@ async function runReviewBlockNested (Lib, mode, context) {
   const stream = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
   const nestedPromises = []
   try {
-    await stream.write('before')
-    await stream.write({
+    await withTimeout(stream.write('before'), 2000, `${context} write before`)
+    await withTimeout(stream.write({
       get x () {
         try {
           let promise
@@ -2604,21 +2604,165 @@ async function runReviewBlockNested (Lib, mode, context) {
         }
         return 5
       }
-    })
+    }), 2000, `${context} write value`)
     for (const promise of nestedPromises) {
-      try { await promise } catch {}
+      try { await withTimeout(promise, 2000, `${context} nested`) } catch {}
     }
-    await stream.write('after')
-    await stream.flush()
+    await withTimeout(stream.write('after'), 2000, `${context} write after`)
+    await withTimeout(stream.flush(), 2000, `${context} flush`)
     const count = mode === 'flush' ? 3 : 4
     const values = []
     for (let i = 0; i < count; i++) {
       values.push(await withTimeout(stream.read(), 2000, `${context} read[${i}]`))
     }
-    return { values, errors }
+    const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+    return { values, errors, endIssue }
   } catch (err) {
     fail(context, err)
     return null
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+async function runReviewNestedSnapshot (context) {
+  class SnapshotExt {
+    constructor (data) {
+      this.data = data
+    }
+  }
+  if (typeof Candidate.addExtension === 'function') {
+    Candidate.addExtension({
+      Class: SnapshotExt,
+      type: 42,
+      write (value) { return value.data },
+      read (data) { return new SnapshotExt(data) },
+    })
+  }
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Candidate.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  let nested = null
+  try {
+    const msg = {
+      n: 1,
+      date: new Date(1700000000000),
+      big: 1234567890123456789n,
+      set: new Set([1, 'two']),
+      map: new Map([['k', 2], ['bin', Buffer.from('m')]]),
+      bin: Buffer.from('abc'),
+      typed: new Uint16Array([1, 2, 3]),
+      re: /a+b/gi,
+      err: new TypeError('inner error'),
+      ext: new SnapshotExt({ x: 7 }),
+      undef: undefined,
+    }
+    const expected = {
+      n: 1,
+      date: new Date(1700000000000),
+      big: 1234567890123456789n,
+      set: [1, 'two'],
+      map: new Map([['k', 2], ['bin', Buffer.from('m')]]),
+      bin: Buffer.from('abc'),
+      typed: Buffer.from([1, 0, 2, 0, 3, 0]),
+      re: ['a+b', 'gi'],
+      err: ['TypeError', 'inner error', undefined],
+      ext: new SnapshotExt({ x: 7 }),
+      undef: undefined,
+    }
+    await withTimeout(stream.write({
+      get x () {
+        nested = stream.write(msg)
+        nested.catch((err) => errors.push(err))
+        msg.n = 2
+        msg.bin[0] = 0x7a
+        return 5
+      }
+    }), 2000, `${context} write outer`)
+    await withTimeout(nested, 2000, `${context} nested write`)
+    await withTimeout(stream.flush(), 2000, `${context} flush`)
+    const outer = await withTimeout(stream.read(), 2000, `${context} read outer`)
+    const snapshot = await withTimeout(stream.read(), 2000, `${context} read snapshot`)
+    const outerIssue = compareValues(outer, { x: 5 })
+    check(`${context} outer`, !outerIssue, outerIssue || '')
+    const snapshotIssue = compareValues(snapshot, expected)
+    check(`${context} snapshot`, !snapshotIssue, snapshotIssue || '')
+    const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+    check(`${context} eof`, !endIssue, endIssue || '')
+    check(`${context} errors`, errors.length === 0, `got ${errors.length} errors`)
+  } catch (err) {
+    check(context, false, err)
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+async function runReviewNestedOrder (context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Candidate.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  let first = null
+  let second = null
+  try {
+    await withTimeout(stream.write({
+      get x () {
+        first = stream.write('first')
+        second = stream.write('second')
+        first.catch((err) => errors.push(err))
+        second.catch((err) => errors.push(err))
+        return 1
+      }
+    }), 2000, `${context} write outer`)
+    await withTimeout(stream.write('third'), 2000, `${context} write third`)
+    await withTimeout(Promise.all([first, second]), 2000, `${context} nested writes`)
+    await withTimeout(stream.flush(), 2000, `${context} flush`)
+    const values = await withTimeout(stream.readV(4), 2000, `${context} readV`)
+    const issue = compareValues(values, [{ x: 1 }, 'first', 'second', 'third'])
+    check(`${context} values`, !issue, issue || '')
+    const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+    check(`${context} eof`, !endIssue, endIssue || '')
+    check(`${context} errors`, errors.length === 0, `got ${errors.length} errors`)
+  } catch (err) {
+    check(context, false, err)
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+async function runReviewNestedOuterFailure (context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Candidate.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  let nested = null
+  try {
+    const outcome = await settleWithTimeout(stream.write({
+      get a () {
+        nested = stream.write('nested')
+        nested.catch((err) => errors.push(err))
+        return 1
+      },
+      get b () {
+        throw new Error('outer failed')
+      }
+    }), 2000, `${context} outer`)
+    check(`${context} outer rejected`,
+      outcome.state === 'rejected' && outcome.error instanceof Error && outcome.error.message === 'outer failed',
+      `got ${outcome.state}${outcome.error ? ` ${outcome.error.message}` : ''}`)
+    await withTimeout(nested, 2000, `${context} nested write`)
+    await withTimeout(stream.flush(), 2000, `${context} flush`)
+    const value = await withTimeout(stream.read(), 2000, `${context} read`)
+    check(`${context} value`, value === 'nested', `got ${valueText(value)}`)
+    const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+    check(`${context} eof`, !endIssue, endIssue || '')
+    check(`${context} errors`, errors.length === 0, `got ${errors.length} errors`)
+  } catch (err) {
+    check(context, false, err)
   } finally {
     try { stream.destroy() } catch {}
     try { transport.destroy() } catch {}
@@ -2635,11 +2779,11 @@ async function testReviewBlockStreamIsolation (Old, Candidate) {
       packrOptions: { copyBuffers: false }
     })
     try {
-      await stream.write(Buffer.from('Hello'))
-      await stream.flush()
+      await withTimeout(stream.write(Buffer.from('Hello')), 2000, `${context} write Hello`)
+      await withTimeout(stream.flush(), 2000, `${context} flush`)
       const kept = await withTimeout(stream.read(), 2000, `${context} kept`)
-      await stream.write(Buffer.from('World'))
-      await stream.write(Buffer.alloc(200000, 0x41))
+      await withTimeout(stream.write(Buffer.from('World')), 2000, `${context} write World`)
+      await withTimeout(stream.write(Buffer.alloc(200000, 0x41)), 2000, `${context} write large`)
       check(`${context} bytes`, Buffer.isBuffer(kept) && kept.length === 5 && kept.toString() === 'Hello',
         `got length ${kept && kept.length} text ${Buffer.isBuffer(kept) ? kept.toString().slice(0, 16) : ''}`)
       check(`${context} backing`, kept && kept.buffer.byteLength > 256 * 1024, `backing ${kept && kept.buffer.byteLength}`)
@@ -2658,6 +2802,7 @@ async function testReviewBlockStreamIsolation (Old, Candidate) {
     const issue = compareValues(result.values, ['before', { x: 5 }, 'after'])
     check(`${context} values`, !issue, issue || '')
     check(`${context} errors`, result.errors.length === 0, `got ${result.errors.length} errors`)
+    check(`${context} eof`, !result.endIssue, result.endIssue || '')
   }
 
   for (const mode of ['writeV', 'write']) {
@@ -2673,7 +2818,12 @@ async function testReviewBlockStreamIsolation (Old, Candidate) {
         `got ${JSON.stringify(result.values)}`)
     }
     check(`${context} errors`, result.errors.length === 0, `got ${result.errors.length} errors`)
+    check(`${context} eof`, !result.endIssue, result.endIssue || '')
   }
+
+  await runReviewNestedSnapshot('review=block-nested-snapshot version=candidate')
+  await runReviewNestedOrder('review=block-nested-order version=candidate')
+  await runReviewNestedOuterFailure('review=block-nested-outer-failure version=candidate')
 }
 
 async function testReviewFrameErrorValue (Old, Candidate) {
@@ -2686,7 +2836,7 @@ async function testReviewFrameErrorValue (Old, Candidate) {
     const stream = Lib.createFrameStream(serializer, transport)
     try {
       const pending = stream.read()
-      await stream.write(new Error('oops'))
+      await withTimeout(stream.write(new Error('oops')), 2000, `${context} write`)
       transport.end()
       const got = await withTimeout(pending, 2000, context)
       check(`${context} value`, got === null, `got ${got instanceof Error ? `Error(${got.message})` : valueText(got)}`)
@@ -2708,6 +2858,7 @@ async function testReviewCoreFixes (Old, Candidate) {
 }
 
 async function main () {
+  process.exitCode = 1
   if (!process.env.JSERIAL_OLD) {
     console.error('FAIL JSERIAL_OLD must point to the 0.2.8 lib/jserial.js')
     process.exitCode = 1
@@ -2751,6 +2902,7 @@ async function main () {
     process.exitCode = 1
   } else {
     console.log(`PASS core compatibility (${checks} checks)`)
+    process.exitCode = 0
   }
 }
 
