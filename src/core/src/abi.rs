@@ -290,6 +290,16 @@ pub extern "C" fn js_subtype() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn js_ext_set(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() || len != 256 {
+        return E_HEADER;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, 256) };
+    codec().ext_kinds.copy_from_slice(bytes);
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn js_shape(ptr: *const u8, len: usize) -> u32 {
     if ptr.is_null() && len > 0 {
         return u32::MAX;
