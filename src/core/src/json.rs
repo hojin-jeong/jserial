@@ -1,8 +1,11 @@
 //! JSON text <-> tape for Go/Rust JSON struct support.
 //!
-//! Follows JSON.stringify on output: undefined is dropped from objects, becomes
-//! null in arrays; dates become ISO strings; BigInts become integer literals;
-//! Sets become arrays; binary becomes base64; non-finite numbers become null.
+//! Parsing accepts arbitrary-size integer literals (sent as BigInt tape nodes
+//! when outside +/-2^53) and JSON escapes including lone surrogates (mapped to
+//! U+FFFD, matching JSON.parse/encoding/json and TextEncoder). Writing follows
+//! JSON.stringify conventions: Date -> ISO string or null, BigInt -> integer
+//! literal, Set -> array, binary/Uint8Array(code 1) -> base64 string, undefined
+//! dropped from objects / null in arrays or root, non-finite numbers -> null.
 
 use crate::bigint;
 use crate::date;
@@ -10,11 +13,9 @@ use crate::error::{E_ALLOC, E_JSON, E_TAPE, E_UNSUPPORTED, E_UTF8, R};
 use crate::shape::ShapeCache;
 use crate::tape::*;
 use crate::util::{base64_encode, str_end, utf16_units};
-use serde::de::{DeserializeSeed, Error as DeError, MapAccess, SeqAccess, Visitor};
-use serde::Deserializer;
-use std::fmt;
 
-pub const SAFE_INT: i64 = 9_007_199_254_740_992; // 2^53
+const SAFE_INT: i64 = 9_007_199_254_740_992; // 2^53
+const MAX_DEPTH: u32 = 512;
 
 fn ensure_vec<T>(v: &mut Vec<T>, n: usize) -> R<()> {
     if v.try_reserve(n).is_err() {
@@ -36,16 +37,18 @@ fn push_f(codec: &mut Codec, v: f64) -> R<()> {
     Ok(())
 }
 
-fn push_s(codec: &mut Codec, bytes: &[u8]) -> R<()> {
+fn push_str_node(codec: &mut Codec, s: &str) -> R<()> {
+    let bytes = s.as_bytes();
+    if bytes.len() > MAX_PAYLOAD * 4 {
+        return Err(E_TAPE);
+    }
+    let units = utf16_units(bytes);
+    if units > MAX_PAYLOAD {
+        return Err(E_TAPE);
+    }
     ensure_vec(&mut codec.s, bytes.len())?;
     codec.s.extend_from_slice(bytes);
-    Ok(())
-}
-
-fn push_b(codec: &mut Codec, bytes: &[u8]) -> R<()> {
-    ensure_vec(&mut codec.b, bytes.len())?;
-    codec.b.extend_from_slice(bytes);
-    Ok(())
+    push_w(codec, word(STR, units))
 }
 
 fn num_tape(codec: &mut Codec, v: f64) -> R<()> {
@@ -58,234 +61,369 @@ fn num_tape(codec: &mut Codec, v: f64) -> R<()> {
     }
 }
 
-fn number_text_tape(codec: &mut Codec, text: &str) -> R<()> {
-    if !text.contains(['.', 'e', 'E']) {
-        let canon = bigint::from_decimal(text).ok_or(E_JSON)?;
-        if let Some(v) = bigint::to_i64(&canon) {
-            num_tape(codec, v as f64)
-        } else if let Some(v) = bigint::to_u64(&canon) {
-            num_tape(codec, v as f64)
-        } else {
-            bigint_tape(codec, canon)
-        }
-    } else {
-        let v: f64 = text.parse().map_err(|_| E_JSON)?;
-        num_tape(codec, v)
-    }
-}
-
 fn bigint_tape(codec: &mut Codec, canon: Vec<u8>) -> R<()> {
     if canon.len() > MAX_PAYLOAD {
         return Err(E_TAPE);
     }
     let len = canon.len();
-    push_b(codec, &canon)?;
+    ensure_vec(&mut codec.b, len)?;
+    codec.b.extend_from_slice(&canon);
     push_w(codec, word(BIGINT, len))
 }
 
-struct TapeSeed<'a> {
-    codec: &'a mut Codec,
+struct Parser<'a, 'b> {
+    b: &'a [u8],
+    p: usize,
+    codec: &'b mut Codec,
 }
 
-impl<'de, 'a> DeserializeSeed<'de> for TapeSeed<'a> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(TapeVisitor { codec: self.codec })
-    }
-}
-
-struct TapeVisitor<'a> {
-    codec: &'a mut Codec,
-}
-
-impl<'de, 'a> Visitor<'de> for TapeVisitor<'a> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a JSON value")
-    }
-
-    fn visit_bool<E: DeError>(self, v: bool) -> Result<(), E> {
-        let tag = if v { TRUE } else { FALSE };
-        push_w(self.codec, tag).map_err(|_| E::custom("jserial tape error"))
-    }
-
-    fn visit_i64<E: DeError>(self, v: i64) -> Result<(), E> {
-        if v > SAFE_INT || v < -SAFE_INT {
-            bigint_tape(self.codec, bigint::from_i64(v))
-                .map_err(|_| E::custom("jserial tape error"))
-        } else {
-            num_tape(self.codec, v as f64).map_err(|_| E::custom("jserial tape error"))
-        }
-    }
-
-    fn visit_u64<E: DeError>(self, v: u64) -> Result<(), E> {
-        if v > SAFE_INT as u64 {
-            bigint_tape(self.codec, bigint::from_u64(v))
-                .map_err(|_| E::custom("jserial tape error"))
-        } else {
-            num_tape(self.codec, v as f64).map_err(|_| E::custom("jserial tape error"))
-        }
-    }
-
-    fn visit_i128<E: DeError>(self, v: i128) -> Result<(), E> {
-        let s = v.to_string();
-        let canon = bigint::from_decimal(&s).ok_or_else(|| E::custom("bad integer"))?;
-        bigint_tape(self.codec, canon).map_err(|_| E::custom("jserial tape error"))
-    }
-
-    fn visit_u128<E: DeError>(self, v: u128) -> Result<(), E> {
-        let s = v.to_string();
-        let canon = bigint::from_decimal(&s).ok_or_else(|| E::custom("bad integer"))?;
-        bigint_tape(self.codec, canon).map_err(|_| E::custom("jserial tape error"))
-    }
-
-    fn visit_f64<E: DeError>(self, v: f64) -> Result<(), E> {
-        num_tape(self.codec, v).map_err(|_| E::custom("jserial tape error"))
-    }
-
-    fn visit_str<E: DeError>(self, v: &str) -> Result<(), E> {
-        if v.len() > MAX_PAYLOAD * 4 {
-            return Err(E::custom("string too large"));
-        }
-        let units = utf16_units(v.as_bytes());
-        if units > MAX_PAYLOAD {
-            return Err(E::custom("string too large"));
-        }
-        push_s(self.codec, v.as_bytes()).map_err(|_| E::custom("jserial tape error"))?;
-        push_w(self.codec, word(STR, units)).map_err(|_| E::custom("jserial tape error"))
-    }
-
-    fn visit_string<E: DeError>(self, v: String) -> Result<(), E> {
-        if v.len() > MAX_PAYLOAD * 4 {
-            return Err(E::custom("string too large"));
-        }
-        let units = utf16_units(v.as_bytes());
-        if units > MAX_PAYLOAD {
-            return Err(E::custom("string too large"));
-        }
-        push_s(self.codec, v.as_bytes()).map_err(|_| E::custom("jserial tape error"))?;
-        push_w(self.codec, word(STR, units)).map_err(|_| E::custom("jserial tape error"))
-    }
-
-    fn visit_unit<E: DeError>(self) -> Result<(), E> {
-        push_w(self.codec, NULL).map_err(|_| E::custom("jserial tape error"))
-    }
-
-    fn visit_none<E: DeError>(self) -> Result<(), E> {
-        push_w(self.codec, NULL).map_err(|_| E::custom("jserial tape error"))
-    }
-
-    fn visit_some<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        TapeSeed { codec: self.codec }.deserialize(deserializer)
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let at = self.codec.w.len();
-        push_w(self.codec, 0).map_err(|_| A::Error::custom("jserial tape error"))?;
-        let mut count: usize = 0;
-        while seq
-            .next_element_seed(TapeSeed {
-                codec: &mut *self.codec,
-            })?
-            .is_some()
-        {
-            count += 1;
-            if count > MAX_PAYLOAD {
-                return Err(A::Error::custom("array too large"));
+impl<'a, 'b> Parser<'a, 'b> {
+    fn ws(&mut self) {
+        while let Some(&c) = self.b.get(self.p) {
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                self.p += 1;
+            } else {
+                break;
             }
         }
-        self.codec.w[at] = word(ARR, count);
-        Ok(())
     }
 
-    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        // serde_json's arbitrary_precision represents integers that do not fit
-        // u64/i128 as a synthetic single-field map with this private key.
-        if let Some(key) = map.next_key::<String>()? {
-            if key == "$serde_json::private::Number" {
-                let text = map.next_value::<String>()?;
-                number_text_tape(self.codec, &text)
-                    .map_err(|_| A::Error::custom("jserial number error"))?;
-                return Ok(());
-            }
-            let at = self.codec.w.len();
-            push_w(self.codec, 0).map_err(|_| A::Error::custom("jserial tape error"))?;
-            let mut keys: Vec<String> = Vec::new();
-            keys.push(key);
-            map.next_value_seed(TapeSeed {
-                codec: &mut *self.codec,
-            })?;
-            while let Some(key) = map.next_key::<String>()? {
-                if keys.len() >= MAX_PAYLOAD {
-                    return Err(A::Error::custom("object too large"));
+    fn hex4(&mut self) -> R<u16> {
+        let mut v: u16 = 0;
+        for _ in 0..4 {
+            let c = *self.b.get(self.p).ok_or(E_JSON)?;
+            self.p += 1;
+            let d = match c {
+                b'0'..=b'9' => (c - b'0') as u16,
+                b'a'..=b'f' => (c - b'a' + 10) as u16,
+                b'A'..=b'F' => (c - b'A' + 10) as u16,
+                _ => return Err(E_JSON),
+            };
+            v = (v << 4) | d;
+        }
+        Ok(v)
+    }
+
+    /// Parse a JSON string starting at the opening quote into `out`.
+    fn parse_string_into(&mut self, out: &mut String) -> R<()> {
+        if self.b.get(self.p) != Some(&b'"') {
+            return Err(E_JSON);
+        }
+        self.p += 1;
+        loop {
+            let c = *self.b.get(self.p).ok_or(E_JSON)?;
+            match c {
+                b'"' => {
+                    self.p += 1;
+                    return Ok(());
                 }
-                keys.push(key);
-                map.next_value_seed(TapeSeed {
-                    codec: &mut *self.codec,
-                })?;
+                b'\\' => {
+                    self.p += 1;
+                    let e = *self.b.get(self.p).ok_or(E_JSON)?;
+                    self.p += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let u = self.hex4()?;
+                            if (0xd800..=0xdbff).contains(&u) {
+                                let save = self.p;
+                                if self.b.get(self.p) == Some(&b'\\')
+                                    && self.b.get(self.p + 1) == Some(&b'u')
+                                {
+                                    self.p += 2;
+                                    let low = self.hex4()?;
+                                    if (0xdc00..=0xdfff).contains(&low) {
+                                        let cp = 0x10000
+                                            + (((u as u32 - 0xd800) << 10) | (low as u32 - 0xdc00));
+                                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                    } else {
+                                        self.p = save;
+                                        out.push('\u{FFFD}');
+                                    }
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            } else if (0xdc00..=0xdfff).contains(&u) {
+                                out.push('\u{FFFD}');
+                            } else {
+                                out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+                            }
+                        }
+                        _ => return Err(E_JSON),
+                    }
+                }
+                0..=0x1f => return Err(E_JSON),
+                0x20..=0x7f => {
+                    out.push(c as char);
+                    self.p += 1;
+                }
+                _ => {
+                    let len = match c {
+                        0xc2..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf4 => 4,
+                        _ => return Err(E_JSON),
+                    };
+                    let end = self.p + len;
+                    let bytes = self.b.get(self.p..end).ok_or(E_JSON)?;
+                    let s = std::str::from_utf8(bytes).map_err(|_| E_JSON)?;
+                    out.push_str(s);
+                    self.p = end;
+                }
             }
-            let id = self
-                .codec
-                .shapes
-                .intern_keys(&keys)
-                .map_err(|_| A::Error::custom("jserial shape error"))?;
-            if id as usize > MAX_PAYLOAD {
-                return Err(A::Error::custom("too many shapes"));
+        }
+    }
+
+    fn parse_string(&mut self) -> R<String> {
+        let mut out = String::new();
+        self.parse_string_into(&mut out)?;
+        Ok(out)
+    }
+
+    fn parse_number(&mut self) -> R<()> {
+        let start = self.p;
+        if self.b.get(self.p) == Some(&b'-') {
+            self.p += 1;
+        }
+        match self.b.get(self.p) {
+            Some(b'0') => self.p += 1,
+            Some(b'1'..=b'9') => {
+                self.p += 1;
+                while matches!(self.b.get(self.p), Some(b'0'..=b'9')) {
+                    self.p += 1;
+                }
             }
-            self.codec.w[at] = word(OBJ, id as usize);
-            return Ok(());
+            _ => return Err(E_JSON),
         }
-        let at = self.codec.w.len();
-        push_w(self.codec, 0).map_err(|_| A::Error::custom("jserial tape error"))?;
-        let mut keys: Vec<String> = Vec::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if keys.len() >= MAX_PAYLOAD {
-                return Err(A::Error::custom("object too large"));
+        let mut is_float = false;
+        if self.b.get(self.p) == Some(&b'.') {
+            is_float = true;
+            self.p += 1;
+            if !matches!(self.b.get(self.p), Some(b'0'..=b'9')) {
+                return Err(E_JSON);
             }
-            keys.push(key);
-            map.next_value_seed(TapeSeed {
-                codec: &mut *self.codec,
-            })?;
+            while matches!(self.b.get(self.p), Some(b'0'..=b'9')) {
+                self.p += 1;
+            }
         }
-        let id = self
-            .codec
-            .shapes
-            .intern_keys(&keys)
-            .map_err(|_| A::Error::custom("jserial shape error"))?;
-        if id as usize > MAX_PAYLOAD {
-            return Err(A::Error::custom("too many shapes"));
+        if matches!(self.b.get(self.p), Some(b'e') | Some(b'E')) {
+            is_float = true;
+            self.p += 1;
+            if matches!(self.b.get(self.p), Some(b'+') | Some(b'-')) {
+                self.p += 1;
+            }
+            if !matches!(self.b.get(self.p), Some(b'0'..=b'9')) {
+                return Err(E_JSON);
+            }
+            while matches!(self.b.get(self.p), Some(b'0'..=b'9')) {
+                self.p += 1;
+            }
         }
-        self.codec.w[at] = word(OBJ, id as usize);
-        Ok(())
+        let text = std::str::from_utf8(&self.b[start..self.p]).map_err(|_| E_JSON)?;
+        if is_float {
+            let v: f64 = text.parse().map_err(|_| E_JSON)?;
+            num_tape(self.codec, v)
+        } else {
+            let canon = bigint::from_decimal(text).ok_or(E_JSON)?;
+            if let Some(v) = bigint::to_i64(&canon) {
+                if (-SAFE_INT..=SAFE_INT).contains(&v) {
+                    return num_tape(self.codec, v as f64);
+                }
+            } else if let Some(v) = bigint::to_u64(&canon) {
+                if v <= SAFE_INT as u64 {
+                    return num_tape(self.codec, v as f64);
+                }
+            }
+            bigint_tape(self.codec, canon)
+        }
+    }
+
+    fn parse_value(&mut self, depth: u32) -> R<()> {
+        if depth > MAX_DEPTH {
+            return Err(E_JSON);
+        }
+        self.ws();
+        let c = *self.b.get(self.p).ok_or(E_JSON)?;
+        match c {
+            b'n' => {
+                if self.b.get(self.p..self.p + 4) != Some(b"null") {
+                    return Err(E_JSON);
+                }
+                self.p += 4;
+                push_w(self.codec, NULL)
+            }
+            b't' => {
+                if self.b.get(self.p..self.p + 4) != Some(b"true") {
+                    return Err(E_JSON);
+                }
+                self.p += 4;
+                push_w(self.codec, TRUE)
+            }
+            b'f' => {
+                if self.b.get(self.p..self.p + 5) != Some(b"false") {
+                    return Err(E_JSON);
+                }
+                self.p += 5;
+                push_w(self.codec, FALSE)
+            }
+            b'"' => {
+                let s = self.parse_string()?;
+                push_str_node(self.codec, &s)
+            }
+            b'[' => {
+                self.p += 1;
+                let at = self.codec.w.len();
+                push_w(self.codec, 0)?;
+                self.ws();
+                let mut count = 0usize;
+                if self.b.get(self.p) == Some(&b']') {
+                    self.p += 1;
+                } else {
+                    loop {
+                        self.parse_value(depth + 1)?;
+                        count += 1;
+                        if count > MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        self.ws();
+                        match self.b.get(self.p) {
+                            Some(b',') => {
+                                self.p += 1;
+                            }
+                            Some(b']') => {
+                                self.p += 1;
+                                break;
+                            }
+                            _ => return Err(E_JSON),
+                        }
+                    }
+                }
+                self.codec.w[at] = word(ARR, count);
+                Ok(())
+            }
+            b'{' => {
+                self.p += 1;
+                let at = self.codec.w.len();
+                push_w(self.codec, 0)?;
+                let mut keys: Vec<String> = Vec::new();
+                self.ws();
+                if self.b.get(self.p) == Some(&b'}') {
+                    self.p += 1;
+                } else {
+                    loop {
+                        self.ws();
+                        let key = self.parse_string()?;
+                        if keys.len() >= MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        ensure_vec(&mut keys, 1)?;
+                        keys.push(key);
+                        self.ws();
+                        if self.b.get(self.p) != Some(&b':') {
+                            return Err(E_JSON);
+                        }
+                        self.p += 1;
+                        self.parse_value(depth + 1)?;
+                        self.ws();
+                        match self.b.get(self.p) {
+                            Some(b',') => {
+                                self.p += 1;
+                            }
+                            Some(b'}') => {
+                                self.p += 1;
+                                break;
+                            }
+                            _ => return Err(E_JSON),
+                        }
+                    }
+                }
+                let id = self.codec.shapes.intern_keys(&keys)?;
+                if id as usize > MAX_PAYLOAD {
+                    return Err(E_TAPE);
+                }
+                self.codec.w[at] = word(OBJ, id as usize);
+                Ok(())
+            }
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(E_JSON),
+        }
     }
 }
 
 /// Parse UTF-8 JSON into the codec tape lanes (clears them first).
 pub fn json_in(codec: &mut Codec, json: &[u8]) -> R<()> {
     codec.clear_tape();
-    let mut de = serde_json::Deserializer::from_slice(json);
-    let seed = TapeSeed { codec };
-    seed.deserialize(&mut de).map_err(|_| E_JSON)?;
-    de.end().map_err(|_| E_JSON)?;
-    codec.ascii = false;
+    let mut parser = Parser {
+        b: json,
+        p: 0,
+        codec,
+    };
+    parser.parse_value(0)?;
+    parser.ws();
+    if parser.p != parser.b.len() {
+        return Err(E_JSON);
+    }
+    parser.codec.ascii = parser.codec.s.is_ascii();
     Ok(())
 }
 
 // ─── tape -> JSON text (iterative) ───────────────────────────────────────────
+
+pub fn push_json_string(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\u{08}' => out.extend_from_slice(b"\\b"),
+            '\u{0c}' => out.extend_from_slice(b"\\f"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            c if (c as u32) < 0x20 => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let v = c as u32;
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[((v >> 4) & 15) as usize],
+                    HEX[(v & 15) as usize],
+                ]);
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+fn push_json_number(out: &mut Vec<u8>, v: f64) {
+    if !v.is_finite() {
+        out.extend_from_slice(b"null");
+        return;
+    }
+    if v == 0.0 {
+        out.push(b'0');
+        return;
+    }
+    if v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+        let i = v as i64;
+        out.extend_from_slice(i.to_string().as_bytes());
+    } else {
+        out.extend_from_slice(v.to_string().as_bytes());
+    }
+}
 
 enum JFrame {
     Arr { left: u64, first: bool },
@@ -307,14 +445,9 @@ struct JsonWriter<'a> {
 }
 
 impl<'a> JsonWriter<'a> {
-    fn write_str_json(&mut self, bytes: &[u8]) -> R<()> {
+    fn write_bytes_string(&mut self, bytes: &[u8]) -> R<()> {
         let s = std::str::from_utf8(bytes).map_err(|_| E_UTF8)?;
-        serde_json::to_writer(&mut self.out, s).map_err(|_| E_JSON)
-    }
-
-    fn write_key(&mut self, key: &str) -> R<()> {
-        serde_json::to_writer(&mut self.out, key).map_err(|_| E_JSON)?;
-        self.out.push(b':');
+        push_json_string(&mut self.out, s);
         Ok(())
     }
 
@@ -326,46 +459,22 @@ impl<'a> JsonWriter<'a> {
             NULL => self.out.extend_from_slice(b"null"),
             FALSE => self.out.extend_from_slice(b"false"),
             TRUE => self.out.extend_from_slice(b"true"),
-            UNDEF => {
-                // At root; arrays convert child UNDEF to null before calling
-                // write_value, objects skip it.
-                self.out.extend_from_slice(b"null");
-            }
-            INT => {
-                serde_json::to_writer(&mut self.out, &int_payload(wd)).map_err(|_| E_JSON)?;
-            }
+            UNDEF => self.out.extend_from_slice(b"null"),
+            INT => self
+                .out
+                .extend_from_slice(int_payload(wd).to_string().as_bytes()),
             F64 => {
                 let v = *self.f.get(self.fi).ok_or(E_TAPE)?;
                 self.fi += 1;
-                if !v.is_finite() {
-                    self.out.extend_from_slice(b"null");
-                } else if v.fract() == 0.0
-                    && v.abs() < 1e21
-                    && v >= i64::MIN as f64
-                    && v <= i64::MAX as f64
-                {
-                    serde_json::to_writer(&mut self.out, &(v as i64)).map_err(|_| E_JSON)?;
-                } else {
-                    serde_json::to_writer(&mut self.out, &v).map_err(|_| E_JSON)?;
-                }
+                push_json_number(&mut self.out, v);
             }
             STR => {
                 let end = str_end(self.s, self.si, n).ok_or(E_TAPE)?;
                 let bytes = self.s.get(self.si..end).ok_or(E_TAPE)?;
                 self.si = end;
-                self.write_str_json(bytes)?;
+                self.write_bytes_string(bytes)?;
             }
-            ARR => {
-                if n > MAX_PAYLOAD {
-                    return Err(E_TAPE);
-                }
-                self.out.push(b'[');
-                stack.push(JFrame::Arr {
-                    left: n as u64,
-                    first: true,
-                });
-            }
-            SET => {
+            ARR | SET => {
                 if n > MAX_PAYLOAD {
                     return Err(E_TAPE);
                 }
@@ -399,7 +508,7 @@ impl<'a> JsonWriter<'a> {
                 let ms = *self.f.get(self.fi).ok_or(E_TAPE)?;
                 self.fi += 1;
                 match date::iso_string(ms) {
-                    Some(s) => serde_json::to_writer(&mut self.out, &s).map_err(|_| E_JSON)?,
+                    Some(s) => push_json_string(&mut self.out, &s),
                     None => self.out.extend_from_slice(b"null"),
                 }
             }
@@ -466,7 +575,6 @@ impl<'a> JsonWriter<'a> {
                         }
                         *first = false;
                         *left -= 1;
-                        // Array undefined elements become null.
                         if self.w.get(self.wi).map(|&x| x & T_MASK) == Some(UNDEF) {
                             self.wi += 1;
                             self.out.extend_from_slice(b"null");
@@ -491,7 +599,6 @@ impl<'a> JsonWriter<'a> {
                         }
                         continue;
                     }
-                    // Object properties whose value is undefined are dropped.
                     if self.w.get(self.wi).map(|&x| x & T_MASK) == Some(UNDEF) {
                         self.wi += 1;
                         *idx += 1;
@@ -506,7 +613,8 @@ impl<'a> JsonWriter<'a> {
                         sh.keys.get(*idx).ok_or(E_TAPE)?.clone()
                     };
                     *idx += 1;
-                    self.write_key(&key)?;
+                    push_json_string(&mut self.out, &key);
+                    self.out.push(b':');
                     self.write_value(&mut stack)?;
                 }
             }
@@ -547,4 +655,151 @@ pub fn json_out(codec: &mut Codec) -> R<()> {
             Err(e)
         }
     }
+}
+
+/// Write a JSON array of key strings (used by `js_shape_keys`).
+pub fn encode_json_key_array(keys: &[String], out: &mut Vec<u8>) {
+    out.clear();
+    out.push(b'[');
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        push_json_string(out, k);
+    }
+    out.push(b']');
+}
+
+/// Parse a JSON array of key strings (used by `js_shape`). Lone surrogates
+/// become U+FFFD; malformed JSON returns None.
+pub fn parse_json_key_array(json: &[u8]) -> Option<Vec<String>> {
+    let mut p = 0usize;
+    let mut scratch = String::new();
+    let mut keys = Vec::new();
+    fn ws(b: &[u8], p: &mut usize) {
+        while let Some(&c) = b.get(*p) {
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                *p += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    fn parse_str(b: &[u8], p: &mut usize, out: &mut String) -> Option<()> {
+        if b.get(*p) != Some(&b'"') {
+            return None;
+        }
+        *p += 1;
+        out.clear();
+        loop {
+            let c = *b.get(*p)?;
+            match c {
+                b'"' => {
+                    *p += 1;
+                    return Some(());
+                }
+                b'\\' => {
+                    *p += 1;
+                    let e = *b.get(*p)?;
+                    *p += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex4 = |b: &[u8], p: &mut usize| -> Option<u16> {
+                                let mut v: u16 = 0;
+                                for _ in 0..4 {
+                                    let c = *b.get(*p)?;
+                                    *p += 1;
+                                    let d = match c {
+                                        b'0'..=b'9' => (c - b'0') as u16,
+                                        b'a'..=b'f' => (c - b'a' + 10) as u16,
+                                        b'A'..=b'F' => (c - b'A' + 10) as u16,
+                                        _ => return None,
+                                    };
+                                    v = (v << 4) | d;
+                                }
+                                Some(v)
+                            };
+                            let u = hex4(b, p)?;
+                            if (0xd800..=0xdbff).contains(&u) {
+                                let save = *p;
+                                if b.get(*p) == Some(&b'\\') && b.get(*p + 1) == Some(&b'u') {
+                                    *p += 2;
+                                    let low = hex4(b, p)?;
+                                    if (0xdc00..=0xdfff).contains(&low) {
+                                        let cp = 0x10000
+                                            + (((u as u32 - 0xd800) << 10) | (low as u32 - 0xdc00));
+                                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                    } else {
+                                        *p = save;
+                                        out.push('\u{FFFD}');
+                                    }
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            } else if (0xdc00..=0xdfff).contains(&u) {
+                                out.push('\u{FFFD}');
+                            } else {
+                                out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0..=0x1f => return None,
+                0x20..=0x7f => {
+                    out.push(c as char);
+                    *p += 1;
+                }
+                _ => {
+                    let len = match c {
+                        0xc2..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf4 => 4,
+                        _ => return None,
+                    };
+                    let end = *p + len;
+                    let s = std::str::from_utf8(b.get(*p..end)?).ok()?;
+                    out.push_str(s);
+                    *p = end;
+                }
+            }
+        }
+    }
+    ws(json, &mut p);
+    if json.get(p) != Some(&b'[') {
+        return None;
+    }
+    p += 1;
+    ws(json, &mut p);
+    if json.get(p) == Some(&b']') {
+        p += 1;
+    } else {
+        loop {
+            ws(json, &mut p);
+            parse_str(json, &mut p, &mut scratch)?;
+            keys.push(scratch.clone());
+            ws(json, &mut p);
+            match json.get(p) {
+                Some(b',') => p += 1,
+                Some(b']') => {
+                    p += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    ws(json, &mut p);
+    if p != json.len() {
+        return None;
+    }
+    Some(keys)
 }

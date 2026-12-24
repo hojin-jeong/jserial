@@ -27,11 +27,11 @@ const remaps = [
   `${rustupHome}=/rustup`,
   `${home}=/home`,
 ]
+// Ignore caller RUSTFLAGS so --check is reproducible from any shell.
 const rustflags = [
-  process.env.RUSTFLAGS,
   '-C target-feature=+simd128',
   ...remaps.map((r) => `--remap-path-prefix=${r}`),
-].filter(Boolean).join(' ')
+].join(' ')
 
 function runBuild() {
   const targetDir = mkdtempSync(join(tmpdir(), 'jserial-core-build-'))

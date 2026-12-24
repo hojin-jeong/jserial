@@ -78,10 +78,10 @@
 //!   JSON conventions: Date -> ISO string or null, BigInt -> integer literal,
 //!   Set -> array, binary/Uint8Array(code 1) -> base64 string, undefined
 //!   dropped in objects / null in arrays/root, non-finite numbers -> null.
-//! * `js_dict_encode() -> status`, `js_dict_changed()`, `js_dict_save() -> status`
-//!   (shared structures frame in `out`), `js_dict_load(ptr, len) -> status`,
-//!   `js_dict_decode(ptr, len) -> status` (may return E_NEED_SHARED; host loads
-//!   structures and retries once).
+//! * `js_encode_with_dict() -> status`, `js_dict_changed()`,
+//!   `js_dict_save() -> status` (shared structures frame in `out`),
+//!   `js_dict_load(ptr, len) -> status`, `js_decode_with_dict(ptr, len) ->
+//!   status` (may return E_NEED_SHARED; host loads structures and retries once).
 //! * `js_seq_pack() -> status` (sequential encode appended to pending block;
 //!   `js_seq_pending() -> len`), `js_seq_flush() -> status` (raw block frame
 //!   `[u32 LE decompressed][u32 LE compressed][LZ4]` in `out`),
@@ -156,6 +156,31 @@ fn finish(res: R<()>) -> u32 {
             }
         }
         Err(e) => e,
+    }
+}
+
+/// Grow one tape lane (0=words, 1=f64, 2=utf8, 3=bytes), keeping `used`
+/// elements/bytes and reserving at least `cap`. Returns the lane pointer as a
+/// linear-memory byte offset, or 0 on allocation failure.
+#[no_mangle]
+pub extern "C" fn js_lane(kind: u32, used: usize, cap: usize) -> u32 {
+    fn grow<T>(v: &mut Vec<T>, used: usize, cap: usize) -> u32 {
+        if used > v.capacity() {
+            return 0;
+        }
+        unsafe { v.set_len(used) };
+        let target = cap.max(used);
+        if target > v.capacity() && v.try_reserve(target - used).is_err() {
+            return 0;
+        }
+        v.as_ptr() as u32
+    }
+    let c = codec();
+    match kind {
+        0 => grow(&mut c.w, used, cap),
+        1 => grow(&mut c.f, used, cap),
+        2 => grow(&mut c.s, used, cap),
+        _ => grow(&mut c.b, used, cap),
     }
 }
 
@@ -267,9 +292,9 @@ pub extern "C" fn js_shape(ptr: *const u8, len: usize) -> u32 {
     } else {
         unsafe { std::slice::from_raw_parts(ptr, len) }
     };
-    let keys: Vec<String> = match serde_json::from_slice(bytes) {
-        Ok(v) => v,
-        Err(_) => return u32::MAX,
+    let keys: Vec<String> = match crate::json::parse_json_key_array(bytes) {
+        Some(v) => v,
+        None => return u32::MAX,
     };
     let c = codec();
     match c.shapes.intern_keys(&keys) {
@@ -285,13 +310,8 @@ pub extern "C" fn js_shape_keys(id: u32) -> u32 {
         Some(sh) => &sh.keys,
         None => return u32::MAX,
     };
-    match serde_json::to_vec(keys) {
-        Ok(v) => {
-            c.aux = v;
-            c.aux.len() as u32
-        }
-        Err(_) => u32::MAX,
-    }
+    crate::json::encode_json_key_array(keys, &mut c.aux);
+    c.aux.len() as u32
 }
 
 #[no_mangle]
