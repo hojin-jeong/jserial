@@ -258,11 +258,13 @@ unsafe fn copy_long_string(src: *const u8, p: usize, l: usize, dst: *mut u8) -> 
 }
 
 /// Scan a record key array of plain string keys. Returns
-/// `(key_count, keys_start, keys_end)` or None to use the general decoder.
-fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize)> {
+/// `(key_count, header_start, keys_start, keys_end)` or None to use the
+/// general decoder.
+fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize, usize)> {
     if q >= end {
         return None;
     }
+    let header_start = q;
     let t = b[q];
     q += 1;
     let n = match t {
@@ -328,7 +330,7 @@ fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize)
         }
         q += len;
     }
-    Some((n, keys_start, q))
+    Some((n, header_start, keys_start, q))
 }
 
 /// Parse the key strings already validated by `scan_keys`; None means an
@@ -380,11 +382,11 @@ fn define_record_fast(
     slot_shape: &mut [u32; 64],
     slot_cnt: &mut [u32; 64],
 ) -> R<Option<(usize, u32, usize)>> {
-    let (n, keys_start, q_end) = match scan_keys(b, end, q) {
+    let (n, header_start, keys_start, q_end) = match scan_keys(b, end, q) {
         Some(v) => v,
         None => return Ok(None),
     };
-    let raw = &b[keys_start..q_end];
+    let raw = &b[header_start..q_end];
     let idx = (id_byte & 0x3f) as usize;
     let (shape_id, parsed_keys) = match shapes.by_enc.get(raw).copied() {
         Some(id) => (id, None),
