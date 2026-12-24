@@ -289,12 +289,12 @@ function jserialPair(ctx, operation, value) {
     const candFrame = Buffer.from(candSerializer.serialize(value))
     assert.deepStrictEqual(baseSerializer.deserialize(baseFrame), value)
     assert.deepStrictEqual(candSerializer.deserialize(candFrame), value)
-    const makeOperation = (serializer, frame) => operation === 'serialize'
+    const makeOperation = (serializer) => operation === 'serialize'
         ? () => serializer.serialize(value)
-        : () => serializer.deserialize(frame)
+        : () => serializer.deserialize(baseFrame)
     return {
-        base: makeTimer(makeOperation(baseSerializer, baseFrame)),
-        cand: makeTimer(makeOperation(candSerializer, candFrame)),
+        base: makeTimer(makeOperation(baseSerializer)),
+        cand: makeTimer(makeOperation(candSerializer)),
         cleanup() {
             baseSerializer.destroy()
             candSerializer.destroy()
@@ -734,7 +734,10 @@ async function runCheckParent(opts) {
                 }
                 try {
                     const lines = child.stdout.trim().split('\n')
-                    results.push(JSON.parse(lines[lines.length - 1]))
+                    const entry = JSON.parse(lines[lines.length - 1])
+                    const invalid = ['baseMs', 'candMs', 'ratio'].find(key => !Number.isFinite(entry[key]) || entry[key] <= 0)
+                    if (invalid) throw new Error(`${invalid} must be finite and positive (got ${entry[invalid]})`)
+                    results.push(entry)
                 } catch (err) {
                     if (child.stderr) process.stderr.write(child.stderr)
                     process.stderr.write(`Invalid result from ${caseId} (native=${mode}): ${err.message}\n`)
@@ -782,7 +785,7 @@ async function runTableParent() {
         '',
         renderBenchTable(on.rows, on.jsonSize),
         '',
-        '### Pure-JS Mode (`isNativeAccelerationEnabled: false`, Browser / no native addon)',
+        '### Node.js (`msgpackr-extract` disabled, `isNativeAccelerationEnabled: false`)',
         '',
         renderBenchTable(off.rows, off.jsonSize),
         '',
