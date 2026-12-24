@@ -39,7 +39,7 @@ fn read_uint_be(buf: &[u8], offset: usize, byte_len: usize) -> usize {
 /// byte contributes at most 255 output bytes). Reject impossible headers
 /// before reserving the claimed output size.
 fn expansion_ok(s0: usize, s1: usize) -> bool {
-    s1 > 0 && (s0 as u64) <= (s1 as u64) * 255 + 16
+    s1 > 0 && (s0 as u64) <= (s1 as u64).saturating_mul(255).saturating_add(16)
 }
 
 /// Raw LZ4 block compression.
@@ -88,6 +88,9 @@ pub fn parse_frame_header(frame: &[u8]) -> R<(usize, usize, usize)> {
     }
     let n0 = frame[0] as usize;
     let n1 = frame[1] as usize;
+    if n0 > 4 || n1 > 4 {
+        return Err(E_HEADER);
+    }
     let header_size = 2 + n0 + n1;
     if frame.len() < header_size {
         return Err(E_HEADER);
@@ -100,7 +103,8 @@ pub fn parse_frame_header(frame: &[u8]) -> R<(usize, usize, usize)> {
     if !expansion_ok(s0, s1) {
         return Err(E_LZ4);
     }
-    if frame.len() != header_size + s1 {
+    let total = header_size.checked_add(s1).ok_or(E_LZ4)?;
+    if frame.len() != total {
         return Err(E_LZ4);
     }
     Ok((header_size, s0, s1))
@@ -127,6 +131,9 @@ pub fn frame_decompressed_size(frame: &[u8]) -> R<usize> {
     }
     let n0 = frame[0] as usize;
     let n1 = frame[1] as usize;
+    if n0 > 4 || n1 > 4 {
+        return Err(E_HEADER);
+    }
     if frame.len() < 2 + n0 + n1 {
         return Err(E_HEADER);
     }
@@ -139,6 +146,24 @@ pub fn frame_decompressed_size(frame: &[u8]) -> R<usize> {
         return Err(E_LZ4);
     }
     Ok(s0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::DecodeMode;
+    use crate::tape::Codec;
+
+    #[test]
+    fn rejects_wide_and_overflowing_headers() {
+        let wide = [1u8, 8, 1, 255, 255, 255, 255, 255, 255, 255, 255];
+        assert!(parse_frame_header(&wide).is_err());
+        assert!(frame_decompressed_size(&wide).is_err());
+        assert!(Codec::default().decode_frame(&wide, DecodeMode::Normal).is_err());
+        let max_s1 = [1u8, 4, 1, 0xff, 0xff, 0xff, 0xff];
+        assert!(parse_frame_header(&max_s1).is_err());
+        assert!(frame_decompressed_size(&max_s1).is_ok());
+    }
 }
 
 // ─── C ABI: legacy raw LZ4 (used by `jserial/lz4`) ───────────────────────────
