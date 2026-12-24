@@ -1,6 +1,11 @@
 'use strict'
 
+const { spawnSync } = require('node:child_process')
+const Fs = require('node:fs')
+const Os = require('node:os')
+const Path = require('node:path')
 const { PassThrough, Writable } = require('node:stream')
+const { isDeepStrictEqual } = require('node:util')
 
 const Core = require('../lib/core')
 const LZ4 = require('../lib/lz4')
@@ -17,6 +22,21 @@ Core.createInstance = function createInstanceTracked (...args) {
 
 const Json = require('../lib/jserial')
 const lz4 = LZ4.createInstance()
+
+const CHILD_TIMEOUT_MS = 15000
+const READ_TIMEOUT_MS = 2000
+const RANDOM_SEED = 0x51a7c0de
+const BLOCK_SEED = 0x0badf00d
+const SENTINEL_MARKER = 'jserial-stale-marker-7f3a9c2e'
+const SENTINEL_VALUE = { marker: SENTINEL_MARKER, nested: [SENTINEL_MARKER] }
+const RECOVERY_VALUE = {
+  flag: true,
+  n: 12345,
+  text: '복구 ✓',
+  bytes: Buffer.from([1, 2, 3, 4]),
+  when: new Date(1790000000123),
+  big: 1n << 70n,
+}
 
 const failures = []
 let checks = 0
@@ -68,6 +88,10 @@ function noteTrap (label, err) {
   return true
 }
 
+function inputHex (value) {
+  return Buffer.from(value).toString('hex')
+}
+
 function valueText (value) {
   if (value instanceof Error) return `${value.name}: ${value.message}`
   if (Buffer.isBuffer(value)) return `Buffer(${value.length})`
@@ -80,6 +104,30 @@ function valueText (value) {
     return (proto && proto.constructor && proto.constructor.name) || 'object'
   }
   return `${typeof value} ${String(value)}`
+}
+
+function containsMarker (value, marker, seen = new Set()) {
+  if (typeof value === 'string') return value.includes(marker)
+  if (value === null || typeof value !== 'object') return false
+  if (seen.has(value)) return false
+  seen.add(value)
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+    return Buffer.from(value).includes(Buffer.from(marker))
+  }
+  if (value instanceof Map) {
+    for (const [key, item] of value) {
+      if (containsMarker(key, marker, seen) || containsMarker(item, marker, seen)) return true
+    }
+    return false
+  }
+  if (value instanceof Set) {
+    for (const item of value) if (containsMarker(item, marker, seen)) return true
+    return false
+  }
+  for (const key of Object.keys(value)) {
+    if (key.includes(marker) || containsMarker(value[key], marker, seen)) return true
+  }
+  return false
 }
 
 function makeFrame (payload) {
@@ -138,60 +186,74 @@ function createGarbageCollector () {
 
 const forceGC = createGarbageCollector()
 
-const RECOVERY_VALUE = {
-  flag: true,
-  n: 12345,
-  text: '복구 ✓',
-  bytes: Buffer.from([1, 2, 3, 4]),
-  when: new Date(1790000000123),
-  big: 1n << 70n,
+function dictionaryDir (namespace) {
+  let base = Os.tmpdir()
+  for (const dir of ['/dev/shm', '/run/shm']) {
+    if (Fs.existsSync(dir)) {
+      base = dir
+      break
+    }
+  }
+  return Path.join(base, 'jserial', String(namespace))
 }
 
-function isRecoveryValue (got) {
-  return got !== null && typeof got === 'object' && !(got instanceof Error) &&
-    got.flag === true &&
-    got.n === 12345 &&
-    got.text === RECOVERY_VALUE.text &&
-    Buffer.isBuffer(got.bytes) && got.bytes.equals(RECOVERY_VALUE.bytes) &&
-    got.when instanceof Date && got.when.getTime() === RECOVERY_VALUE.when.getTime() &&
-    got.big === RECOVERY_VALUE.big
-}
-
-function verifyRecovery (serializer, label) {
+function recover (serializer, label, goodFrame, context = null) {
+  const contextText = context ? `; corrupt-input=${context}` : ''
+  checks++
+  let got
+  try {
+    got = serializer.deserialize(goodFrame)
+  } catch (err) {
+    if (!noteTrap(`${label} recovery decode`, err)) {
+      fail(`${label} recovery decode`, `${err.name}: ${err.message}; input=${inputHex(goodFrame)}${contextText}`)
+    }
+    return
+  }
+  if (isWasmTrap(got)) {
+    fail(`${label} recovery decode`, `returned WASM trap ${got.name}: ${got.message}${contextText}`)
+    return
+  }
+  if (!isDeepStrictEqual(got, RECOVERY_VALUE)) {
+    fail(`${label} recovery decode`, `unexpected decoded value ${valueText(got)}${contextText}`)
+    return
+  }
   checks++
   let frame
   try {
     frame = serializer.serialize(RECOVERY_VALUE)
   } catch (err) {
     if (!noteTrap(`${label} recovery serialize`, err)) {
-      fail(`${label} recovery serialize`, `${err.name}: ${err.message}`)
+      fail(`${label} recovery serialize`, `${err.name}: ${err.message}${contextText}`)
     }
     return
   }
   if (frame instanceof Error) {
-    fail(`${label} recovery serialize`, `${frame.name}: ${frame.message}`)
+    fail(`${label} recovery serialize`, `${frame.name}: ${frame.message}${contextText}`)
+    return
+  }
+  if (isWasmTrap(frame)) {
+    fail(`${label} recovery serialize`, `returned WASM trap ${frame.name}: ${frame.message}${contextText}`)
     return
   }
   checks++
-  let got
   try {
     got = serializer.deserialize(frame)
   } catch (err) {
-    if (!noteTrap(`${label} recovery deserialize`, err)) {
-      fail(`${label} recovery deserialize`, `${err.name}: ${err.message}`)
+    if (!noteTrap(`${label} recovery roundtrip`, err)) {
+      fail(`${label} recovery roundtrip`, `${err.name}: ${err.message}; input=${inputHex(frame)}${contextText}`)
     }
     return
   }
   if (isWasmTrap(got)) {
-    fail(`${label} recovery deserialize`, `returned WASM trap ${got.name}: ${got.message}`)
+    fail(`${label} recovery roundtrip`, `returned WASM trap ${got.name}: ${got.message}${contextText}`)
     return
   }
-  if (!isRecoveryValue(got)) {
-    fail(`${label} recovery`, `unexpected decoded value ${valueText(got)}`)
+  if (!isDeepStrictEqual(got, RECOVERY_VALUE)) {
+    fail(`${label} recovery roundtrip`, `unexpected decoded value ${valueText(got)}${contextText}`)
   }
 }
 
-function attemptCorruptFrame (serializer, frame, label, useView) {
+function tryDeserialize (serializer, frame, label, useView) {
   checks++
   let result
   try {
@@ -200,142 +262,217 @@ function attemptCorruptFrame (serializer, frame, label, useView) {
     if (!noteTrap(label, err)) {
       // Ordinary JS errors from malformed input are expected.
     }
-    return { error: true }
+    return { rejected: true, error: err }
   }
   if (isWasmTrap(result)) {
-    fail(label, `returned WASM trap ${result.name}: ${result.message}`)
-    return { error: true }
+    fail(label, `returned WASM trap ${result.name}: ${result.message}; input=${inputHex(frame)}`)
+    return { rejected: true, trap: true }
   }
-  if (result instanceof Error) return { error: true }
-  return { error: false, value: result }
+  if (result instanceof Error) return { rejected: true, error: result }
+  return { rejected: false, value: result }
+}
+
+function tryDictionaryDecode (serializer, frame, label) {
+  checks++
+  try {
+    const result = serializer.deserializeWithDictionary(frame)
+    if (isWasmTrap(result)) {
+      fail(label, `returned WASM trap ${result.name}: ${result.message}; input=${inputHex(frame)}`)
+      return { rejected: true, trap: true }
+    }
+    if (result instanceof Error) return { rejected: true, error: result }
+    return { rejected: false, value: result }
+  } catch (err) {
+    if (!noteTrap(label, err)) {
+      // Ordinary JS errors from corrupt dictionary data are expected.
+    }
+    return { rejected: true, error: err }
+  }
+}
+
+function attemptMustReject (serializer, frame, label, useView, goodFrame) {
+  const outcome = tryDeserialize(serializer, frame, label, useView)
+  if (!outcome.rejected) {
+    fail(label, `accepted invalid input as ${valueText(outcome.value)}; input=${inputHex(frame)}`)
+  }
+  recover(serializer, label, goodFrame, inputHex(frame))
+  return outcome
+}
+
+function attemptPermissive (serializer, frame, label, useView, sentinelFrame, goodFrame) {
+  checks++
+  let primed
+  try {
+    primed = serializer.deserialize(sentinelFrame)
+  } catch (err) {
+    if (!noteTrap(`${label} sentinel`, err)) {
+      fail(`${label} sentinel`, `${err.name}: ${err.message}; input=${inputHex(sentinelFrame)}`)
+    }
+    return { rejected: true, error: err }
+  }
+  if (!primed || typeof primed !== 'object' || primed.marker !== SENTINEL_MARKER) {
+    fail(`${label} sentinel`, `sentinel decode returned ${valueText(primed)}`)
+  }
+  const outcome = tryDeserialize(serializer, frame, label, useView)
+  if (!outcome.rejected) {
+    checks++
+    if (containsMarker(outcome.value, SENTINEL_MARKER)) {
+      fail(label, `stale sentinel marker decoded; input=${inputHex(frame)}`)
+    }
+  }
+  recover(serializer, label, goodFrame, inputHex(frame))
+  return outcome
 }
 
 function testMemoryBound () {
   trackedInstances.length = 0
   trackingInstances = true
-  const serializer = new Json({ options: { copyBuffers: true } })
-  const makeValue = (i) => {
-    const key = `k_${i}_` + 'x'.repeat(240)
-    const nestedKey = `n_${i}_` + 'y'.repeat(120)
-    return { [key]: { [nestedKey]: i, other: `v_${i}` } }
-  }
+  const writer = new Json({ options: { copyBuffers: true } })
+  const reader = new Json({ options: { copyBuffers: true } })
   try {
-    for (let i = 0; i < 2000; i++) {
-      const value = makeValue(i)
-      const frame = serializer.serialize(value)
-      if (frame instanceof Error) throw frame
-      const got = serializer.deserialize(frame)
-      if (got instanceof Error) throw got
+    const makeValue = (i) => {
+      const outerKey = `k_${i}_` + 'x'.repeat(240)
+      const nestedKey = `n_${i}_` + 'y'.repeat(120)
+      return { outerKey, nestedKey, object: { [outerKey]: { [nestedKey]: i, other: `v_${i}` } } }
     }
-    if (trackedInstances.length === 0) throw new Error('serializer did not create a core instance')
-    const core = trackedInstances[0]
-    forceGC()
-    const warmWasm = core.memory.buffer.byteLength
-    const warmRss = process.memoryUsage().rss
-    for (let i = 0; i < 40000; i++) {
-      const value = makeValue(i + 10000)
-      const frame = serializer.serialize(value)
+    const roundtrip = (i) => {
+      const item = makeValue(i)
+      const frame = writer.serialize(item.object)
       if (frame instanceof Error) throw frame
-      const got = serializer.deserialize(frame)
+      const got = reader.deserialize(frame)
       if (got instanceof Error) throw got
-      if ((i & 511) === 0) forceGC()
-    }
-    for (let wide = 0; wide < 3; wide++) {
-      const object = {}
-      for (let k = 0; k < 1000; k++) {
-        object[`wide_${wide}_${k}_` + 'z'.repeat(160)] = k
+      if (isWasmTrap(got)) throw new Error(`WASM trap ${got.name}: ${got.message}`)
+      const keys = got && typeof got === 'object' ? Object.keys(got) : []
+      if (keys.length !== 1 || keys[0] !== item.outerKey) {
+        throw new Error(`unique key ${i} decoded keys ${keys.length ? JSON.stringify(keys[0]).slice(0, 80) : valueText(got)}`)
       }
-      const frame = serializer.serialize(object)
-      if (frame instanceof Error) throw frame
-      const got = serializer.deserialize(frame)
-      if (got instanceof Error) throw got
+      const inner = got[item.outerKey]
+      if (!inner || typeof inner !== 'object') throw new Error(`value ${i} missing nested object`)
+      const innerKeys = Object.keys(inner)
+      if (innerKeys.length !== 2 || !innerKeys.includes(item.nestedKey) || !innerKeys.includes('other') ||
+          inner[item.nestedKey] !== i || inner.other !== `v_${i}`) {
+        throw new Error(`nested key/value mismatch for ${i}`)
+      }
     }
-    forceGC()
-    const endWasm = core.memory.buffer.byteLength
-    const endRss = process.memoryUsage().rss
-    const wasmLimit = 8 * 1024 * 1024
-    const wasmGrowthLimit = 4 * 1024 * 1024
-    const rssGrowthLimit = 96 * 1024 * 1024
-    const rssLimit = 512 * 1024 * 1024
-    check('memory-bound wasm absolute', endWasm <= wasmLimit,
-      `WASM memory ${endWasm} exceeds ${wasmLimit} (warm ${warmWasm})`)
-    check('memory-bound wasm growth', endWasm - warmWasm <= wasmGrowthLimit,
-      `WASM memory grew ${endWasm - warmWasm} bytes from ${warmWasm} to ${endWasm}`)
-    check('memory-bound rss absolute', endRss <= rssLimit,
-      `RSS ${endRss} exceeds ${rssLimit}`)
-    check('memory-bound rss growth', endRss - warmRss <= rssGrowthLimit,
-      `RSS grew ${endRss - warmRss} bytes from ${warmRss} to ${endRss}`)
+    const wide = {}
+    for (let k = 0; k < 1000; k++) wide[`wide_${k}_` + 'z'.repeat(160)] = k
+    for (let i = 0; i < 1500; i++) roundtrip(i)
+    const wideFrame = writer.serialize(wide)
+    if (wideFrame instanceof Error) throw wideFrame
+    const wideGot = reader.deserialize(wideFrame)
+    if (wideGot instanceof Error) throw wideGot
+    if (!wideGot || typeof wideGot !== 'object' || Object.keys(wideGot).length !== 1000) {
+      throw new Error('wide object did not decode with 1000 keys')
+    }
+    if (trackedInstances.length !== 2) {
+      throw new Error(`expected separate writer/reader instances, got ${trackedInstances.length}`)
+    }
+    const [writerCore, readerCore] = trackedInstances
+    const snapshot = () => {
+      forceGC()
+      forceGC()
+      const usage = process.memoryUsage()
+      return {
+        rss: usage.rss,
+        heap: usage.heapUsed,
+        wasm: [writerCore.memory.buffer.byteLength, readerCore.memory.buffer.byteLength],
+      }
+    }
+    const warm = snapshot()
+    const windows = []
+    let next = 100000
+    for (let w = 0; w < 6; w++) {
+      for (let i = 0; i < 6000; i++) roundtrip(next++)
+      windows.push(snapshot())
+    }
+    const last = windows[windows.length - 1]
+    for (let side = 0; side < 2; side++) {
+      const role = side === 0 ? 'writer' : 'reader'
+      check(`memory-bound ${role} wasm absolute`, last.wasm[side] <= 8 * 1024 * 1024,
+        `WASM memory ${last.wasm[side]} exceeds ${8 * 1024 * 1024} (warm ${warm.wasm[side]})`)
+      check(`memory-bound ${role} wasm growth`, last.wasm[side] - warm.wasm[side] <= 4 * 1024 * 1024,
+        `WASM memory grew ${last.wasm[side] - warm.wasm[side]} bytes (${warm.wasm[side]} -> ${last.wasm[side]})`)
+    }
+    const rssGrowth = last.rss - warm.rss
+    const heapGrowth = last.heap - warm.heap
+    const rssJumps = windows.map((item, i) => item.rss - (i === 0 ? warm.rss : windows[i - 1].rss))
+    const heapJumps = windows.map((item, i) => item.heap - (i === 0 ? warm.heap : windows[i - 1].heap))
+    const maxRssJump = Math.max(...rssJumps)
+    const maxHeapJump = Math.max(...heapJumps)
+    check('memory-bound rss absolute', last.rss <= 512 * 1024 * 1024,
+      `RSS ${last.rss} exceeds ${512 * 1024 * 1024}`)
+    check('memory-bound rss growth', rssGrowth <= 64 * 1024 * 1024,
+      `RSS grew ${rssGrowth} bytes over windows (warm ${warm.rss} -> ${last.rss}; jumps ${rssJumps.join(',')})`)
+    check('memory-bound heap growth', heapGrowth <= 16 * 1024 * 1024,
+      `heap grew ${heapGrowth} bytes over windows (warm ${warm.heap} -> ${last.heap}; jumps ${heapJumps.join(',')})`)
+    check('memory-bound rss windows', maxRssJump <= 24 * 1024 * 1024,
+      `max RSS window jump ${maxRssJump} bytes (jumps ${rssJumps.join(',')})`)
+    check('memory-bound heap windows', maxHeapJump <= 4 * 1024 * 1024,
+      `max heap window jump ${maxHeapJump} bytes (jumps ${heapJumps.join(',')})`)
   } finally {
-    try { serializer.destroy() } catch {}
+    try { writer.destroy() } catch {}
+    try { reader.destroy() } catch {}
     trackingInstances = false
     trackedInstances.length = 0
   }
 }
 
+const MALFORMED_PAYLOADS = [
+  ['bundle-offset-overflow', 'd662ffffffff'],
+  ['bundle-offset-outside', 'd6627fffffff'],
+  ['bundle-header-truncated', 'd66200'],
+  ['bundle-missing-strings', 'd66200000006'],
+  ['bundle-one-string', 'd66200000006a0'],
+  ['bundle-invalid-string-length', 'd66200000006d9ff'],
+  ['bundle-ref-no-bundle', 'c101'],
+  ['bundle-ref-map-key-no-bundle', '81c10102'],
+  ['bundle-ref-truncated', 'd6620000000ac1'],
+  ['bundle-ref-huge-positive', 'd6620000000acf7fffffffffffffff'],
+  ['bundle-ref-huge-negative', 'd6620000000acf8000000000000000'],
+  ['negative-bundle-ref-missing', 'c1ff'],
+  ['huge-string-len-db', 'db7fffffff'],
+  ['huge-string-len-d9', 'd9ff00'],
+  ['huge-array-dd', 'dd7fffffff'],
+  ['huge-map-df', 'df7fffffff'],
+  ['huge-bin-c6', 'c67fffffff'],
+  ['huge-ext-c9', 'c97fffffff62'],
+  ['invalid-ext-header', 'd400'],
+  ['record-def-no-keys', 'd47240'],
+  ['record-def-keys-array-truncated', 'd4724091'],
+  ['record-def-key-truncated', 'd4724091a1'],
+  ['record-def-values-missing', 'd4724091a161'],
+  ['record-def-two-keys-missing-one', 'd4724092a161'],
+  ['record-def-array16-truncated', 'd47240dc0001'],
+  ['record-def-keys-not-array', 'd47240cc01'],
+  ['record-def-key-not-string', 'd4724091c0'],
+  ['record-def-in-map-key', '81d4724091a1610102'],
+  ['bigint-empty-body', 'c70042'],
+  ['bigint-truncated-len1', 'c70142'],
+  ['bigint-truncated-len2', 'c7024201'],
+  ['bigint-truncated-len8', 'c7084200000000000000'],
+  ['bigint-fixext1-trailing', 'd4420100'],
+  ['set-bad-array', 'd47300'],
+  ['set-truncated-array', 'd4730091'],
+]
+
 function testCorruptFrames () {
   const serializer = new Json({ options: { copyBuffers: true } })
   try {
+    const goodFrame = Buffer.from(serializer.serialize(RECOVERY_VALUE))
+    const sentinelFrame = Buffer.from(serializer.serialize(SENTINEL_VALUE))
     const validBundle = Buffer.from(
       '93d6620000000ac1fec105c1ffa9ed959ceab880eb819da56c6174696e', 'hex')
     const validBundleFrame = makeFrame(validBundle)
-    let decoded
-    try {
-      decoded = serializer.deserialize(validBundleFrame)
-    } catch (err) {
-      noteTrap('bundled valid decode', err)
-      fail('bundled valid decode', `${err.name}: ${err.message}`)
-    }
+    const decoded = serializer.deserialize(validBundleFrame)
     check('bundled valid decode',
       Array.isArray(decoded) && decoded.length === 3 &&
       decoded[0] === '한글' && decoded[1] === 'latin' && decoded[2] === '끝',
       `got ${valueText(decoded)}`)
-    verifyRecovery(serializer, 'bundled-valid')
+    recover(serializer, 'bundled-valid', goodFrame)
 
-    for (let len = 1; len < validBundle.length; len++) {
-      const label = `bundled-prefix-${len}`
-      attemptCorruptFrame(serializer, makeFrame(validBundle.subarray(0, len)), label, false)
-      verifyRecovery(serializer, label)
-    }
-    for (let pos = 0; pos < validBundle.length; pos++) {
-      for (const mask of [0x01, 0xff]) {
-        const mutated = Buffer.from(validBundle)
-        mutated[pos] ^= mask
-        const label = `bundled-mutate-${pos}-${mask}`
-        attemptCorruptFrame(serializer, makeFrame(mutated), label, mask === 0x01)
-        verifyRecovery(serializer, label)
-      }
-    }
-
-    const malformedPayloads = [
-      ['bundle-offset-zero', 'd66200000000'],
-      ['bundle-offset-overflow', 'd662ffffffff'],
-      ['bundle-offset-outside', 'd6627fffffff'],
-      ['bundle-header-truncated', 'd66200'],
-      ['bundle-missing-strings', 'd66200000006'],
-      ['bundle-one-string', 'd66200000006a0'],
-      ['bundle-invalid-string-length', 'd66200000006d9ff'],
-      ['bundle-ref-no-bundle', 'c101'],
-      ['bundle-ref-map-key-no-bundle', '81c10102'],
-      ['bundle-ref-truncated', 'd6620000000ac1'],
-      ['bundle-ref-positive-overflow', '93d6620000000ac1fec106c1ffa9ed959ceab880eb819da56c6174696e'],
-      ['bundle-ref-negative-overflow', '93d6620000000ac1fcc105c1ffa9ed959ceab880eb819da56c6174696e'],
-      ['bundle-ref-huge-positive', 'd6620000000acf7fffffffffffffff'],
-      ['bundle-ref-huge-negative', 'd6620000000acf8000000000000000'],
-      ['huge-string-len-db', 'db7fffffff'],
-      ['huge-string-len-d9', 'd9ff00'],
-      ['huge-array-dd', 'dd7fffffff'],
-      ['huge-map-df', 'df7fffffff'],
-      ['huge-bin-c6', 'c67fffffff'],
-      ['huge-ext-c9', 'c97fffffff62'],
-      ['truncated-ext-d6', 'd66200'],
-      ['invalid-ext-header', 'd400'],
-      ['missing-bundle-ref-length', 'c1'],
-      ['negative-bundle-ref-missing', 'c1ff'],
-    ]
-    for (const [name, hex] of malformedPayloads) {
-      const label = `malformed-payload-${name}`
-      attemptCorruptFrame(serializer, makeFrame(Buffer.from(hex, 'hex')), label, false)
-      verifyRecovery(serializer, label)
+    for (const [name, hex] of MALFORMED_PAYLOADS) {
+      const frame = makeFrame(Buffer.from(hex, 'hex'))
+      attemptMustReject(serializer, frame, `malformed-payload-${name}`, false, goodFrame)
     }
 
     const validFrame = makeFrame(Buffer.from('81a16101', 'hex'))
@@ -351,9 +488,20 @@ function testCorruptFrames () {
       ['corrupt-compressed-body', corruptBody],
     ]
     for (const [name, frame] of targetedFrames) {
-      const label = `targeted-frame-${name}`
-      attemptCorruptFrame(serializer, frame, label, true)
-      verifyRecovery(serializer, label)
+      attemptMustReject(serializer, frame, `targeted-frame-${name}`, true, goodFrame)
+    }
+
+    for (let len = 1; len < validBundle.length; len++) {
+      const label = `bundled-prefix-${len}`
+      attemptPermissive(serializer, makeFrame(validBundle.subarray(0, len)), label, false, sentinelFrame, goodFrame)
+    }
+    for (let pos = 0; pos < validBundle.length; pos++) {
+      for (const mask of [0x01, 0xff]) {
+        const mutated = Buffer.from(validBundle)
+        mutated[pos] ^= mask
+        const label = `bundled-mutate-${pos}-${mask}`
+        attemptPermissive(serializer, makeFrame(mutated), label, mask === 0x01, sentinelFrame, goodFrame)
+      }
     }
 
     const baseValues = [
@@ -369,12 +517,8 @@ function testCorruptFrames () {
       { nested: { a: [1, 2, 3], b: 'x'.repeat(500) } },
       Buffer.from(Array.from({ length: 256 }, (_, i) => i & 0xff)),
     ]
-    const baseFrames = baseValues.map((value) => {
-      const frame = serializer.serialize(value)
-      if (frame instanceof Error) throw frame
-      return Buffer.from(frame)
-    })
-    const rng = makeRng(0x51a7c0de)
+    const baseFrames = baseValues.map((value) => Buffer.from(serializer.serialize(value)))
+    const rng = makeRng(RANDOM_SEED)
     let errorOutcomes = 0
     for (let iteration = 0; iteration < 250; iteration++) {
       const base = baseFrames[Math.floor(rng() * baseFrames.length)]
@@ -404,18 +548,92 @@ function testCorruptFrames () {
         const prefix = Math.min(bad.length, 2 + Math.floor(rng() * 5))
         for (let j = 0; j < prefix; j++) bad[j] = Math.floor(rng() * 256)
       }
-      const label = `random-frame-${iteration}-mode=${mode}-len=${bad.length}`
-      const outcome = attemptCorruptFrame(serializer, bad, label, iteration % 2 === 0)
-      if (outcome.error) errorOutcomes++
-      verifyRecovery(serializer, label)
+      const label = `random-frame-${iteration}-mode=${mode}-seed=0x${RANDOM_SEED.toString(16)}`
+      const outcome = attemptPermissive(serializer, bad, label, iteration % 2 === 0, sentinelFrame, goodFrame)
+      if (outcome.rejected) errorOutcomes++
     }
-    check('random frames reject corruption', errorOutcomes > 20, `only ${errorOutcomes}/250 returned errors`)
+    check('random frames reject corruption', errorOutcomes > 20,
+      `only ${errorOutcomes}/250 returned errors (seed=0x${RANDOM_SEED.toString(16)})`)
   } finally {
     try { serializer.destroy() } catch {}
   }
 }
 
-async function writeBlockWire (value) {
+function testDictionary (namespace) {
+  const dir = dictionaryDir(namespace)
+  const serializer = new Json({ namespace })
+  try {
+    const goodFrame = Buffer.from(serializer.serialize(RECOVERY_VALUE))
+    const first = { name: 'dictionary-one', count: 1 }
+    const second = { name: 'dictionary-two', count: 2 }
+    const f1 = serializer.serializeWithDictionary(first)
+    const f2 = serializer.serializeWithDictionary(second)
+    if (f1 instanceof Error) throw f1
+    if (f2 instanceof Error) throw f2
+    const dictFile = Path.join(dir, 'SharedStructures.data')
+    check('dictionary file exists', Fs.existsSync(dictFile), `missing ${dictFile}`)
+    const validDictFile = Fs.readFileSync(dictFile)
+    const reader = new Json({ namespace })
+    try {
+      const g1 = reader.deserializeWithDictionary(f1)
+      const g2 = reader.deserializeWithDictionary(f2)
+      check('dictionary reuse first', isDeepStrictEqual(g1, first), `got ${valueText(g1)}`)
+      check('dictionary reuse second', isDeepStrictEqual(g2, second), `got ${valueText(g2)}`)
+      const corruptF1 = Buffer.from(f1)
+      corruptF1.fill(0xff, 2 + corruptF1[0] + corruptF1[1])
+      const corruptDataFrames = [
+        ['dictionary-data-corrupt-lz4', corruptF1],
+        ['dictionary-data-truncated', f1.subarray(0, f1.length - 1)],
+        ['dictionary-data-bad-payload', makeFrame(Buffer.from('d66200000000', 'hex'))],
+        ['dictionary-data-missing-value', makeFrame(Buffer.from('40', 'hex'))],
+      ]
+      for (const [name, badFrame] of corruptDataFrames) {
+        const label = `${name}-input=${inputHex(badFrame)}`
+        const outcome = tryDictionaryDecode(reader, badFrame, label)
+        check(`${name} rejects`, outcome.rejected,
+          `accepted corrupt dictionary data as ${valueText(outcome.value)}; input=${inputHex(badFrame)}`)
+        recover(reader, label, goodFrame)
+      }
+      const again = reader.deserializeWithDictionary(f1)
+      check('dictionary reuse after corrupt data', isDeepStrictEqual(again, first), `got ${valueText(again)}`)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+    const corruptDictFrames = [
+      ['dictionary-bad-lz4', Buffer.from('deadbeef', 'hex')],
+      ['dictionary-truncated-frame', validDictFile.subarray(0, Math.max(0, validDictFile.length - 1))],
+      ['dictionary-scalar-root', makeFrame(Buffer.from('c0', 'hex'))],
+      ['dictionary-map-root', makeFrame(Buffer.from('81a16101', 'hex'))],
+      ['dictionary-too-many-shapes', makeFrame(Buffer.from('dc0021' + '90'.repeat(33), 'hex'))],
+      ['dictionary-bad-keys', makeFrame(Buffer.from('919101', 'hex'))],
+      ['dictionary-truncated-array', makeFrame(Buffer.from('91', 'hex'))],
+    ]
+    for (const [name, badFile] of corruptDictFrames) {
+      Fs.writeFileSync(dictFile, badFile)
+      const ds = new Json({ namespace })
+      const label = `${name}-input=${inputHex(badFile)}`
+      try {
+        const outcome = tryDictionaryDecode(ds, f1, label)
+        check(`${name} rejects`, outcome.rejected,
+          `accepted corrupt dictionary frame as ${valueText(outcome.value)}; input=${inputHex(f1)}`)
+        recover(ds, label, goodFrame)
+        Fs.writeFileSync(dictFile, validDictFile)
+        const retry = tryDictionaryDecode(ds, f1, `${name}-retry`)
+        check(`${name} valid retry`, !retry.rejected && isDeepStrictEqual(retry.value, first),
+          `got ${valueText(retry.value)}`)
+      } catch (err) {
+        if (!noteTrap(label, err)) fail(label, `${err.name}: ${err.message}`)
+      } finally {
+        try { ds.destroy() } catch {}
+      }
+    }
+  } finally {
+    try { serializer.destroy() } catch {}
+    Fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function writeBlockChunks (values) {
   const chunks = []
   const sink = new Writable({
     highWaterMark: 1 << 20,
@@ -426,16 +644,21 @@ async function writeBlockWire (value) {
   })
   const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
   try {
-    await withTimeout(writer.write(value), 3000, 'block corrupt writer write')
-    await withTimeout(writer.flush(), 3000, 'block corrupt writer flush')
-    return Buffer.concat(chunks)
+    for (const value of values) {
+      await withTimeout(writer.write(value), 3000, 'block corrupt writer write')
+      await withTimeout(writer.flush(), 3000, 'block corrupt writer flush')
+    }
+    if (chunks.length !== values.length) {
+      throw new Error(`expected ${values.length} block chunks, got ${chunks.length}`)
+    }
+    return chunks
   } finally {
     try { writer.destroy() } catch {}
     try { sink.destroy() } catch {}
   }
 }
 
-async function decodeBlockValues (wire, count, label) {
+async function readBlockWire (chunks, count, label, end = false) {
   const receive = new PassThrough({ highWaterMark: 1 << 20 })
   const errors = []
   receive.on('error', (err) => {
@@ -447,14 +670,19 @@ async function decodeBlockValues (wire, count, label) {
   for (let i = 0; i < count; i++) reads.push(reader.read())
   const values = []
   try {
-    for (let offset = 0; offset < wire.length; offset += 19) {
-      receive.write(wire.subarray(offset, Math.min(offset + 19, wire.length)))
+    for (const wire of chunks) {
+      for (let offset = 0; offset < wire.length; offset += 19) {
+        receive.write(wire.subarray(offset, Math.min(offset + 19, wire.length)))
+      }
     }
+    if (end) receive.end()
     for (let i = 0; i < count; i++) {
       try {
-        values.push(await withTimeout(reads[i], 2000, `${label} read[${i}]`))
+        values.push(await withTimeout(reads[i], READ_TIMEOUT_MS, `${label} read[${i}]`))
       } catch (err) {
-        if (!noteTrap(label, err)) fail(`${label} read[${i}]`, `${err.name}: ${err.message}`)
+        if (!noteTrap(label, err)) {
+          fail(`${label} read[${i}]`, `${err.name}: ${err.message}; input=${chunks.map(inputHex).join(',')}`)
+        }
         break
       }
     }
@@ -465,122 +693,172 @@ async function decodeBlockValues (wire, count, label) {
   }
 }
 
-async function feedBlockGarbage (wire, label, endAfter = false) {
-  const receive = new PassThrough({ highWaterMark: 1 << 20 })
-  receive.on('error', (err) => { noteTrap(`${label} stream`, err) })
-  const reader = Json.createBlockFrameStream(receive, { blockSize: 1 << 20, flushInterval: 0 })
-  try {
-    for (let offset = 0; offset < wire.length; offset += 23) {
-      receive.write(wire.subarray(offset, Math.min(offset + 23, wire.length)))
-    }
-    if (endAfter) receive.end()
-    await new Promise((resolve) => setImmediate(resolve))
-  } finally {
-    try { reader.destroy() } catch {}
-    try { receive.destroy() } catch {}
-  }
-  checks++
-}
-
-function sameSimpleBlockValue (got, expected) {
-  return got !== null && typeof got === 'object' && !(got instanceof Error) &&
-    got.id === expected.id &&
-    got.text === expected.text &&
-    Buffer.isBuffer(got.bytes) && got.bytes.equals(expected.bytes)
-}
-
 async function testCorruptBlockStreams () {
-  const value1 = { id: 'block-1', text: 'good-1', bytes: Buffer.from([1, 2, 3]) }
-  const value2 = { id: 'block-2', text: 'good-2', bytes: Buffer.from([4, 5, 6]) }
-  const good1 = await writeBlockWire(value1)
-  const good2 = await writeBlockWire(value2)
-  const badBytes = Buffer.from(good1)
-  badBytes.fill(0xff, 8)
-  const badLen = Buffer.from(good1)
-  badLen.writeUInt32LE((badLen.readUInt32LE(0) + 9) >>> 0, 0)
-  const hugeHeader = Buffer.alloc(8, 0xff)
-  const malformedBlocks = [
-    ['badbytes', badBytes],
-    ['badlen', badLen],
-    ['huge-header', hugeHeader],
-    ['raw-bundle-offset-zero', makeRawBlock(Buffer.from('d66200000000', 'hex'))],
-    ['raw-bundle-ref-no-bundle', makeRawBlock(Buffer.from('c101', 'hex'))],
-    ['raw-huge-array', makeRawBlock(Buffer.from('dd7fffffff', 'hex'))],
-  ]
-  for (const [name, bad] of malformedBlocks) {
-    const label = `corrupt-block-middle-${name}`
-    const { values } = await decodeBlockValues(Buffer.concat([good1, bad, good2]), 2, label)
-    check(`${label} count`, values.length === 2,
-      `expected 2 values, got ${values.length}: ${values.map(valueText).join(', ')}`)
-    if (values.length === 2) {
-      check(`${label} first`, sameSimpleBlockValue(values[0], value1),
-        `got ${valueText(values[0])}`)
-      check(`${label} second`, sameSimpleBlockValue(values[1], value2),
-        `got ${valueText(values[1])}`)
+  const serializer = new Json({ options: { copyBuffers: true } })
+  try {
+    const goodFrame = Buffer.from(serializer.serialize(RECOVERY_VALUE))
+    const value1 = { id: 'block-1', text: 'good-1', bytes: Buffer.from([1, 2, 3]) }
+    const value2 = { id: 'block-2', text: 'good-2', bytes: Buffer.from([4, 5, 6]) }
+    const value3 = { other: 3, text: 'shape-b' }
+    const blocks = await writeBlockChunks([value1, value2, value3])
+    const valid = await readBlockWire(blocks, 3, 'block-sequential-valid')
+    check('block-sequential-valid count', valid.values.length === 3, `got ${valid.values.length}`)
+    check('block-sequential-valid values', valid.values.length === 3 &&
+      isDeepStrictEqual(valid.values[0], value1) &&
+      isDeepStrictEqual(valid.values[1], value2) &&
+      isDeepStrictEqual(valid.values[2], value3),
+      `got ${valid.values.map(valueText).join(', ')}`)
+
+    const rawMalformed = [
+      ['record-def-no-keys', 'd47240'],
+      ['record-def-key-truncated', 'd4724091a1'],
+      ['record-def-values-missing', 'd4724091a161'],
+      ['bigint-empty-body', 'c70042'],
+      ['bigint-truncated-len8', 'c7084200000000000000'],
+      ['bundle-header-truncated', 'd66200'],
+      ['huge-array-dd', 'dd7fffffff'],
+    ]
+    for (const [name, hex] of rawMalformed) {
+      const bad = makeRawBlock(Buffer.from(hex, 'hex'))
+      const label = `corrupt-block-middle-${name}`
+      const { values } = await readBlockWire([blocks[0], bad, blocks[1]], 2, label)
+      check(`${label} count`, values.length === 2,
+        `expected 2 values, got ${values.length}: ${values.map(valueText).join(', ')}; input=${inputHex(bad)}`)
+      if (values.length === 2) {
+        check(`${label} first`, isDeepStrictEqual(values[0], value1), `got ${valueText(values[0])}; input=${inputHex(bad)}`)
+        check(`${label} second`, isDeepStrictEqual(values[1], value2), `got ${valueText(values[1])}; input=${inputHex(bad)}`)
+      }
     }
-  }
 
-  const truncated = good1.subarray(0, Math.max(8, good1.length - 1))
-  await feedBlockGarbage(truncated, 'corrupt-block-truncated', true)
-  await feedBlockGarbage(Buffer.alloc(8), 'corrupt-block-zero-header', true)
-  await feedBlockGarbage(Buffer.from([0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f]),
-    'corrupt-block-oversize-header', true)
+    const corruptFirst = Buffer.from(blocks[0])
+    corruptFirst.fill(0xff, 8)
+    const corruptFirstLabel = 'corrupt-block-dependent-first'
+    const afterCorruptFirst = await readBlockWire([corruptFirst, blocks[1], blocks[2]], 1, corruptFirstLabel)
+    check(`${corruptFirstLabel} value`, afterCorruptFirst.values.length === 1 &&
+      isDeepStrictEqual(afterCorruptFirst.values[0], value3),
+      `got ${afterCorruptFirst.values.map(valueText).join(', ')}; input=${inputHex(corruptFirst)}`)
+    recover(serializer, corruptFirstLabel, goodFrame, inputHex(corruptFirst))
 
-  const rng = makeRng(0x0badf00d)
-  for (let i = 0; i < 24; i++) {
-    const size = 8 + Math.floor(rng() * 64)
-    const garbage = Buffer.alloc(size)
-    for (let j = 0; j < size; j++) garbage[j] = Math.floor(rng() * 256)
-    await feedBlockGarbage(garbage, `random-block-${i}`)
-  }
-  for (let i = 0; i < 16; i++) {
-    const damaged = Buffer.from(good1)
-    const flips = 1 + Math.floor(rng() * 4)
-    for (let j = 0; j < flips; j++) {
-      const pos = 8 + Math.floor(rng() * Math.max(1, damaged.length - 8))
-      if (pos < damaged.length) damaged[pos] ^= 1 << Math.floor(rng() * 8)
+    const dependentOnlyLabel = 'corrupt-block-dependent-without-definition'
+    const dependentOnly = await readBlockWire([blocks[1], blocks[0]], 1, dependentOnlyLabel)
+    check(`${dependentOnlyLabel} value`, dependentOnly.values.length === 1 &&
+      isDeepStrictEqual(dependentOnly.values[0], value1),
+      `got ${dependentOnly.values.map(valueText).join(', ')}`)
+    recover(serializer, dependentOnlyLabel, goodFrame, inputHex(blocks[1]))
+
+    const terminalBlocks = [
+      ['corrupt-block-truncated', blocks[0].subarray(0, Math.max(8, blocks[0].length - 1)), true],
+      ['corrupt-block-zero-header', Buffer.alloc(8), true],
+      ['corrupt-block-oversize-header',
+        Buffer.from([0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f]), true],
+    ]
+    for (const [name, wire, expectNull] of terminalBlocks) {
+      const { values } = await readBlockWire([wire], 1, name, true)
+      check(`${name} terminates`, values.length === 1 && (!expectNull || values[0] === null),
+        `expected null, got ${values.map(valueText).join(', ')}; input=${inputHex(wire)}`)
+      recover(serializer, name, goodFrame, inputHex(wire))
     }
-    await feedBlockGarbage(damaged, `random-corrupt-block-${i}`)
-  }
 
-  const recovered = await decodeBlockValues(good2, 1, 'corrupt-block-recovery')
-  check('corrupt-block-recovery value',
-    recovered.values.length === 1 && sameSimpleBlockValue(recovered.values[0], value2),
-    `got ${recovered.values.map(valueText).join(', ')}`)
+    const rng = makeRng(BLOCK_SEED)
+    for (let i = 0; i < 24; i++) {
+      const size = 8 + Math.floor(rng() * 64)
+      const garbage = Buffer.alloc(size)
+      for (let j = 0; j < size; j++) garbage[j] = Math.floor(rng() * 256)
+      const label = `random-block-${i}-seed=0x${BLOCK_SEED.toString(16)}`
+      const { values } = await readBlockWire([garbage], 1, label, true)
+      check(`${label} settles`, values.length === 1,
+        `no read result; input=${inputHex(garbage)}`)
+      recover(serializer, label, goodFrame, inputHex(garbage))
+    }
+    for (let i = 0; i < 16; i++) {
+      const damaged = Buffer.from(blocks[0])
+      const flips = 1 + Math.floor(rng() * 4)
+      for (let j = 0; j < flips; j++) {
+        const pos = 8 + Math.floor(rng() * Math.max(1, damaged.length - 8))
+        if (pos < damaged.length) damaged[pos] ^= 1 << Math.floor(rng() * 8)
+      }
+      const label = `random-corrupt-block-${i}-seed=0x${BLOCK_SEED.toString(16)}`
+      const { values } = await readBlockWire([damaged], 1, label, true)
+      check(`${label} settles`, values.length === 1,
+        `no read result; input=${inputHex(damaged)}`)
+      recover(serializer, label, goodFrame, inputHex(damaged))
+    }
+
+    const recovered = await readBlockWire(blocks.slice(0, 1), 1, 'corrupt-block-recovery')
+    check('corrupt-block-recovery value',
+      recovered.values.length === 1 && isDeepStrictEqual(recovered.values[0], value1),
+      `got ${recovered.values.map(valueText).join(', ')}; input=${blocks[0] ? inputHex(blocks[0]) : 'none'}`)
+  } finally {
+    try { serializer.destroy() } catch {}
+  }
 }
 
-function runFrameStreamInput (serializer, input, label, expectError) {
+async function readFrameStreamTerminal (serializer, chunks, label) {
   const stream = new PassThrough({ highWaterMark: 1 << 20 })
   const errors = []
   stream.on('error', (err) => {
     errors.push(err)
     noteTrap(`${label} stream`, err)
   })
-  Json.createFrameStream(serializer, stream)
+  const reader = Json.createFrameStream(serializer, stream)
+  const pending = reader.read()
   try {
-    stream.write(input)
+    for (const chunk of chunks) stream.write(chunk)
+    stream.end()
+    const got = await withTimeout(pending, READ_TIMEOUT_MS, label)
+    return { got, errors, timedOut: false }
+  } catch (err) {
+    if (!noteTrap(label, err)) {
+      fail(label, `${err.name}: ${err.message}; input=${chunks.map(inputHex).join(',')}`)
+    }
+    return { got: undefined, errors, timedOut: true }
   } finally {
     try { stream.destroy() } catch {}
-  }
-  checks++
-  if (expectError && !errors.some((err) => !isWasmTrap(err))) {
-    fail(label, 'expected a non-trap decode error from corrupt FrameStream input')
   }
 }
 
 async function testCorruptFrameStream () {
   const serializer = new Json({ options: { copyBuffers: true } })
   try {
+    const goodFrame = Buffer.from(serializer.serialize(RECOVERY_VALUE))
     const value = { ok: true, text: 'frame recovery', bytes: Buffer.from([7, 8, 9]) }
-    const validView = serializer.serializeView(value)
-    if (validView instanceof Error) throw validView
-    const validFrame = Buffer.from(validView)
+    const validFrame = Buffer.from(serializer.serialize(value))
     const headerSize = 2 + validFrame[0] + validFrame[1]
     const corruptBody = Buffer.from(validFrame)
     corruptBody.fill(0xff, headerSize)
-    runFrameStreamInput(serializer, corruptBody, 'corrupt-frame-stream-body', true)
-    runFrameStreamInput(serializer, validFrame.subarray(0, validFrame.length - 1),
-      'corrupt-frame-stream-truncated', false)
+
+    const recoverableStream = new PassThrough({ highWaterMark: 1 << 20 })
+    const recoverableErrors = []
+    recoverableStream.on('error', (err) => {
+      recoverableErrors.push(err)
+      noteTrap('frame-stream-corrupt-body stream', err)
+    })
+    const recoverableReader = Json.createFrameStream(serializer, recoverableStream)
+    try {
+      const corruptRead = recoverableReader.read()
+      recoverableStream.write(corruptBody)
+      const corruptResult = await withTimeout(corruptRead, READ_TIMEOUT_MS, 'frame-stream-corrupt-body read')
+      check('frame-stream-corrupt-body read', corruptResult === null,
+        `got ${valueText(corruptResult)}; input=${inputHex(corruptBody)}`)
+      check('frame-stream-corrupt-body error emitted', recoverableErrors.length > 0,
+        'no error emitted for corrupt frame')
+      recoverableStream.write(validFrame)
+      const got = await withTimeout(recoverableReader.read(), READ_TIMEOUT_MS, 'frame-stream-corrupt-body next')
+      check('frame-stream-corrupt-body next value', isDeepStrictEqual(got, value),
+        `got ${valueText(got)}; input=${inputHex(validFrame)}`)
+      recoverableStream.write(validFrame)
+      const next = await withTimeout(recoverableReader.read(), READ_TIMEOUT_MS, 'frame-stream-corrupt-body second')
+      check('frame-stream-corrupt-body same reader', isDeepStrictEqual(next, value),
+        `got ${valueText(next)}; input=${inputHex(validFrame)}`)
+      recover(serializer, 'corrupt-frame-stream', goodFrame, inputHex(corruptBody))
+    } catch (err) {
+      if (!noteTrap('corrupt-frame-stream', err)) {
+        fail('corrupt-frame-stream', `${err.name}: ${err.message}`)
+      }
+    } finally {
+      try { recoverableStream.destroy() } catch {}
+    }
+
     const hugeHeader = Buffer.from(validFrame)
     hugeHeader[0] = 1
     hugeHeader[1] = 4
@@ -588,43 +866,32 @@ async function testCorruptFrameStream () {
     hugeHeader[3] = 0xff
     hugeHeader[4] = 0xff
     hugeHeader[5] = 0xff
-    runFrameStreamInput(serializer, Buffer.concat([hugeHeader, Buffer.alloc(16, 0xff)]),
-      'corrupt-frame-stream-huge-header', false)
-    const rng = makeRng(0xf00dcafe)
+    const hugeChunk = Buffer.concat([hugeHeader, Buffer.alloc(16, 0xff)])
+    for (const [name, chunks, expectNull] of [
+      ['corrupt-frame-stream-truncated', [validFrame.subarray(0, validFrame.length - 1)], true],
+      ['corrupt-frame-stream-huge-header', [hugeChunk], true],
+    ]) {
+      const result = await readFrameStreamTerminal(serializer, chunks, name)
+      check(`${name} terminates`, !result.timedOut && (!expectNull || result.got === null),
+        `got ${valueText(result.got)}; input=${chunks.map(inputHex).join(',')}`)
+      recover(serializer, name, goodFrame, chunks.map(inputHex).join(','))
+    }
+
+    const rng = makeRng(RANDOM_SEED)
     for (let i = 0; i < 12; i++) {
       const bad = Buffer.from(validFrame)
       if (bad.length > 1) bad[Math.floor(rng() * bad.length)] ^= 1 << Math.floor(rng() * 8)
-      runFrameStreamInput(serializer, bad, `corrupt-frame-stream-random-${i}`, false)
-    }
-    verifyRecovery(serializer, 'corrupt-frame-stream')
-
-    const goodStream = new PassThrough({ highWaterMark: 1 << 20 })
-    goodStream.on('error', (err) => { noteTrap('frame-stream-recovery stream', err) })
-    const goodFrameStream = Json.createFrameStream(serializer, goodStream)
-    try {
-      const pending = goodFrameStream.read()
-      goodStream.write(validFrame)
-      const got = await withTimeout(pending, 2000, 'FrameStream recovery read')
-      check('frame-stream-recovery value',
-        got !== null && typeof got === 'object' && !(got instanceof Error) &&
-        got.ok === true && got.text === 'frame recovery' &&
-        Buffer.isBuffer(got.bytes) && got.bytes.equals(Buffer.from([7, 8, 9])),
-        `got ${valueText(got)}`)
-    } finally {
-      try { goodStream.destroy() } catch {}
+      const label = `corrupt-frame-stream-random-${i}-seed=0x${RANDOM_SEED.toString(16)}`
+      const result = await readFrameStreamTerminal(serializer, [bad], label)
+      check(`${label} settles`, !result.timedOut, `timed out; input=${inputHex(bad)}`)
+      recover(serializer, label, goodFrame, inputHex(bad))
     }
   } finally {
     try { serializer.destroy() } catch {}
   }
 }
 
-async function main () {
-  const sections = [
-    ['memory-bound', testMemoryBound],
-    ['corrupt-frames', testCorruptFrames],
-    ['corrupt-block-streams', testCorruptBlockStreams],
-    ['corrupt-frame-stream', testCorruptFrameStream],
-  ]
+async function runSections (sections) {
   for (const [label, fn] of sections) {
     try {
       await fn()
@@ -632,6 +899,59 @@ async function main () {
       fail(label, `${err && err.name}: ${err && err.message}`)
     }
   }
+}
+
+async function main () {
+  if (process.argv[2] === '--worker') {
+    const namespace = process.argv[3]
+    await runSections([
+      ['memory-bound', testMemoryBound],
+      ['corrupt-frames', testCorruptFrames],
+      ['dictionary', () => testDictionary(namespace)],
+      ['corrupt-block-streams', testCorruptBlockStreams],
+      ['corrupt-frame-stream', testCorruptFrameStream],
+    ])
+    process.stdout.write(JSON.stringify({ checks, failures }) + '\n')
+    return
+  }
+
+  const namespace = `robust-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const dir = dictionaryDir(namespace)
+  try {
+    const result = spawnSync(process.execPath, [__filename, '--worker', namespace], {
+      encoding: 'utf8',
+      timeout: CHILD_TIMEOUT_MS,
+      maxBuffer: 8 * 1024 * 1024,
+      env: process.env,
+    })
+    if (result.error) {
+      if (result.error.code === 'ETIMEDOUT') {
+        fail('corrupt-worker', `timed out after ${CHILD_TIMEOUT_MS}ms`)
+      } else {
+        fail('corrupt-worker', result.error.message)
+      }
+    } else if (result.signal) {
+      fail('corrupt-worker', `killed by ${result.signal}`)
+    } else {
+      const lines = (result.stdout || '').trim().split('\n')
+      let payload
+      try {
+        payload = JSON.parse(lines[lines.length - 1])
+      } catch (err) {
+        fail('corrupt-worker', `invalid worker output: ${err.message}; stdout=${result.stdout} stderr=${result.stderr}`)
+      }
+      if (payload) {
+        checks += payload.checks
+        failures.push(...payload.failures)
+      }
+      if (result.status !== 0) {
+        fail('corrupt-worker', `exited with code ${result.status}; stderr=${result.stderr}`)
+      }
+    }
+  } finally {
+    Fs.rmSync(dir, { recursive: true, force: true })
+  }
+
   if (failures.length > 0) {
     console.error(`FAIL ${failures.length} check(s) failed:`)
     for (const failure of failures) console.error(`- ${failure}`)
