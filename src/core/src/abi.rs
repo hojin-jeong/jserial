@@ -267,6 +267,12 @@ pub extern "C" fn js_sync(out_ptr: *mut u32) {
 }
 
 #[no_mangle]
+pub extern "C" fn js_reset() -> u32 {
+    codec().reset();
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn js_shapes_clear() -> u32 {
     codec().clear_shapes();
     0
@@ -377,6 +383,14 @@ pub extern "C" fn js_seq_pack() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn js_seq_pack_many() -> u32 {
+    let c = codec();
+    c.out_len = 0;
+    c.json.clear();
+    finish(c.seq_pack_many().map(|_| ()))
+}
+
+#[no_mangle]
 pub extern "C" fn js_seq_pending() -> u32 {
     let len = codec().block.len();
     if len > u32::MAX as usize {
@@ -459,6 +473,62 @@ pub extern "C" fn js_block_next() -> u32 {
             }
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_next_batch() -> u32 {
+    let c = codec();
+    c.json.clear();
+    c.out_len = 0;
+    c.block_error = 0;
+    c.block_shapes.clear();
+    if c.shapes.over {
+        c.clear_shapes();
+    }
+    match c.block_next_batch() {
+        Ok(0) => 0,
+        Ok(n) => {
+            c.shapes.mark_over();
+            let mut res = n & 0x3fff_ffff;
+            if c.shapes.over {
+                res |= 0x4000_0000;
+            }
+            if c.block_error != 0 {
+                res |= 0x8000_0000;
+            }
+            res
+        }
+        Err(e) => {
+            c.block_error = e;
+            0x8000_0000
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_batch_error() -> u32 {
+    codec().block_error
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_batch_shapes() -> u32 {
+    let c = codec();
+    match c.collect_block_shapes() {
+        Ok(n) => n,
+        Err(e) => {
+            c.block_error = e;
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_batch_shape(index: u32) -> u32 {
+    codec()
+        .block_shapes
+        .get(index as usize)
+        .copied()
+        .unwrap_or(u32::MAX)
 }
 
 #[no_mangle]

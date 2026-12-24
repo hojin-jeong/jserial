@@ -502,7 +502,7 @@ impl<'a> Decoder<'a> {
                     return Err(E_REC);
                 }
                 let enc = self.shapes.shapes[shape_id as usize].enc.clone();
-                self.seq_dec.slots[idx] = Some(SlotKeys {
+                self.seq_dec.set_slot(idx, SlotKeys {
                     keys,
                     enc,
                     cached: Some(shape_id),
@@ -997,11 +997,6 @@ pub fn decode_one_from_mp(
     mode: DecodeMode,
 ) -> R<usize> {
     codec.clear_tape();
-    let saved_seq = if mode == DecodeMode::Sequential {
-        Some(codec.seq_dec.slots.clone())
-    } else {
-        None
-    };
     let result = (|| -> R<usize> {
         let p = decode_root(codec, mp, start, mode)?;
         if p <= start {
@@ -1010,11 +1005,83 @@ pub fn decode_one_from_mp(
         Ok(p)
     })();
     if result.is_err() {
-        if let Some(slots) = saved_seq {
-            codec.seq_dec.slots = slots;
+        if mode == DecodeMode::Sequential {
+            codec.seq_dec.rollback_undo();
         }
+    } else if mode == DecodeMode::Sequential {
+        codec.seq_dec.commit_undo();
     }
     result
+}
+
+/// Decode every remaining sequential value in a decompressed block into a
+/// single tape wrapped in a top-level ARR. Stops at a corrupt tail while
+/// keeping earlier complete values; truncates the failed value and restores
+/// sequential slots. Returns `(end_pos, value_count, tail_error)` with a
+/// non-zero tail error only when at least one value was decoded.
+pub fn decode_block_values(codec: &mut Codec, mp: &[u8], start: usize) -> R<(usize, u32, u32)> {
+    codec.clear_tape();
+    if codec.shapes.over {
+        codec.clear_shapes();
+    }
+    codec.seq_dec.commit_undo();
+    if let Some((p, count)) = crate::fast::decode_block_fast(codec, mp, start)? {
+        return Ok((p, count, 0));
+    }
+    codec.clear_tape();
+    let mut p = start;
+    let mut count = 0u32;
+    let mut tail_error = 0u32;
+    while p < mp.len() {
+        let wlen = codec.w.len();
+        let flen = codec.f.len();
+        let slen = codec.s.len();
+        let blen = codec.b.len();
+        let value_start = p;
+        match decode_root(codec, mp, p, DecodeMode::Sequential) {
+            Ok(np) => {
+                if np <= value_start {
+                    codec.seq_dec.rollback_undo();
+                    codec.w.truncate(wlen);
+                    codec.f.truncate(flen);
+                    codec.s.truncate(slen);
+                    codec.b.truncate(blen);
+                    tail_error = E_EXT;
+                    break;
+                }
+                codec.seq_dec.commit_undo();
+                p = np;
+                count += 1;
+                if count > 0x3fff_ffff {
+                    codec.seq_dec.rollback_undo();
+                    codec.w.truncate(wlen);
+                    codec.f.truncate(flen);
+                    codec.s.truncate(slen);
+                    codec.b.truncate(blen);
+                    return Err(E_TAPE);
+                }
+            }
+            Err(e) => {
+                codec.seq_dec.rollback_undo();
+                codec.w.truncate(wlen);
+                codec.f.truncate(flen);
+                codec.s.truncate(slen);
+                codec.b.truncate(blen);
+                tail_error = e;
+                break;
+            }
+        }
+    }
+    if count == 0 {
+        codec.clear_tape();
+        return Err(if tail_error != 0 { tail_error } else { E_EXT });
+    }
+    if codec.w.try_reserve(1).is_err() {
+        codec.clear_tape();
+        return Err(E_ALLOC);
+    }
+    codec.w.insert(0, word(ARR, count as usize));
+    Ok((p, count, tail_error))
 }
 
 fn decode_frame_inner(

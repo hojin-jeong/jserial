@@ -33,6 +33,7 @@ struct Counters {
     wi: usize,
     fi: usize,
     si: usize,
+    roots: u32,
 }
 
 /// Decode one root value starting at `start`, appending to the tape lanes.
@@ -71,6 +72,7 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
         wi: 0,
         fi: 0,
         si: 0,
+        roots: 0,
     };
     let res = unsafe {
         fast_loop(
@@ -85,6 +87,7 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
             dict,
             dict_dec,
             &mut counters,
+            false,
         )
     };
     unsafe {
@@ -93,6 +96,82 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
         s.set_len(s_base + counters.si);
     }
     res
+}
+
+/// Decode every root value in `mp[start..]` with the fast loop in one pass.
+/// Returns the wrapper+values already written to the lanes as a top-level ARR
+/// (wrapper word at the current `w` base), or `None` after resetting lanes and
+/// sequential slots when any token needs the general decoder or fails.
+pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option<(usize, u32)>> {
+    let end = mp.len();
+    if start >= end {
+        return Ok(None);
+    }
+    let remaining = end - start;
+    let Codec {
+        w,
+        f,
+        s,
+        shapes,
+        seq_dec,
+        dict,
+        dict_dec,
+        ..
+    } = codec;
+    let w_base = w.len();
+    let f_base = f.len();
+    let s_base = s.len();
+    if w.try_reserve(remaining + 2).is_err()
+        || f.try_reserve(remaining / 5 + 2).is_err()
+        || s.try_reserve(remaining + 33).is_err()
+    {
+        return Ok(None);
+    }
+    let mut counters = Counters {
+        wi: 0,
+        fi: 0,
+        si: 0,
+        roots: 0,
+    };
+    let res = unsafe {
+        fast_loop(
+            w.as_mut_ptr().add(w_base + 1),
+            f.as_mut_ptr().add(f_base),
+            s.as_mut_ptr().add(s_base),
+            mp,
+            start,
+            DecodeMode::Sequential,
+            shapes,
+            seq_dec,
+            dict,
+            dict_dec,
+            &mut counters,
+            true,
+        )
+    };
+    match res {
+        Ok(FastOutcome::Done(p)) if p == end && counters.roots > 0 => {
+            if counters.roots > 0x3fff_ffff {
+                return Err(E_TAPE);
+            }
+            unsafe {
+                *w.as_mut_ptr().add(w_base) = word(ARR, counters.roots as usize);
+                w.set_len(w_base + 1 + counters.wi);
+                f.set_len(f_base + counters.fi);
+                s.set_len(s_base + counters.si);
+            }
+            Ok(Some((p, counters.roots)))
+        }
+        _ => {
+            unsafe {
+                w.set_len(w_base);
+                f.set_len(f_base);
+                s.set_len(s_base);
+            }
+            seq_dec.rollback_undo();
+            Ok(None)
+        }
+    }
 }
 
 #[inline]
@@ -337,7 +416,7 @@ fn define_record_fast(
                 None => sh.keys.clone(),
             };
             let enc = sh.enc.clone();
-            seq_dec.slots[idx] = Some(SlotKeys {
+            seq_dec.set_slot(idx, SlotKeys {
                 keys,
                 enc,
                 cached: Some(shape_id),
@@ -417,6 +496,7 @@ unsafe fn fast_loop(
     dict: &mut DictState,
     dict_dec: &mut DictDecFrame,
     c: &mut Counters,
+    multi: bool,
 ) -> R<FastOutcome> {
     let src = mp.as_ptr();
     let end = mp.len();
@@ -504,7 +584,12 @@ unsafe fn fast_loop(
         }};
     }
 
-    while left > 0 {
+    loop {
+        if p >= end {
+            return Err(E_EOF);
+        }
+        left = 1;
+        while left > 0 {
         if p >= end {
             return Err(E_EOF);
         }
@@ -669,6 +754,14 @@ unsafe fn fast_loop(
             Some(v) => v,
             None => return Err(E_EOF),
         };
+        }
+        c.roots = match c.roots.checked_add(1) {
+            Some(v) => v,
+            None => return Err(E_TAPE),
+        };
+        if !multi || p >= end {
+            break;
+        }
     }
     c.wi = wi;
     c.fi = fi;
