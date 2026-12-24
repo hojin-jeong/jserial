@@ -176,7 +176,8 @@ impl Codec {
             self.frame_pos = 0;
             return Err(E_ALLOC);
         }
-        self.out.extend_from_slice(&self.frame_recv[pos..pos + total]);
+        self.out
+            .extend_from_slice(&self.frame_recv[pos..pos + total]);
         let next = pos + total;
         if next >= self.frame_recv.len() {
             self.frame_recv.clear();

@@ -372,9 +372,7 @@ impl<'a> Decoder<'a> {
                 let idx = (t & 0x3f) as usize;
                 let undefined = match self.mode {
                     DecodeMode::Normal => self.slots.get(idx).and_then(|s| *s).is_none(),
-                    DecodeMode::Sequential => {
-                        idx >= 32 || self.seq_dec.slots[idx].is_none()
-                    }
+                    DecodeMode::Sequential => idx >= 32 || self.seq_dec.slots[idx].is_none(),
                     DecodeMode::Dict => {
                         if idx < 32 {
                             if self.dict_dec.shared_override.contains_key(&idx)
@@ -538,11 +536,14 @@ impl<'a> Decoder<'a> {
                     return Err(E_REC);
                 }
                 let enc = self.shapes.shapes[shape_id as usize].enc.clone();
-                self.seq_dec.set_slot(idx, SlotKeys {
-                    keys,
-                    enc,
-                    cached: Some(shape_id),
-                });
+                self.seq_dec.set_slot(
+                    idx,
+                    SlotKeys {
+                        keys,
+                        enc,
+                        cached: Some(shape_id),
+                    },
+                );
             }
             DecodeMode::Dict => {
                 let idx = (id_byte & 0x3f) as usize;
@@ -607,7 +608,13 @@ impl<'a> Decoder<'a> {
         self.push_frame(stack, Frame::Values(1))
     }
 
-    fn handle_ext(&mut self, ty: u8, data: &'a [u8], fixext1: bool, stack: &mut Vec<Frame>) -> R<()> {
+    fn handle_ext(
+        &mut self,
+        ty: u8,
+        data: &'a [u8],
+        fixext1: bool,
+        stack: &mut Vec<Frame>,
+    ) -> R<()> {
         match ty {
             0x00 => self.push_word(UNDEF),
             0x42 => {
@@ -1228,8 +1235,7 @@ fn decode_frame_inner(
         mp.resize(s0, 0);
     }
     let compressed = &frame[header_size..header_size + s1];
-    let written =
-        crate::lz4::decompress_into_checked(compressed, &mut mp[..s0])?;
+    let written = crate::lz4::decompress_into_checked(compressed, &mut mp[..s0])?;
     if written != s0 {
         return Err(crate::error::E_LZ4);
     }

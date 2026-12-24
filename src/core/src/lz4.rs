@@ -240,7 +240,9 @@ mod tests {
         let wide = [1u8, 8, 1, 255, 255, 255, 255, 255, 255, 255, 255];
         assert!(parse_frame_header(&wide).is_err());
         assert!(frame_decompressed_size(&wide).is_err());
-        assert!(Codec::default().decode_frame(&wide, DecodeMode::Normal).is_err());
+        assert!(Codec::default()
+            .decode_frame(&wide, DecodeMode::Normal)
+            .is_err());
         let max_s1 = [1u8, 4, 1, 0xff, 0xff, 0xff, 0xff];
         assert!(parse_frame_header(&max_s1).is_err());
         assert!(frame_decompressed_size(&max_s1).is_ok());

@@ -163,13 +163,7 @@ impl<'a> Enc<'a> {
                     pending = pending.checked_add(n).ok_or(E_TAPE)?;
                 }
                 OBJ => {
-                    let key_count = self
-                        .shapes
-                        .shapes
-                        .get(n)
-                        .ok_or(E_TAPE)?
-                        .keys
-                        .len();
+                    let key_count = self.shapes.shapes.get(n).ok_or(E_TAPE)?.keys.len();
                     pending = pending.checked_add(key_count).ok_or(E_TAPE)?;
                     match self.mode {
                         EncodeMode::Normal => {
@@ -255,7 +249,8 @@ impl<'a> Enc<'a> {
                                     let slot = self.dict_enc.next & 31;
                                     self.dict_enc.next += 1;
                                     if let Some(old) = self.dict_enc.slots[slot].take() {
-                                        if self.dict_enc.by_enc.get(old.enc.as_slice()) == Some(&slot)
+                                        if self.dict_enc.by_enc.get(old.enc.as_slice())
+                                            == Some(&slot)
                                         {
                                             self.dict_enc.by_enc.remove(old.enc.as_slice());
                                         }
@@ -416,9 +411,7 @@ pub fn encode_tape(codec: &mut Codec, mode: EncodeMode) -> R<bool> {
     let f: &[f64] = f;
     let s: &[u8] = s;
     let b: &[u8] = b;
-    let mut enc = Enc::new(
-        w, f, s, b, ascii, mode, shapes, seq_enc, dict, dict_enc, mp,
-    );
+    let mut enc = Enc::new(w, f, s, b, ascii, mode, shapes, seq_enc, dict, dict_enc, mp);
     let end = enc.encode_subtree(0, 1)?;
     if end != w.len() || enc.fi != f.len() || enc.si != s.len() || enc.bi != b.len() {
         return Err(E_TAPE);

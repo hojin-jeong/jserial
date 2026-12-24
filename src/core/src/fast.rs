@@ -64,12 +64,7 @@ impl SlotTable {
         if self.mask & (1u64 << idx) == 0 {
             return None;
         }
-        unsafe {
-            Some((
-                self.shape[idx].assume_init(),
-                self.count[idx].assume_init(),
-            ))
-        }
+        unsafe { Some((self.shape[idx].assume_init(), self.count[idx].assume_init())) }
     }
 
     #[inline]
@@ -556,11 +551,14 @@ fn define_record_fast(
                 None => sh.keys.clone(),
             };
             let enc = sh.enc.clone();
-            seq_dec.set_slot(idx, SlotKeys {
-                keys,
-                enc,
-                cached: Some(shape_id),
-            });
+            seq_dec.set_slot(
+                idx,
+                SlotKeys {
+                    keys,
+                    enc,
+                    cached: Some(shape_id),
+                },
+            );
         }
         DecodeMode::Dict => {
             if idx < 32 {
@@ -860,13 +858,7 @@ unsafe fn fast_loop(
                 emit!(((t as u32) << 4) | INT);
             } else if t < 0x80 {
                 let (shape_id, count) = match resolve_record_fast(
-                    t,
-                    mode,
-                    shapes,
-                    seq_dec,
-                    dict,
-                    dict_dec,
-                    &mut slots,
+                    t, mode, shapes, seq_dec, dict, dict_dec, &mut slots,
                 )? {
                     Some(v) => v,
                     None => {
@@ -1111,15 +1103,7 @@ unsafe fn fast_loop(
                             }
                         }
                         match define_record_fast(
-                            mp,
-                            end,
-                            q,
-                            id_byte,
-                            mode,
-                            shapes,
-                            seq_dec,
-                            dict_dec,
-                            &mut slots,
+                            mp, end, q, id_byte, mode, shapes, seq_dec, dict_dec, &mut slots,
                         )? {
                             Some((q_end, shape_id, count)) => {
                                 p = q_end;
@@ -1243,10 +1227,7 @@ unsafe fn fast_loop(
                     map_active = false;
                     map_snap = None;
                 }
-                left = match left
-                    .checked_sub(1)
-                    .and_then(|v| v.checked_add(add))
-                {
+                left = match left.checked_sub(1).and_then(|v| v.checked_add(add)) {
                     Some(v) => v,
                     None => return Err(E_EOF),
                 };

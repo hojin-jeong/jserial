@@ -650,7 +650,12 @@ pub extern "C" fn js_block_next_raw() -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn js_frame_header(ptr: *const u8, len: usize, offset: usize, max_data: usize) -> u32 {
+pub extern "C" fn js_frame_header(
+    ptr: *const u8,
+    len: usize,
+    offset: usize,
+    max_data: usize,
+) -> u32 {
     if ptr.is_null() && len > 0 {
         return 0;
     }
@@ -758,7 +763,9 @@ pub extern "C" fn js_decode(ptr: *const u8, len: usize) -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    let res = c.decode_frame(frame, DecodeMode::Normal).and_then(|()| c.ensure_aux());
+    let res = c
+        .decode_frame(frame, DecodeMode::Normal)
+        .and_then(|()| c.ensure_aux());
     finish_sync(c, res)
 }
 
@@ -772,7 +779,9 @@ pub extern "C" fn js_decode_with_dict(ptr: *const u8, len: usize) -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    let res = c.decode_frame(frame, DecodeMode::Dict).and_then(|()| c.ensure_aux());
+    let res = c
+        .decode_frame(frame, DecodeMode::Dict)
+        .and_then(|()| c.ensure_aux());
     finish_sync(c, res)
 }
 
