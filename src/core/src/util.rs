@@ -18,6 +18,33 @@ pub fn hdr(o: &mut Vec<u8>, n: usize, fix: u8, max: usize, t8: u8, t16: u8) {
     }
 }
 
+/// Encode a signed 32-bit integer like msgpackr (`variableMapSize:false`,
+/// records enabled so 0x40..0x7f cannot be fixints).
+#[inline]
+pub fn put_int(o: &mut Vec<u8>, i: i32) {
+    if (0..=0x3f).contains(&i) {
+        o.push(i as u8);
+    } else if (0x40..=0xff).contains(&i) {
+        o.extend_from_slice(&[0xcc, i as u8]);
+    } else if (0x100..=0xffff).contains(&i) {
+        o.push(0xcd);
+        o.extend_from_slice(&(i as u16).to_be_bytes());
+    } else if i >= 0x1_0000 {
+        o.push(0xce);
+        o.extend_from_slice(&(i as u32).to_be_bytes());
+    } else if (-32..=-1).contains(&i) {
+        o.push(i as i8 as u8);
+    } else if (-128..=-33).contains(&i) {
+        o.extend_from_slice(&[0xd0, i as i8 as u8]);
+    } else if (-32768..=-129).contains(&i) {
+        o.push(0xd1);
+        o.extend_from_slice(&(i as i16).to_be_bytes());
+    } else {
+        o.push(0xd2);
+        o.extend_from_slice(&i.to_be_bytes());
+    }
+}
+
 #[inline]
 pub fn put_str(o: &mut Vec<u8>, s: &[u8]) {
     hdr(o, s.len(), 0xa0, 32, 0xd9, 0xda);

@@ -1,11 +1,11 @@
 //! Arbitrary-precision integer helpers for msgpack BigInt (d3/cf/ext 0x42),
 //! the tape BIGINT node and JSON integer text. No external bigint crate.
 
-/// Parse big-endian two's-complement bytes into a canonical minimal form.
+/// Borrow the canonical minimal two's-complement bytes without copying.
 /// `[]` is treated as an error by callers; zero is `[0]`.
-pub fn canonicalize(bytes: &[u8]) -> Vec<u8> {
+pub fn canonical(bytes: &[u8]) -> &[u8] {
     if bytes.is_empty() {
-        return vec![0];
+        return bytes;
     }
     let mut start = 0;
     while start + 1 < bytes.len() {
@@ -17,7 +17,16 @@ pub fn canonicalize(bytes: &[u8]) -> Vec<u8> {
             break;
         }
     }
-    bytes[start..].to_vec()
+    &bytes[start..]
+}
+
+/// Parse big-endian two's-complement bytes into a canonical minimal form.
+/// `[]` is treated as an error by callers; zero is `[0]`.
+pub fn canonicalize(bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        return vec![0];
+    }
+    canonical(bytes).to_vec()
 }
 
 /// True when canonical bytes represent a negative number.

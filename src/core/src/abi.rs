@@ -21,11 +21,16 @@
 //!   `keys.len()` value nodes in shape key order
 //! * 9 BIN: payload is byte length; consumes bytes from `bytes`
 //! * 10 DATE: consumes one f64 (milliseconds since epoch, NaN = invalid Date)
-//! * 11 BIGINT: payload is byte length of minimal big-endian two's-complement
-//!   bytes; consumes bytes from `bytes` (at least one byte)
+//! * 11 BIGINT: payload is byte length of big-endian two's-complement bytes;
+//!   values in [-2^63, 2^63) use 8 bytes, [2^63, 2^64) use 9 bytes with a
+//!   leading zero, and larger values use minimal bytes; consumes bytes from
+//!   `bytes` (at least one byte)
 //! * 12 SET: payload is element count; followed by that many value nodes
-//! * 13 TYPED: payload is msgpackr typed-array code (0..10,16,17); followed by
-//!   one raw, untagged `u32` byte-length word; consumes bytes from `bytes`
+//! * 13 TYPED: payload is msgpackr typed-array code (0..10,16,17) or an
+//!   extension code (0x100 | type); followed by one raw, untagged `u32`
+//!   byte-length word; consumes bytes from `bytes`. JS-host code 0x200 is a
+//!   binary left in the unpacked msgpack buffer: two raw `u32` words follow
+//!   (byte length, linear-memory address) and it consumes no lane bytes.
 //! * 14 MAP: payload is pair count; followed by `2 * count` nodes key,value
 //! * 15 EXT: payload is extension type; followed by exactly one value node
 //!   (Set/Error/RegExp/custom extension payload; write extensions encode as
@@ -62,6 +67,8 @@
 //!   `js_frame_next`, `js_frame_next_raw`, `js_block_next`,
 //!   `js_block_next_batch`) update it before returning, so the host can read
 //!   lengths without a second `js_sync` call. `js_sync(out_ptr)` still works.
+//!   Asking for it also marks the JS host, which enables `TYPED` 0x200 binary
+//!   references in decoded tape.
 //! * `js_shapes_clear()` drops the shape cache (live sequential/dictionary
 //!   structures keep their key copies and re-intern cached ids lazily).
 //! * `js_shapes_over() -> 0|1`, `js_subtype() -> u32`.
@@ -97,9 +104,18 @@
 //! * `js_seq_pack() -> status` (sequential encode appended to pending block;
 //!   `js_seq_pending() -> len`), `js_seq_flush() -> status` (raw block frame
 //!   `[u32 LE decompressed][u32 LE compressed][LZ4]` in `out`),
-//! * `js_block_feed(ptr, len) -> status`, and `js_block_next() -> result`:
-//!   0 = need more input, 1 = one value decoded into tape, `0x100 | error` =
-//!   decode error (FLAG_SHAPES_OVER may be OR'd with 1).
+//!   `js_seq_take_raw() -> status` (pending msgpack bytes in `out`),
+//!   `js_seq_append_raw(ptr, len) -> status` (append msgpack bytes),
+//! * `js_block_reserve(len) -> ptr` reserves `len` more receive bytes and
+//!   returns their offset (0 on allocation failure); the host writes the bytes
+//!   there. `js_block_next() -> result`: 0 = need more input, 1 = one value
+//!   decoded into tape, `0x100 | error` = decode error (FLAG_SHAPES_OVER may
+//!   be OR'd with 1).
+//! * `js_block_need() -> n`: additional input bytes the block decoder needs
+//!   before it can make progress (rest of the 8-byte header, then rest of the
+//!   current block or skipped payload, following its 64 MiB limit and header
+//!   skip rules); 0 when a complete block is already buffered. Allocates
+//!   nothing and does not consume input.
 //! * `js_frame_feed(ptr, len) -> status` appends stream bytes;
 //!   `js_frame_next(max) -> result` / `js_frame_next_raw(max) -> result`
 //!   return 0 = need more, 2 = too large, 1 = value/raw frame (raw bytes in
@@ -310,6 +326,7 @@ fn sync_static(c: &Codec) {
 
 #[no_mangle]
 pub extern "C" fn js_sync_addr() -> *const u32 {
+    codec().bin_refs = true;
     unsafe {
         JS_SYNC = true;
         std::ptr::addr_of!(SYNC_OUT) as *const u32
@@ -500,19 +517,21 @@ pub extern "C" fn js_seq_append_raw(ptr: *const u8, len: usize) -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn js_block_feed(ptr: *const u8, len: usize) -> u32 {
-    if ptr.is_null() && len > 0 {
-        return E_EOF;
-    }
-    let bytes = if len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(ptr, len) }
-    };
-    match codec().block_feed(bytes) {
+pub extern "C" fn js_seq_take_raw() -> u32 {
+    match codec().seq_take_raw() {
         Ok(()) => 0,
         Err(e) => e,
     }
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_reserve(len: usize) -> *mut u8 {
+    codec().block_reserve(len).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_need() -> usize {
+    codec().block_need()
 }
 
 #[no_mangle]
@@ -525,14 +544,17 @@ pub extern "C" fn js_block_next() -> u32 {
     }
     let res = match c.block_next() {
         Ok(0) => 0,
-        Ok(_) => {
-            c.shapes.mark_over();
-            if c.shapes.over {
-                1 | FLAG_SHAPES_OVER
-            } else {
-                1
+        Ok(_) => match c.ensure_aux() {
+            Ok(()) => {
+                c.shapes.mark_over();
+                if c.shapes.over {
+                    1 | FLAG_SHAPES_OVER
+                } else {
+                    1
+                }
             }
-        }
+            Err(e) => 0x100 | e,
+        },
         Err(e) => {
             if e & 0x4000_0000 != 0 {
                 0x100 | (e & 0x00ff_ffff)
@@ -557,17 +579,23 @@ pub extern "C" fn js_block_next_batch() -> u32 {
     }
     let res = match c.block_next_batch() {
         Ok(0) => 0,
-        Ok(n) => {
-            c.shapes.mark_over();
-            let mut res = n & 0x3fff_ffff;
-            if c.shapes.over {
-                res |= 0x4000_0000;
+        Ok(n) => match c.ensure_aux() {
+            Ok(()) => {
+                c.shapes.mark_over();
+                let mut res = n & 0x3fff_ffff;
+                if c.shapes.over {
+                    res |= 0x4000_0000;
+                }
+                if c.block_error != 0 {
+                    res |= 0x8000_0000;
+                }
+                res
             }
-            if c.block_error != 0 {
-                res |= 0x8000_0000;
+            Err(e) => {
+                c.block_error = e;
+                0x8000_0000
             }
-            res
-        }
+        },
         Err(e) => {
             c.block_error = e;
             0x8000_0000
@@ -676,14 +704,17 @@ pub extern "C" fn js_frame_next(max_data: usize) -> u32 {
     let res = match c.frame_next(max_data) {
         Ok(frame::FRAME_NEED_MORE) => 0,
         Ok(frame::FRAME_TOO_LARGE) => 2,
-        Ok(_) => {
-            c.shapes.mark_over();
-            if c.shapes.over {
-                1 | FLAG_SHAPES_OVER
-            } else {
-                1
+        Ok(_) => match c.ensure_aux() {
+            Ok(()) => {
+                c.shapes.mark_over();
+                if c.shapes.over {
+                    1 | FLAG_SHAPES_OVER
+                } else {
+                    1
+                }
             }
-        }
+            Err(e) => 0x100 | e,
+        },
         Err(e) => {
             if e & 0x4000_0000 != 0 {
                 0x100 | (e & 0x00ff_ffff)
@@ -727,7 +758,7 @@ pub extern "C" fn js_decode(ptr: *const u8, len: usize) -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    let res = c.decode_frame(frame, DecodeMode::Normal);
+    let res = c.decode_frame(frame, DecodeMode::Normal).and_then(|()| c.ensure_aux());
     finish_sync(c, res)
 }
 
@@ -741,7 +772,7 @@ pub extern "C" fn js_decode_with_dict(ptr: *const u8, len: usize) -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    let res = c.decode_frame(frame, DecodeMode::Dict);
+    let res = c.decode_frame(frame, DecodeMode::Dict).and_then(|()| c.ensure_aux());
     finish_sync(c, res)
 }
 

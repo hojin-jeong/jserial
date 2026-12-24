@@ -470,6 +470,132 @@ const MALFORMED_PAYLOADS = [
   ['set-truncated-array', 'd4730091'],
 ]
 
+// Malformed values that reach the core fast decoder's length/depth checks.
+// Each entry is tested both as a top-level value and nested in an array and a map.
+const FAST_LOOP_MALFORMED = [
+  ['bin8-no-len', 'c4'],
+  ['bin8-truncated', 'c401'],
+  ['bin8-oversize', 'c405010203'],
+  ['bin16-no-len', 'c5'],
+  ['bin16-half-len', 'c500'],
+  ['bin16-truncated', 'c50001'],
+  ['bin16-oversize', 'c50010010203'],
+  ['bin16-huge-len', 'c57fff'],
+  ['bin32-no-len', 'c6'],
+  ['bin32-part-len', 'c6000000'],
+  ['bin32-truncated', 'c600000001'],
+  ['bin32-oversize', 'c600010000aabb'],
+  ['bin32-huge-len', 'c67fffffff'],
+  ['bigint-u64-no-body', 'cf'],
+  ['bigint-u64-missing-7', 'cf00'],
+  ['bigint-u64-missing-4', 'cf00010203'],
+  ['bigint-u64-missing-1', 'cf00010203040506'],
+  ['bigint-i64-no-body', 'd3'],
+  ['bigint-i64-missing-7', 'd300'],
+  ['bigint-i64-missing-4', 'd300010203'],
+  ['bigint-i64-missing-1', 'd300010203040506'],
+  ['ext8-no-len', 'c7'],
+  ['ext8-no-type', 'c701'],
+  ['ext8-truncated', 'c70142'],
+  ['ext8-empty-42', 'c70042'],
+  ['ext8-oversize', 'c70542010203'],
+  ['ext8-huge-len', 'c77f42'],
+  ['ext16-no-len', 'c8'],
+  ['ext16-half-len', 'c800'],
+  ['ext16-no-type', 'c80001'],
+  ['ext16-truncated', 'c8000142'],
+  ['ext16-oversize', 'c8000542010203'],
+  ['ext16-huge-len', 'c87fff42'],
+  ['ext32-no-len', 'c9'],
+  ['ext32-part-len', 'c9000000'],
+  ['ext32-no-type', 'c900000001'],
+  ['ext32-truncated', 'c90000000142'],
+  ['ext32-oversize', 'c90000000542010203'],
+  ['ext32-huge-len', 'c97fffffff42'],
+  ['fixext1-no-type', 'd4'],
+  ['fixext1-truncated', 'd442'],
+  ['fixext2-no-type', 'd5'],
+  ['fixext2-truncated', 'd54200'],
+  ['fixext4-no-type', 'd6'],
+  ['fixext4-truncated', 'd642000102'],
+  ['fixext8-no-type', 'd7'],
+  ['fixext8-truncated', 'd74200010203040506'],
+  ['fixext16-no-type', 'd8'],
+  ['fixext16-truncated', 'd842000102030405060708090a0b0c0d0e'],
+  ['fixmap-1-no-pairs', '81'],
+  ['fixmap-1-key-truncated', '81a1'],
+  ['fixmap-1-key-str8-truncated', '81d90261'],
+  ['fixmap-1-missing-value', '81a161'],
+  ['fixmap-1-int-key-missing-value', '8101'],
+  ['fixmap-2-missing-second', '82a16101'],
+  ['fixmap-15-truncated', '8fa16101'],
+  ['map16-no-len', 'de'],
+  ['map16-half-len', 'de00'],
+  ['map16-no-pairs', 'de0001'],
+  ['map16-missing-value', 'de0001a161'],
+  ['map16-oversize', 'de7fffa16101'],
+  ['map16-2-missing-second', 'de0002a16101'],
+  ['map32-no-len', 'df'],
+  ['map32-part-len', 'df000000'],
+  ['map32-no-pairs', 'df00000001'],
+  ['map32-missing-value', 'df00000001a161'],
+  ['map32-oversize', 'df7fffffffa16101'],
+  ['map32-2-missing-second', 'df00000002a16101'],
+]
+
+function testFastLoopMalformedFrames () {
+  const serializer = new Json({ options: { copyBuffers: true } })
+  try {
+    const goodFrame = Buffer.from(serializer.serialize(RECOVERY_VALUE))
+    for (const [name, hex] of FAST_LOOP_MALFORMED) {
+      const raw = Buffer.from(hex, 'hex')
+      const wrappers = [
+        ['top', raw, false],
+        ['nested-array', Buffer.concat([Buffer.from([0x91]), raw]), true],
+        ['nested-map-value', Buffer.concat([Buffer.from([0x81, 0xa1, 0x61]), raw]), false],
+      ]
+      for (const [where, payload, useView] of wrappers) {
+        const frame = makeFrame(payload)
+        attemptMustReject(serializer, frame, `fast-loop-malformed-${name}-${where}`, useView, goodFrame)
+      }
+    }
+  } finally {
+    try { serializer.destroy() } catch {}
+  }
+}
+
+async function testFastLoopMalformedBlockStreams () {
+  const goodPayload = Buffer.from([0xa1, 0x61])
+  for (const [name, hex] of FAST_LOOP_MALFORMED) {
+    const label = `fast-loop-block-malformed-${name}`
+    const badBlock = makeRawBlock(Buffer.from(hex, 'hex'))
+    const goodBlock = makeRawBlock(goodPayload)
+    const transport = new EventEmitter()
+    transport.write = () => true
+    const errors = []
+    transport.on('error', (err) => {
+      errors.push(err)
+      noteTrap(label, err)
+    })
+    const reader = Json.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+    try {
+      transport.emit('data', badBlock)
+      transport.emit('data', goodBlock)
+      const got = await withTimeout(reader.read(), READ_TIMEOUT_MS, `${label} read`)
+      checks++
+      if (got !== 'a') fail(label, `expected 'a', got ${valueText(got)}; input=${hex}`)
+      checks++
+      if (errors.length !== 1 || !(errors[0] instanceof Error)) {
+        fail(`${label} errors`, `expected 1 Error, got ${errors.length}: ${errors.map((err) => valueText(err)).join(', ')}; input=${hex}`)
+      }
+    } catch (err) {
+      if (!noteTrap(label, err)) fail(label, `${err.name}: ${err.message}; input=${hex}`)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+}
+
 function testCorruptFrames () {
   const serializer = new Json({ options: { copyBuffers: true } })
   try {
@@ -708,6 +834,49 @@ async function readBlockWire (chunks, count, label, end = false) {
   }
 }
 
+async function readCorruptBlockMiddle (chunks, label, readAfter) {
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  receive.on('error', (err) => {
+    errors.push(err)
+    noteTrap(`${label} stream`, err)
+  })
+  const reader = Json.createBlockFrameStream(receive, { blockSize: 1 << 20, flushInterval: 0 })
+  const pending = readAfter ? [] : [reader.read(), reader.read()]
+  try {
+    for (const wire of chunks) {
+      for (let offset = 0; offset < wire.length; offset += 19) {
+        receive.write(wire.subarray(offset, Math.min(offset + 19, wire.length)))
+      }
+    }
+    if (readAfter) {
+      await withTimeout(new Promise((resolve) => setImmediate(resolve)), READ_TIMEOUT_MS, `${label} settle`)
+    }
+    const values = []
+    for (let i = 0; i < 2; i++) {
+      try {
+        values.push(await withTimeout(readAfter ? reader.read() : pending[i], READ_TIMEOUT_MS, `${label} read[${i}]`))
+      } catch (err) {
+        if (!noteTrap(label, err)) {
+          fail(`${label} read[${i}]`, `${err.name}: ${err.message}; input=${chunks.map(inputHex).join(',')}`)
+        }
+        return { values, next: null, errors }
+      }
+    }
+    if (readAfter || values[1] !== null) return { values, next: null, errors }
+    try {
+      const next = await withTimeout(reader.read(), READ_TIMEOUT_MS, `${label} next`)
+      return { values, next, errors }
+    } catch (err) {
+      if (!noteTrap(label, err)) fail(`${label} next`, `${err.name}: ${err.message}`)
+      return { values, next: null, errors }
+    }
+  } finally {
+    try { reader.destroy() } catch {}
+    try { receive.destroy() } catch {}
+  }
+}
+
 async function testCorruptBlockStreams () {
   const serializer = new Json({ options: { copyBuffers: true } })
   try {
@@ -736,13 +905,34 @@ async function testCorruptBlockStreams () {
     for (const [name, hex] of rawMalformed) {
       const bad = makeRawBlock(Buffer.from(hex, 'hex'))
       const label = `corrupt-block-middle-${name}`
-      const { values } = await readBlockWire([blocks[0], bad, blocks[1]], 2, label)
-      check(`${label} count`, values.length === 2,
-        `expected 2 values, got ${values.length}: ${values.map(valueText).join(', ')}; input=${inputHex(bad)}`)
-      if (values.length === 2) {
-        check(`${label} first`, isDeepStrictEqual(values[0], value1), `got ${valueText(values[0])}; input=${inputHex(bad)}`)
-        check(`${label} second`, isDeepStrictEqual(values[1], value2), `got ${valueText(values[1])}; input=${inputHex(bad)}`)
+      const chunks = [blocks[0], bad, blocks[1]]
+      const pending = await readCorruptBlockMiddle(chunks, label, false)
+      check(`${label} count`, pending.values.length === 2,
+        `expected 2 values, got ${pending.values.length}: ${pending.values.map(valueText).join(', ')}; input=${inputHex(bad)}`)
+      if (pending.values.length === 2) {
+        check(`${label} first`, isDeepStrictEqual(pending.values[0], value1),
+          `got ${valueText(pending.values[0])}; input=${inputHex(bad)}`)
+        check(`${label} waiting`, pending.values[1] === null,
+          `expected null, got ${valueText(pending.values[1])}; input=${inputHex(bad)}`)
+        if (pending.values[1] === null) {
+          check(`${label} next`, isDeepStrictEqual(pending.next, value2),
+            `got ${valueText(pending.next)}; input=${inputHex(bad)}`)
+        }
       }
+      check(`${label} errors`, pending.errors.length === 1 && pending.errors[0] instanceof Error,
+        `expected 1 error, got ${pending.errors.length}: ${pending.errors.map((err) => err.message).join(', ')}`)
+
+      const after = await readCorruptBlockMiddle(chunks, `${label}-read-after`, true)
+      check(`${label} read-after count`, after.values.length === 2,
+        `expected 2 values, got ${after.values.length}: ${after.values.map(valueText).join(', ')}; input=${inputHex(bad)}`)
+      if (after.values.length === 2) {
+        check(`${label} read-after first`, isDeepStrictEqual(after.values[0], value1),
+          `got ${valueText(after.values[0])}; input=${inputHex(bad)}`)
+        check(`${label} read-after second`, isDeepStrictEqual(after.values[1], value2),
+          `got ${valueText(after.values[1])}; input=${inputHex(bad)}`)
+      }
+      check(`${label} read-after errors`, after.errors.length === 1 && after.errors[0] instanceof Error,
+        `expected 1 error, got ${after.errors.length}: ${after.errors.map((err) => err.message).join(', ')}`)
     }
 
     const corruptFirst = Buffer.from(blocks[0])
@@ -1111,6 +1301,102 @@ async function testFrameStreamCost () {
   }
 }
 
+// ---- core review regression fixes ----
+
+async function testBlockDecodeErrors () {
+  const cases = [
+    ['prefix', Buffer.from([2, 0, 0, 0, 3, 0, 0, 0, 32, 1, 0xdb]), 1],
+    ['zero', makeRawBlock(Buffer.from('d47240', 'hex')), null],
+  ]
+  for (const [name, wire, prefix] of cases) {
+    const context = `block-decode-error-${name}`
+    const transport = new PassThrough({ highWaterMark: 1 << 20 })
+    const errors = []
+    transport.on('error', (err) => {
+      errors.push(err)
+      noteTrap(context, err)
+    })
+    const stream = Json.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+    try {
+      const first = prefix !== null ? withTimeout(stream.read(), READ_TIMEOUT_MS, `${context} first`) : null
+      transport.write(wire)
+      await new Promise((resolve) => setImmediate(resolve))
+      if (first) {
+        const got = await first
+        check(`${context} prefix`, got === prefix, `got ${valueText(got)}`)
+      }
+      check(`${context} error event`, errors.length === 1 && errors[0] instanceof Error,
+        `got ${errors.length} errors: ${errors.map((err) => err.message).join(', ')}`)
+      await withTimeout(stream.write({ good: 1 }), READ_TIMEOUT_MS, `${context} write`)
+      await withTimeout(stream.flush(), READ_TIMEOUT_MS, `${context} flush`)
+      const later = await withTimeout(stream.read(), READ_TIMEOUT_MS, `${context} later`)
+      check(`${context} later block`, isDeepStrictEqual(later, { good: 1 }), `got ${valueText(later)}`)
+      check(`${context} error count`, errors.length === 1, `got ${errors.length} events`)
+    } catch (err) {
+      if (!noteTrap(context, err)) fail(context, err)
+    } finally {
+      try { stream.destroy() } catch {}
+      try { transport.destroy() } catch {}
+    }
+  }
+}
+
+async function testBlockShapeRollback () {
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  trackedInstances.length = 0
+  trackingInstances = true
+  let writer
+  try {
+    writer = Json.createBlockFrameStream(sink, { flushInterval: 0 })
+  } finally {
+    trackingInstances = false
+  }
+  const core = trackedInstances[0]
+  try {
+    check('shape-rollback core captured', !!core, `trackedInstances.length=${trackedInstances.length}`)
+    await writer.write({ keep: 1 })
+    let rejected = 0
+    let unexpected = 0
+    for (let i = 0; i < 2000; i++) {
+      try {
+        await withTimeout(writer.write({ ['id' + i]: Symbol() }), READ_TIMEOUT_MS, `shape-rollback reject[${i}]`)
+        unexpected++
+      } catch (err) {
+        if (err instanceof Error && err.name === 'Error' && err.message === 'Unknown type: symbol') {
+          rejected++
+        } else {
+          unexpected++
+          if (!noteTrap('shape-rollback reject', err)) fail('shape-rollback reject', `${err && err.name}: ${err && err.message}`)
+        }
+      }
+    }
+    check('shape-rollback rejected', rejected === 2000 && unexpected === 0,
+      `rejected ${rejected}/2000 unexpected ${unexpected}`)
+    await writer.write(5)
+    await writer.flush()
+    const entries = core && core.shapeRoot && core.shapeRoot.m ? core.shapeRoot.m.size : -1
+    check('shape-rollback trie', entries >= 0 && entries <= 1, `shapeRoot.m.size=${entries}`)
+    const { values } = await readBlockWire(chunks, 2, 'shape-rollback-read')
+    check('shape-rollback values', values.length === 2 &&
+      isDeepStrictEqual(values[0], { keep: 1 }) && values[1] === 5,
+      `got ${values.map(valueText).join(', ')}`)
+  } catch (err) {
+    if (!noteTrap('shape-rollback', err)) fail('shape-rollback', err)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+    trackingInstances = false
+    trackedInstances.length = 0
+  }
+}
+
 async function runSections (sections) {
   for (const [label, fn] of sections) {
     try {
@@ -1127,12 +1413,16 @@ async function main () {
     await runSections([
       ['memory-bound', testMemoryBound],
       ['corrupt-frames', testCorruptFrames],
+      ['fast-loop-malformed-frames', testFastLoopMalformedFrames],
+      ['fast-loop-malformed-block-streams', testFastLoopMalformedBlockStreams],
       ['dictionary', () => testDictionary(namespace)],
       ['corrupt-block-streams', testCorruptBlockStreams],
       ['corrupt-frame-stream', testCorruptFrameStream],
       ['frame-stream-resync', testFrameStreamResync],
       ['frame-stream-huge', testHugeAnnouncedFrameRecovery],
       ['frame-stream-cost', testFrameStreamCost],
+      ['block-decode-errors', testBlockDecodeErrors],
+      ['block-shape-rollback', testBlockShapeRollback],
     ])
     process.stdout.write(JSON.stringify({ checks, failures }) + '\n')
     return

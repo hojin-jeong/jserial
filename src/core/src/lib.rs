@@ -29,7 +29,7 @@ use crate::decode::{decode_frame_to_tape, decode_one_from_mp, DecodeMode};
 use crate::encode::{encode_tape, EncodeMode};
 use crate::error::*;
 use crate::tape::{
-    payload, Codec as InnerCodec, SlotKeys, ARR, EXT, MAP, OBJ, SET, STR, TYPED, T_MASK,
+    payload, Codec as InnerCodec, SlotKeys, ARR, BIN_REF, EXT, MAP, OBJ, SET, STR, TYPED, T_MASK,
 };
 use crate::util::{hdr, put_str, str_end};
 
@@ -266,16 +266,74 @@ impl InnerCodec {
             return Err(E_ALLOC);
         }
         self.block.extend_from_slice(mp);
+        // `mp` may redefine record slots, so later writes must define their own.
+        self.seq_enc = crate::tape::SeqEnc::default();
         Ok(self.block.len())
     }
 
-    /// Append incoming BlockFrameStream bytes.
-    pub fn block_feed(&mut self, chunk: &[u8]) -> R<()> {
-        if self.recv.try_reserve(chunk.len()).is_err() {
+    /// Move the pending block into `self.out` uncompressed and clear pending.
+    pub fn seq_take_raw(&mut self) -> R<()> {
+        let len = self.block.len();
+        self.ensure_out_len(len)?;
+        self.out[..len].copy_from_slice(&self.block);
+        self.out_start = 0;
+        self.out_len = len;
+        self.block.clear();
+        self.seq_enc = crate::tape::SeqEnc::default();
+        Ok(())
+    }
+
+    /// Reserve room for `len` more receive bytes and return the write position.
+    pub fn block_reserve(&mut self, len: usize) -> R<*mut u8> {
+        if self.recv.try_reserve(len).is_err() {
             return Err(E_ALLOC);
         }
-        self.recv.extend_from_slice(chunk);
-        Ok(())
+        let at = self.recv.len();
+        self.recv.resize(at + len, 0);
+        Ok(unsafe { self.recv.as_mut_ptr().add(at) })
+    }
+
+    /// Bytes still needed before the block decoder can make progress: the rest
+    /// of an 8-byte header, or the rest of the current block or skipped
+    /// payload. Follows `load_block`'s 64 MiB limit and header skip rules;
+    /// returns 0 when a complete block is already buffered. Allocates nothing.
+    pub fn block_need(&self) -> usize {
+        if self.block_len != 0 {
+            return 0;
+        }
+        let mut p = self.recv_pos;
+        loop {
+            let avail = self.recv.len().saturating_sub(p);
+            if avail < 8 {
+                return 8 - avail;
+            }
+            let dec_len = u32::from_le_bytes([
+                self.recv[p],
+                self.recv[p + 1],
+                self.recv[p + 2],
+                self.recv[p + 3],
+            ]) as usize;
+            let comp_len = u32::from_le_bytes([
+                self.recv[p + 4],
+                self.recv[p + 5],
+                self.recv[p + 6],
+                self.recv[p + 7],
+            ]) as usize;
+            const MAX_BLOCK: usize = 64 * 1024 * 1024;
+            if dec_len > MAX_BLOCK || comp_len > MAX_BLOCK {
+                p += 8;
+                continue;
+            }
+            let total = 8 + comp_len;
+            if avail < total {
+                return total - avail;
+            }
+            if dec_len == 0 {
+                p += total;
+                continue;
+            }
+            return 0;
+        }
     }
 
     fn compact_recv(&mut self) {
@@ -296,8 +354,8 @@ impl InnerCodec {
     /// Decompress the next complete block from `recv` into `block_mp`.
     /// Returns `false` when more input bytes are required.
     fn load_block(&mut self) -> R<bool> {
-        if !self.block_mp.is_empty() {
-            self.block_mp.clear();
+        if self.block_len != 0 {
+            self.block_len = 0;
             self.block_pos = 0;
         }
         loop {
@@ -341,21 +399,26 @@ impl InnerCodec {
                 self.compact_recv();
                 continue;
             }
-            if self.block_mp.try_reserve(dec_len).is_err() {
-                return Err(E_ALLOC);
+            let have = self.block_mp.len();
+            if have < dec_len {
+                if self.block_mp.try_reserve(dec_len - have).is_err() {
+                    return Err(E_ALLOC);
+                }
+                self.block_mp.resize(dec_len, 0);
             }
-            self.block_mp.resize(dec_len, 0);
             let compressed = &self.recv[p + 8..p + total];
-            let dec = crate::lz4::decompress_into_checked(compressed, &mut self.block_mp);
+            let dec =
+                crate::lz4::decompress_into_checked(compressed, &mut self.block_mp[..dec_len]);
             self.recv_pos = p + total;
             self.compact_recv();
             match dec {
                 Ok(written) if written == dec_len => {
                     self.block_pos = 0;
+                    self.block_len = dec_len;
                     return Ok(true);
                 }
                 _ => {
-                    self.block_mp.clear();
+                    self.block_len = 0;
                     continue;
                 }
             }
@@ -367,10 +430,11 @@ impl InnerCodec {
     /// `BLOCK_NEED_MORE` when more bytes are required, or an error status.
     pub fn block_next(&mut self) -> R<u32> {
         loop {
-            if self.block_pos < self.block_mp.len() {
+            if self.block_pos < self.block_len {
                 let start = self.block_pos;
+                let len = self.block_len;
                 let mp = std::mem::take(&mut self.block_mp);
-                let res = decode_one_from_mp(self, &mp, start, DecodeMode::Sequential);
+                let res = decode_one_from_mp(self, &mp[..len], start, DecodeMode::Sequential);
                 self.block_mp = mp;
                 match res {
                     Ok(p) => {
@@ -378,7 +442,7 @@ impl InnerCodec {
                         return Ok(BLOCK_VALUE);
                     }
                     Err(e) => {
-                        self.block_mp.clear();
+                        self.block_len = 0;
                         self.block_pos = 0;
                         return Err(e);
                     }
@@ -396,16 +460,17 @@ impl InnerCodec {
     /// complete values, with its error recorded in `block_error`.
     pub fn block_next_batch(&mut self) -> R<u32> {
         loop {
-            if self.block_pos < self.block_mp.len() {
+            if self.block_pos < self.block_len {
                 let start = self.block_pos;
+                let len = self.block_len;
                 let mp = std::mem::take(&mut self.block_mp);
-                let res = crate::decode::decode_block_values(self, &mp, start);
+                let res = crate::decode::decode_block_values(self, &mp[..len], start);
                 self.block_mp = mp;
                 match res {
                     Ok((end, count, tail_error)) => {
                         self.block_error = tail_error;
                         if tail_error != 0 {
-                            self.block_mp.clear();
+                            self.block_len = 0;
                             self.block_pos = 0;
                         } else {
                             self.block_pos = end;
@@ -414,7 +479,7 @@ impl InnerCodec {
                     }
                     Err(e) => {
                         self.block_error = e;
-                        self.block_mp.clear();
+                        self.block_len = 0;
                         self.block_pos = 0;
                         return Err(e);
                     }
@@ -469,7 +534,7 @@ impl InnerCodec {
                     pending = pending.checked_add(children).ok_or(E_TAPE)?;
                 }
                 EXT => pending = pending.checked_add(1).ok_or(E_TAPE)?,
-                TYPED => i += 1,
+                TYPED => i += if n == BIN_REF { 2 } else { 1 },
                 _ => {}
             }
         }

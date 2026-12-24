@@ -22,6 +22,8 @@ pub struct ShapeCache {
     pub shapes: Vec<Shape>,
     pub by_enc: HashMap<Vec<u8>, u32>,
     pub key_bytes: usize,
+    /// Largest JSON encoding of any cached keys array (reserved in `aux`).
+    pub max_json_keys: usize,
     pub epoch: u32,
     pub over: bool,
     /// Recently interned/looked-up shape ids for cheap repeated record definitions.
@@ -34,6 +36,7 @@ impl Default for ShapeCache {
             shapes: Vec::new(),
             by_enc: HashMap::new(),
             key_bytes: 0,
+            max_json_keys: 0,
             epoch: 0,
             over: false,
             recent: [u32::MAX; 4],
@@ -99,6 +102,10 @@ impl ShapeCache {
         }
         enc_key.extend_from_slice(&enc);
         self.key_bytes += enc.len();
+        let json_len = crate::json::json_key_array_len(&kcopy);
+        if json_len > self.max_json_keys {
+            self.max_json_keys = json_len;
+        }
         self.by_enc.insert(enc_key, id);
         self.shapes.push(Shape {
             keys: kcopy,
@@ -125,6 +132,7 @@ impl ShapeCache {
         self.shapes.clear();
         self.by_enc.clear();
         self.key_bytes = 0;
+        self.max_json_keys = 0;
         self.epoch = 0;
         self.over = false;
         self.recent = [u32::MAX; 4];

@@ -73,6 +73,7 @@ struct Decoder<'a> {
     dict_dec: &'a mut DictDecFrame,
     ext_kinds: &'a [u8; 256],
     subtype: &'a mut u32,
+    bin_refs: bool,
     mode: DecodeMode,
     slots: [Option<u32>; 64],
     bundle: Option<Bundle>,
@@ -458,7 +459,7 @@ impl<'a> Decoder<'a> {
     fn ext_key(&self, ty: u8, data: &[u8]) -> R<String> {
         match ty {
             0x00 => Ok("undefined".to_string()),
-            0x42 => Ok(bigint::to_decimal(&bigint::canonicalize(data))),
+            0x42 => Ok(bigint::to_decimal(bigint::canonical(data))),
             _ => Err(E_KEY),
         }
     }
@@ -613,11 +614,11 @@ impl<'a> Decoder<'a> {
                 if data.is_empty() {
                     return Err(E_EXT);
                 }
-                let canon = bigint::canonicalize(data);
+                let canon = bigint::canonical(data);
                 if canon.len() > MAX_PAYLOAD {
                     return Err(E_TAPE);
                 }
-                self.append_b(&canon)?;
+                self.append_b(canon)?;
                 self.push_word(word(BIGINT, canon.len()))
             }
             0xff => {
@@ -745,6 +746,11 @@ impl<'a> Decoder<'a> {
                         return Err(E_TAPE);
                     }
                     let raw = self.take(len)?;
+                    if len >= BIN_REF_MIN && self.bin_refs {
+                        self.push_word(word(TYPED, BIN_REF))?;
+                        self.push_word(len as u32)?;
+                        return self.push_word(raw.as_ptr() as usize as u32);
+                    }
                     self.append_b(raw)?;
                     return self.push_word(word(BIN, len));
                 }
@@ -811,12 +817,15 @@ impl<'a> Decoder<'a> {
                 }
                 0xcf => {
                     let v = self.be(8)?;
-                    let canon = bigint::from_u64(v);
-                    if canon.len() > MAX_PAYLOAD {
-                        return Err(E_TAPE);
+                    let be = v.to_be_bytes();
+                    if be[0] & 0x80 != 0 {
+                        let mut tmp = [0u8; 9];
+                        tmp[1..].copy_from_slice(&be);
+                        self.append_b(&tmp)?;
+                        return self.push_word(word(BIGINT, 9));
                     }
-                    self.append_b(&canon)?;
-                    return self.push_word(word(BIGINT, canon.len()));
+                    self.append_b(&be)?;
+                    return self.push_word(word(BIGINT, 8));
                 }
                 0xd0 => {
                     let v = self.u8()? as i8 as f64;
@@ -831,13 +840,9 @@ impl<'a> Decoder<'a> {
                     return self.num(v);
                 }
                 0xd3 => {
-                    let v = self.be(8)? as i64;
-                    let canon = bigint::from_i64(v);
-                    if canon.len() > MAX_PAYLOAD {
-                        return Err(E_TAPE);
-                    }
-                    self.append_b(&canon)?;
-                    return self.push_word(word(BIGINT, canon.len()));
+                    let v = self.be(8)?;
+                    self.append_b(&v.to_be_bytes())?;
+                    return self.push_word(word(BIGINT, 8));
                 }
                 0xd9..=0xdb => unreachable!(),
                 _ => return Err(E_EXT),
@@ -943,6 +948,7 @@ fn decode_root_slow(
         dict_dec,
         ext_kinds,
         subtype,
+        bin_refs,
         ..
     } = codec;
     let mut dec = Decoder {
@@ -958,6 +964,7 @@ fn decode_root_slow(
         dict_dec,
         ext_kinds,
         subtype,
+        bin_refs: *bin_refs,
         mode,
         slots,
         bundle: None,
