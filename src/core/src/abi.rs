@@ -564,6 +564,22 @@ pub extern "C" fn js_frame_header(ptr: *const u8, len: usize, offset: usize, max
 }
 
 #[no_mangle]
+pub extern "C" fn js_frame_feed(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() && len > 0 {
+        return E_EOF;
+    }
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    match codec().frame_feed(bytes) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn js_frame_reserve(len: usize) -> u32 {
     let c = codec();
     if c.frame_recv.try_reserve(len).is_err() {

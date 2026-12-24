@@ -66,6 +66,25 @@ pub fn header_status(buf: &[u8], offset: usize, max_data: usize) -> u32 {
 }
 
 impl Codec {
+    /// Append incoming FrameStream bytes, compacting consumed frames once.
+    pub fn frame_feed(&mut self, src: &[u8]) -> R<()> {
+        if self.frame_pos > 0 {
+            let len = self.frame_recv.len();
+            if self.frame_pos >= len {
+                self.frame_recv.clear();
+            } else {
+                self.frame_recv.copy_within(self.frame_pos.., 0);
+                self.frame_recv.truncate(len - self.frame_pos);
+            }
+            self.frame_pos = 0;
+        }
+        if self.frame_recv.try_reserve(src.len()).is_err() {
+            return Err(E_ALLOC);
+        }
+        self.frame_recv.extend_from_slice(src);
+        Ok(())
+    }
+
     /// Append bytes already written into the reserved tail of `frame_recv`.
     pub fn frame_commit(&mut self, len: usize) -> R<()> {
         let old = self.frame_recv.len();
@@ -81,25 +100,32 @@ impl Codec {
     /// Extract and decode one complete frame from `frame_recv`.
     /// A malformed or undecodable frame is still consumed so later frames can proceed.
     pub fn frame_next(&mut self, max_data: usize) -> R<u32> {
-        let total = match parse_header(&self.frame_recv, 0, max_data) {
+        let pos = self.frame_pos;
+        let total = match parse_header(&self.frame_recv[pos..], 0, max_data) {
             Header::Complete { total } => total,
             Header::TooLarge => {
                 self.frame_recv.clear();
+                self.frame_pos = 0;
                 return Ok(FRAME_TOO_LARGE);
             }
             Header::Incomplete => return Ok(FRAME_NEED_MORE),
         };
-        if self.frame_recv.len() < total {
+        if self.frame_recv.len() - pos < total {
             return Ok(FRAME_NEED_MORE);
         }
         let mut recv = std::mem::take(&mut self.frame_recv);
-        let res = decode_frame_to_tape(self, &recv[..total], DecodeMode::Normal);
-        if total >= recv.len() {
+        let slice = &recv[pos..pos + total];
+        let res = decode_frame_to_tape(self, slice, DecodeMode::Normal);
+        // A nonsense header (s0 == 0, s1 == 0 or impossible expansion) says
+        // nothing about where the next frame starts: discard what is buffered
+        // instead of leaving bytes that would fail every following frame.
+        let bad_header = res.is_err() && crate::lz4::parse_frame_header(slice).is_err();
+        let next = pos + total;
+        if bad_header || next >= recv.len() {
             recv.clear();
+            self.frame_pos = 0;
         } else {
-            let rest = recv.len() - total;
-            recv.copy_within(total.., 0);
-            recv.truncate(rest);
+            self.frame_pos = next;
         }
         self.frame_recv = recv;
         res?;
@@ -108,28 +134,35 @@ impl Codec {
 
     /// Extract one complete frame's raw bytes into `out` for a host-side unpacker.
     pub fn frame_next_raw(&mut self, max_data: usize) -> R<u32> {
-        let total = match parse_header(&self.frame_recv, 0, max_data) {
+        let pos = self.frame_pos;
+        let total = match parse_header(&self.frame_recv[pos..], 0, max_data) {
             Header::Complete { total } => total,
             Header::TooLarge => {
                 self.frame_recv.clear();
+                self.frame_pos = 0;
                 return Ok(FRAME_TOO_LARGE);
             }
             Header::Incomplete => return Ok(FRAME_NEED_MORE),
         };
-        if self.frame_recv.len() < total {
+        if self.frame_recv.len() - pos < total {
             return Ok(FRAME_NEED_MORE);
+        }
+        if let Err(e) = crate::lz4::parse_frame_header(&self.frame_recv[pos..pos + total]) {
+            self.frame_recv.clear();
+            self.frame_pos = 0;
+            return Err(e);
         }
         self.out.clear();
         if self.out.try_reserve(total).is_err() {
             return Err(E_ALLOC);
         }
-        self.out.extend_from_slice(&self.frame_recv[..total]);
-        if total >= self.frame_recv.len() {
+        self.out.extend_from_slice(&self.frame_recv[pos..pos + total]);
+        let next = pos + total;
+        if next >= self.frame_recv.len() {
             self.frame_recv.clear();
+            self.frame_pos = 0;
         } else {
-            let rest = self.frame_recv.len() - total;
-            self.frame_recv.copy_within(total.., 0);
-            self.frame_recv.truncate(rest);
+            self.frame_pos = next;
         }
         self.out_start = 0;
         self.out_len = total;
