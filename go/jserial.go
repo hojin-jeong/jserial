@@ -102,9 +102,10 @@ func New() (*Codec, error) {
 		return nil, errors.New("jserial: core allocation failed")
 	}
 	c.retPtr = uint32(ret)
+	// Go has no extension callbacks: reject custom extension types by name.
 	extKinds := make([]byte, 256)
 	for i := range extKinds {
-		extKinds[i] = 1
+		extKinds[i] = 3
 	}
 	ptr, err := c.writeInput(extKinds)
 	if err != nil {

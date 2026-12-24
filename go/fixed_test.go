@@ -41,6 +41,63 @@ func decodeHex(t *testing.T, s string) []byte {
 	return b
 }
 
+func TestCustomExtensionFrames(t *testing.T) {
+	c := newCodec(t)
+	good := decodeHex(t, frameBasic)
+	goodValue, err := c.Decode(good)
+	if err != nil {
+		t.Fatalf("Decode basic: %v", err)
+	}
+	const want = "custom class (extension 0x01)"
+	// Frames produced by jserial 0.2.8 for a custom class extension with type 1:
+	// pack/unpack payloads of several lengths and write/read markers with a
+	// child value, at the top level and nested in arrays and objects.
+	frames := []struct {
+		name  string
+		frame string
+	}{
+		{"pack empty", "0101030430c70001"},
+		{"pack one byte", "0101030430d40105"},
+		{"pack two bytes", "0101040540d5010506"},
+		{"pack three bytes", "0101060760c70301050607"},
+		{"pack sixteen bytes", "01011214f003d8010102030405060708090a0b0c0d0e0f10"},
+		{"write read", "01010a0ba0d40100d4724091a16107"},
+		{"array pack", "010104054091d40105"},
+		{"object pack", "0101090a90d4724091a16bd40105"},
+		{"array write read", "01010b0cb091d40100d4724091a16107"},
+		{"object write read", "01011012f001d4724091a16bd40100d4724191a16107"},
+	}
+	for _, tc := range frames {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := decodeHex(t, tc.frame)
+			_, err := c.Decode(frame)
+			var target *jserial.UnsupportedTypeError
+			if !errors.As(err, &target) || target.Type != want {
+				t.Fatalf("Decode error = %v, want UnsupportedTypeError %q", err, want)
+			}
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q does not name %q", err, want)
+			}
+			got, err := c.Decode(good)
+			if err != nil {
+				t.Fatalf("Decode after error: %v", err)
+			}
+			assertValue(t, got, goodValue)
+
+			target = nil
+			_, err = c.DecodeJSON(frame)
+			if !errors.As(err, &target) || target.Type != want {
+				t.Fatalf("DecodeJSON error = %v, want UnsupportedTypeError %q", err, want)
+			}
+			got, err = c.Decode(good)
+			if err != nil {
+				t.Fatalf("Decode after JSON error: %v", err)
+			}
+			assertValue(t, got, goodValue)
+		})
+	}
+}
+
 func TestFixedFramesFromJS028(t *testing.T) {
 	c := newCodec(t)
 	bigNeg, ok := new(big.Int).SetString("-123456789012345678901234567890", 10)

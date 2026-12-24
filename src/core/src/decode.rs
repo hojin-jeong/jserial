@@ -4,7 +4,9 @@
 
 use crate::bigint;
 use crate::date;
-use crate::error::{E_ALLOC, E_EOF, E_EXT, E_KEY, E_NEED_SHARED, E_REC, E_TAPE, E_TRAILING, R};
+use crate::error::{
+    E_ALLOC, E_EOF, E_EXT, E_KEY, E_NEED_SHARED, E_REC, E_TAPE, E_TRAILING, E_UNSUPPORTED, R,
+};
 use crate::shape::ShapeCache;
 use crate::tape::*;
 
@@ -70,6 +72,7 @@ struct Decoder<'a> {
     dict: &'a mut DictState,
     dict_dec: &'a mut DictDecFrame,
     ext_kinds: &'a [u8; 256],
+    subtype: &'a mut u32,
     mode: DecodeMode,
     slots: [Option<u32>; 64],
     bundle: Option<Bundle>,
@@ -654,8 +657,14 @@ impl<'a> Decoder<'a> {
             0x65 | 0x78 => self.ext_value(ty, stack),
             _ => {
                 // write/read extensions are a fixext1 marker followed by the
-                // packed value; pack/unpack extensions carry raw bytes.
-                if fixext1 && self.ext_kinds[ty as usize] == 1 {
+                // packed value; pack/unpack extensions carry raw bytes. Hosts
+                // without callbacks set kind 3 to reject custom types by name.
+                let kind = self.ext_kinds[ty as usize];
+                if kind == 3 {
+                    *self.subtype = 0x100 | ty as u32;
+                    return Err(E_UNSUPPORTED);
+                }
+                if fixext1 && kind == 1 {
                     self.ext_value(ty, stack)
                 } else {
                     if data.len() > u32::MAX as usize {
@@ -933,6 +942,7 @@ fn decode_root_slow(
         dict,
         dict_dec,
         ext_kinds,
+        subtype,
         ..
     } = codec;
     let mut dec = Decoder {
@@ -947,6 +957,7 @@ fn decode_root_slow(
         dict,
         dict_dec,
         ext_kinds,
+        subtype,
         mode,
         slots,
         bundle: None,

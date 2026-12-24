@@ -73,8 +73,15 @@
 //!   `0xffffffff` if the id is not in the cache.
 //!
 //! Values:
+//! * `js_ext_set(ptr, 256) -> status` sets the extension decoding kind per
+//!   msgpack extension type: 0 unknown, 1 write/read marker (fixext1 plus
+//!   child value), 2 raw pack/unpack payload, 3 reject with E_UNSUPPORTED and
+//!   `js_subtype()` = `0x100 | type` without reading a child value. Built-in
+//!   types (undefined, BigInt, Date, Set, typed arrays, RegExp, Error) ignore
+//!   the table. Hosts without extension callbacks set every kind to 3.
 //! * `js_encode() -> status`: tape -> jserial frame in `out` (normal records).
-//! * `js_decode(ptr, len) -> status`: jserial frame -> tape.
+//! * `js_decode(ptr, len) -> status`: jserial frame -> tape; a custom extension
+//!   with kind 3 returns E_UNSUPPORTED and `js_subtype()` = `0x100 | type`.
 //! * `js_encode_json(ptr, len) -> status`: JSON text -> jserial frame in `out`.
 //! * `js_decode_json(ptr, len) -> status`: jserial frame -> JSON text in `json`;
 //!   JS-only types return E_UNSUPPORTED and `js_subtype()`:

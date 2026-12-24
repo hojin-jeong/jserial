@@ -23,6 +23,13 @@ func (c *Codec) Decode(frame []byte) (any, error) {
 	}
 	status := uint32(res)
 	if code := status & statusMask; code != 0 {
+		if code == statusUnsupported {
+			sub, err := c.call("js_subtype")
+			if err != nil {
+				return nil, err
+			}
+			return nil, c.failShapes(&UnsupportedTypeError{Type: subtypeName(uint32(sub))})
+		}
 		return nil, c.failShapes(statusError("decode", code))
 	}
 	over := status&flagShapesOver != 0

@@ -220,10 +220,12 @@ pub struct Codec {
     /// Read offset into `frame_recv` (frames consumed from the front).
     pub frame_pos: usize,
     /// Extension decoding kinds indexed by msgpack extension type:
-    /// 0 unknown, 1 write/read marker (fixext1 + child), 2 raw pack/unpack.
+    /// 0 unknown (raw payload), 1 write/read marker (fixext1 + child),
+    /// 2 raw pack/unpack payload, 3 reject with E_UNSUPPORTED and
+    /// subtype 0x100 | type. Built-in extension types ignore this table.
     pub ext_kinds: [u8; 256],
 
-    // Last unsupported subtype (JS-only type) for JSON-text errors
+    // Last unsupported subtype (JS-only type) for unsupported-type errors
     pub subtype: u32,
 }
 

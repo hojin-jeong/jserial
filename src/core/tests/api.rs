@@ -585,6 +585,13 @@ fn decode_errors_are_readable_and_named() {
         codec.decode(&frame_from_mp(&[0x92, 0x01])),
         Err(Error::UnexpectedEof)
     );
+    // A fixext1 marker with a one-byte payload is a pack/unpack custom class.
+    assert_eq!(
+        codec.decode(&frame_from_mp(&[0xd4, 0x01, 0x05])),
+        Err(Error::UnsupportedJsType(
+            "custom class (extension 0x01)".to_string()
+        ))
+    );
     // Raw extension bytes are a custom class.
     assert_eq!(
         codec.decode(&frame_from_mp(&[0xc7, 0x02, 0x01, 0x05, 0x06])),
@@ -592,6 +599,29 @@ fn decode_errors_are_readable_and_named() {
             "custom class (extension 0x01)".to_string()
         ))
     );
+    // Custom classes are rejected by type without reading a child value:
+    // pack/unpack payloads of any length, write/read markers and nested values.
+    let custom = Error::UnsupportedJsType("custom class (extension 0x01)".to_string());
+    let custom_cases: &[&[u8]] = &[
+        &[0xd4, 0x01, 0x05],
+        &[0xd5, 0x01, 0x05, 0x06],
+        &[0xc7, 0x03, 0x01, 0x05, 0x06, 0x07],
+        &[
+            0xd8, 0x01, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        ],
+        &[0xd4, 0x01, 0x00, 0xd4, 0x72, 0x40, 0x91, 0xa1, 0x61, 0x07],
+        &[0x91, 0xd4, 0x01, 0x05],
+        &[0xd4, 0x72, 0x40, 0x91, 0xa1, 0x6b, 0xd4, 0x01, 0x05],
+    ];
+    for mp in custom_cases {
+        let frame = frame_from_mp(mp);
+        assert_eq!(codec.decode(&frame), Err(custom.clone()));
+        assert_eq!(
+            codec.decode_to::<serde_json::Value>(&frame),
+            Err(custom.clone())
+        );
+        assert!(codec.decode(&good).is_ok());
+    }
     // Undefined record slot tokens decode as fixints 64..127.
     assert_eq!(
         codec.decode(&frame_from_mp(&[0x40])),
@@ -636,13 +666,16 @@ fn decode_errors_are_readable_and_named() {
         ),
     ];
     for (mp, expected) in cases {
-        let err = codec.decode(&frame_from_mp(&mp)).unwrap_err();
+        let frame = frame_from_mp(&mp);
+        let err = codec.decode(&frame).unwrap_err();
         assert_eq!(err, expected);
         let message = err.to_string();
         match &expected {
             Error::UnsupportedJsType(name) => assert!(message.contains(name), "{message}"),
             _ => unreachable!(),
         }
+        let json_err = codec.decode_to::<serde_json::Value>(&frame).unwrap_err();
+        assert_eq!(json_err, expected);
         // The codec stays usable after an unsupported-type error.
         assert!(codec.decode(&good).is_ok());
     }
