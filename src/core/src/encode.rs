@@ -6,7 +6,7 @@ use crate::date;
 use crate::error::{E_TAPE, R};
 use crate::shape::ShapeCache;
 use crate::tape::*;
-use crate::util::{hdr, put_num, put_str, str_end};
+use crate::util::{hdr, put_int, put_num, put_str, str_end};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EncodeMode {
@@ -136,7 +136,7 @@ impl<'a> Enc<'a> {
                 FALSE => self.mp.push(0xc2),
                 TRUE => self.mp.push(0xc3),
                 UNDEF => self.mp.extend_from_slice(&[0xd4, 0, 0]),
-                INT => put_num(self.mp, int_payload(wd) as f64),
+                INT => put_int(self.mp, int_payload(wd)),
                 F64 => {
                     let v = *self.f.get(self.fi).ok_or(E_TAPE)?;
                     self.fi += 1;
@@ -295,11 +295,11 @@ impl<'a> Enc<'a> {
                     let end = self.bi.checked_add(n).ok_or(E_TAPE)?;
                     let raw = self.b.get(self.bi..end).ok_or(E_TAPE)?;
                     self.bi = end;
-                    let canon = bigint::canonicalize(raw);
-                    if let Some(v) = bigint::to_i64(&canon) {
+                    let canon = bigint::canonical(raw);
+                    if let Some(v) = bigint::to_i64(canon) {
                         self.mp.push(0xd3);
                         self.mp.extend_from_slice(&v.to_be_bytes());
-                    } else if let Some(v) = bigint::to_u64(&canon) {
+                    } else if let Some(v) = bigint::to_u64(canon) {
                         self.mp.push(0xcf);
                         self.mp.extend_from_slice(&v.to_be_bytes());
                     } else if self.mode == EncodeMode::Sequential {
@@ -308,7 +308,7 @@ impl<'a> Enc<'a> {
                         // BigInts outside the 64-bit range.
                         return Err(crate::error::E_UNSUPPORTED);
                     } else {
-                        let payload_bytes = bigint::to_ext_payload(&canon);
+                        let payload_bytes = bigint::to_ext_payload(canon);
                         write_ext_data(self.mp, 0x42, &payload_bytes);
                     }
                 }

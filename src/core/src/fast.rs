@@ -15,10 +15,12 @@
 //! from the current token with the pending value count carried over, so no
 //! state has to be reconstructed outside the lanes.
 
+use crate::bigint;
 use crate::decode::{resolve_slot, DecodeMode};
 use crate::error::*;
 use crate::shape::ShapeCache;
 use crate::tape::*;
+use crate::util::{hdr, put_str};
 use std::mem::MaybeUninit;
 
 pub enum FastOutcome {
@@ -39,6 +41,7 @@ struct Counters {
 
 /// Per-call record slots, filled lazily so frames without record definitions
 /// do not pay to initialize 64 entries.
+#[derive(Clone, Copy)]
 struct SlotTable {
     shape: [MaybeUninit<u32>; 64],
     count: [MaybeUninit<u32>; 64],
@@ -87,6 +90,71 @@ impl SlotTable {
     }
 }
 
+/// A pending container inside a fast-decoded normal-mode map value. Map
+/// frames track the wire key/value pairs and where the placeholder object word
+/// and its canonical key bytes start.
+#[derive(Clone, Copy)]
+enum FastFrame {
+    Values {
+        remaining: u64,
+    },
+    Map {
+        remaining: u64,
+        expecting_key: bool,
+        obj_pos: usize,
+        pairs: usize,
+        keys_start: usize,
+    },
+}
+
+/// State captured before entering the outermost fast-decoded map so any token
+/// that needs the general decoder can rewind the whole map subtree.
+#[derive(Clone, Copy)]
+struct MapSnap {
+    token_start: usize,
+    wi: usize,
+    fi: usize,
+    si: usize,
+    b_len: usize,
+    left: u64,
+    slots: Option<SlotTable>,
+}
+
+/// Build/lookup the shape for one completed map. `keybuf[keys_start..]` holds
+/// the encoded map keys in wire order; it is truncated back to `keys_start`.
+fn finish_map(
+    enc: &mut Vec<u8>,
+    keybuf: &mut Vec<u8>,
+    keys_start: usize,
+    pairs: usize,
+    shapes: &mut ShapeCache,
+) -> R<u32> {
+    enc.clear();
+    let klen = keybuf.len() - keys_start;
+    if enc.try_reserve(5 + klen).is_err() {
+        return Err(E_ALLOC);
+    }
+    hdr(enc, pairs, 0x90, 16, 0, 0xdc);
+    enc.extend_from_slice(&keybuf[keys_start..]);
+    keybuf.truncate(keys_start);
+    let shape_id = match shapes.lookup(enc) {
+        Some(id) => id,
+        None => {
+            let hlen = match enc[0] {
+                0xdc => 3,
+                0xdd => 5,
+                _ => 1,
+            };
+            let keys = parse_key_strings(enc, hlen, pairs).ok_or(E_ALLOC)?;
+            shapes.intern_keys(&keys)?
+        }
+    };
+    if shape_id as usize > MAX_PAYLOAD {
+        return Err(E_TAPE);
+    }
+    Ok(shape_id)
+}
+
 /// Decode one root value starting at `start`, appending to the tape lanes.
 /// `mp` is the logical input; nothing outside `mp` is read.
 pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode) -> R<FastOutcome> {
@@ -98,6 +166,7 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
         w,
         f,
         s,
+        b,
         shapes,
         seq_dec,
         dict,
@@ -119,6 +188,7 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
     let w_base = w.len();
     let f_base = f.len();
     let s_base = s.len();
+    let b_base = b.len();
     let mut counters = Counters {
         wi: 0,
         fi: 0,
@@ -130,6 +200,7 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
             w.as_mut_ptr().add(w_base),
             f.as_mut_ptr().add(f_base),
             s.as_mut_ptr().add(s_base),
+            b,
             mp,
             start,
             mode,
@@ -145,6 +216,9 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
         w.set_len(w_base + counters.wi);
         f.set_len(f_base + counters.fi);
         s.set_len(s_base + counters.si);
+    }
+    if res.is_err() {
+        b.truncate(b_base);
     }
     res
 }
@@ -163,6 +237,7 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
         w,
         f,
         s,
+        b,
         shapes,
         seq_dec,
         dict,
@@ -172,6 +247,7 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
     let w_base = w.len();
     let f_base = f.len();
     let s_base = s.len();
+    let b_base = b.len();
     if w.try_reserve(remaining + 2).is_err()
         || f.try_reserve(remaining / 5 + 2).is_err()
         || s.try_reserve(remaining + 33).is_err()
@@ -189,6 +265,7 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
             w.as_mut_ptr().add(w_base + 1),
             f.as_mut_ptr().add(f_base),
             s.as_mut_ptr().add(s_base),
+            b,
             mp,
             start,
             DecodeMode::Sequential,
@@ -219,6 +296,7 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
                 f.set_len(f_base);
                 s.set_len(s_base);
             }
+            b.truncate(b_base);
             seq_dec.rollback_undo();
             Ok(None)
         }
@@ -540,12 +618,13 @@ fn resolve_record_fast(
 }
 
 /// Safety: lane pointers are writable for the reservations made in
-/// `decode_root`; reads stay within `mp`.
+/// `decode_root`; reads stay within `mp`, and `mp` does not overlap `b`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn fast_loop(
     w0: *mut u32,
     f0: *mut f64,
     s0: *mut u8,
+    b: &mut Vec<u8>,
     mp: &[u8],
     start: usize,
     mode: DecodeMode,
@@ -562,6 +641,11 @@ unsafe fn fast_loop(
     let mut left: u64;
     let mut slots = SlotTable::new();
     let (mut wi, mut fi, mut si) = (0usize, 0usize, 0usize);
+    let mut map_active = false;
+    let mut map_snap: Option<MapSnap> = None;
+    let mut frames: Vec<FastFrame> = Vec::new();
+    let mut keybuf: Vec<u8> = Vec::new();
+    let mut enc: Vec<u8> = Vec::new();
 
     macro_rules! emit {
         ($x:expr) => {{
@@ -591,6 +675,23 @@ unsafe fn fast_loop(
     }
     macro_rules! fallback {
         ($token_start:expr) => {{
+            if let Some(snap) = map_snap.take() {
+                wi = snap.wi;
+                fi = snap.fi;
+                si = snap.si;
+                b.truncate(snap.b_len);
+                if let Some(s) = snap.slots {
+                    slots = s;
+                }
+                c.wi = wi;
+                c.fi = fi;
+                c.si = si;
+                return Ok(FastOutcome::Fallback {
+                    p: snap.token_start,
+                    left: snap.left,
+                    slots: slots.to_options(),
+                });
+            }
             c.wi = wi;
             c.fi = fi;
             c.si = si;
@@ -601,8 +702,31 @@ unsafe fn fast_loop(
             });
         }};
     }
+    macro_rules! append_b {
+        ($bytes:expr, $token_start:expr) => {{
+            let bytes: &[u8] = $bytes;
+            if b.try_reserve(bytes.len()).is_err() {
+                fallback!($token_start);
+            }
+            let blen = b.len();
+            if !bytes.is_empty() {
+                // Safety: `bytes` is a slice of `mp` or a stack buffer, which
+                // does not overlap `b`; the reservation above guarantees
+                // `blen + bytes.len()` fits, and the copy initializes exactly
+                // that range before `set_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        b.as_mut_ptr().add(blen),
+                        bytes.len(),
+                    );
+                }
+                b.set_len(blen + bytes.len());
+            }
+        }};
+    }
     macro_rules! string_token {
-        ($units:expr, $len:expr) => {{
+        ($token_start:expr, $len:expr) => {{
             let l = $len;
             need!(l);
             let (units, ok) = if l <= 31 {
@@ -623,7 +747,7 @@ unsafe fn fast_loop(
                 }
             };
             if !ok {
-                fallback!($units);
+                fallback!($token_start);
             }
             if units > MAX_PAYLOAD {
                 return Err(E_TAPE);
@@ -631,7 +755,6 @@ unsafe fn fast_loop(
             p += l;
             si += l;
             emit!(((units as u32) << 4) | STR);
-            left -= 1;
         }};
     }
 
@@ -641,175 +764,474 @@ unsafe fn fast_loop(
         }
         left = 1;
         while left > 0 {
-        if p >= end {
-            return Err(E_EOF);
-        }
-        let token_start = p;
-        let t = *src.add(p);
-        p += 1;
-        let mut add: u64 = 0;
-        if t & 0xe0 == 0xa0 {
-            let l = (t & 31) as usize;
-            string_token!(token_start, l);
-            continue;
-        }
-        if t < 0x40 {
-            emit!(((t as u32) << 4) | INT);
-            left -= 1;
-            continue;
-        }
-        if t < 0x80 {
-            let (shape_id, count) = match resolve_record_fast(
-                t,
-                mode,
-                shapes,
-                seq_dec,
-                dict,
-                dict_dec,
-                &mut slots,
-            )? {
-                Some(v) => v,
-                None => {
-                    emit!(((t as u32) << 4) | INT);
-                    left -= 1;
+            if p >= end {
+                return Err(E_EOF);
+            }
+            let token_start = p;
+            let t = *src.add(p);
+            p += 1;
+
+            if map_active {
+                let is_key = matches!(
+                    frames.last(),
+                    Some(FastFrame::Map {
+                        expecting_key: true,
+                        ..
+                    })
+                );
+                if is_key {
+                    let len = match t {
+                        0xa0..=0xbf => (t & 31) as usize,
+                        0xd9 => {
+                            need!(1);
+                            let v = *src.add(p) as usize;
+                            p += 1;
+                            v
+                        }
+                        0xda => {
+                            need!(2);
+                            let v = be16(src, p) as usize;
+                            p += 2;
+                            v
+                        }
+                        0xdb => {
+                            need!(4);
+                            let v = be32(src, p) as usize;
+                            p += 4;
+                            v
+                        }
+                        _ => fallback!(token_start),
+                    };
+                    need!(len);
+                    let raw = std::slice::from_raw_parts(src.add(p), len);
+                    if !(raw.is_ascii() || std::str::from_utf8(raw).is_ok()) {
+                        fallback!(token_start);
+                    }
+                    if keybuf.try_reserve(len + 5).is_err() {
+                        return Err(E_ALLOC);
+                    }
+                    put_str(&mut keybuf, raw);
+                    p += len;
+                    match frames.last_mut() {
+                        Some(FastFrame::Map {
+                            remaining,
+                            expecting_key,
+                            ..
+                        }) => {
+                            *remaining -= 1;
+                            *expecting_key = false;
+                        }
+                        _ => return Err(E_REC),
+                    }
                     continue;
                 }
-            };
-            emit!(word(OBJ, shape_id as usize));
-            add = count as u64;
-            left = match left.checked_sub(1).and_then(|v| v.checked_add(add)) {
-                Some(v) => v,
-                None => return Err(E_EOF),
-            };
-            continue;
-        }
-        match t {
-            0x90..=0x9f => {
-                let n = (t & 15) as usize;
-                if n > MAX_PAYLOAD || n > end - p {
-                    return Err(E_EOF);
-                }
-                emit!(word(ARR, n));
-                add = n as u64;
             }
-            0xc0 => emit!(NULL),
-            0xc2 => emit!(FALSE),
-            0xc3 => emit!(TRUE),
-            0xcc => {
-                need!(1);
-                num!(*src.add(p) as f64);
-                p += 1;
-            }
-            0xcd => {
-                need!(2);
-                num!(be16(src, p) as f64);
-                p += 2;
-            }
-            0xce => {
-                need!(4);
-                num!(be32(src, p) as f64);
-                p += 4;
-            }
-            0xcf | 0xd3 => {
-                // BigInt forms and other rare values use the general decoder.
-                fallback!(token_start);
-            }
-            0xca => {
-                need!(4);
-                num!(f32::from_bits(be32(src, p)) as f64);
-                p += 4;
-            }
-            0xcb => {
-                need!(8);
-                num!(f64::from_bits(be64(src, p)));
-                p += 8;
-            }
-            0xd0 => {
-                need!(1);
-                num!(*src.add(p) as i8 as f64);
-                p += 1;
-            }
-            0xd1 => {
-                need!(2);
-                num!(be16(src, p) as i16 as f64);
-                p += 2;
-            }
-            0xd2 => {
-                need!(4);
-                num!(be32(src, p) as i32 as f64);
-                p += 4;
-            }
-            0xd9 => {
-                need!(1);
-                let l = *src.add(p) as usize;
-                p += 1;
+
+            let mut add: u64 = 0;
+            let mut new_map: Option<(usize, usize, usize)> = None;
+
+            if t & 0xe0 == 0xa0 {
+                let l = (t & 31) as usize;
                 string_token!(token_start, l);
-                continue;
-            }
-            0xda => {
-                need!(2);
-                let l = be16(src, p) as usize;
-                p += 2;
-                string_token!(token_start, l);
-                continue;
-            }
-            0xdb => {
-                need!(4);
-                let l = be32(src, p) as usize;
-                p += 4;
-                string_token!(token_start, l);
-                continue;
-            }
-            0xdc => {
-                need!(2);
-                let n = be16(src, p) as usize;
-                p += 2;
-                if n > MAX_PAYLOAD || n > end - p {
-                    return Err(E_EOF);
-                }
-                emit!(word(ARR, n));
-                add = n as u64;
-            }
-            0xdd => {
-                need!(4);
-                let n = be32(src, p) as usize;
-                p += 4;
-                if n > MAX_PAYLOAD || n > end - p {
-                    return Err(E_EOF);
-                }
-                emit!(word(ARR, n));
-                add = n as u64;
-            }
-            0xd4 if p < end && *src.add(p) == 0x72 => {
-                need!(2);
-                let id_byte = *src.add(p + 1);
-                let q = p + 2;
-                match define_record_fast(
-                    mp,
-                    end,
-                    q,
-                    id_byte,
+            } else if t < 0x40 {
+                emit!(((t as u32) << 4) | INT);
+            } else if t < 0x80 {
+                let (shape_id, count) = match resolve_record_fast(
+                    t,
                     mode,
                     shapes,
                     seq_dec,
+                    dict,
                     dict_dec,
                     &mut slots,
                 )? {
-                    Some((q_end, shape_id, count)) => {
-                        p = q_end;
-                        emit!(word(OBJ, shape_id as usize));
-                        add = count as u64;
+                    Some(v) => v,
+                    None => {
+                        emit!(((t as u32) << 4) | INT);
+                        (u32::MAX, 0)
                     }
-                    None => fallback!(token_start),
+                };
+                if shape_id != u32::MAX {
+                    emit!(word(OBJ, shape_id as usize));
+                    add = count as u64;
+                }
+            } else {
+                match t {
+                    0x90..=0x9f => {
+                        let n = (t & 15) as usize;
+                        if n > MAX_PAYLOAD || n > end - p {
+                            return Err(E_EOF);
+                        }
+                        emit!(word(ARR, n));
+                        add = n as u64;
+                    }
+                    0x80..=0x8f | 0xde | 0xdf => {
+                        let n = match t {
+                            0xde => {
+                                need!(2);
+                                let v = be16(src, p) as usize;
+                                p += 2;
+                                v
+                            }
+                            0xdf => {
+                                need!(4);
+                                let v = be32(src, p) as usize;
+                                p += 4;
+                                v
+                            }
+                            _ => (t & 15) as usize,
+                        };
+                        if n > (end - p) / 2 {
+                            return Err(E_EOF);
+                        }
+                        match mode {
+                            DecodeMode::Sequential => {
+                                if n > MAX_PAYLOAD {
+                                    return Err(E_TAPE);
+                                }
+                                emit!(word(MAP, n));
+                                add = (n as u64) * 2;
+                            }
+                            DecodeMode::Normal => {
+                                if n > MAX_PAYLOAD {
+                                    return Err(E_TAPE);
+                                }
+                                if !map_active {
+                                    map_snap = Some(MapSnap {
+                                        token_start,
+                                        wi,
+                                        fi,
+                                        si,
+                                        b_len: b.len(),
+                                        left,
+                                        slots: None,
+                                    });
+                                    frames.clear();
+                                    keybuf.clear();
+                                    enc.clear();
+                                    map_active = true;
+                                }
+                                let obj_pos = wi;
+                                emit!(0);
+                                add = n as u64;
+                                new_map = Some((obj_pos, n, keybuf.len()));
+                            }
+                            DecodeMode::Dict => fallback!(token_start),
+                        }
+                    }
+                    0xc0 => emit!(NULL),
+                    0xc2 => emit!(FALSE),
+                    0xc3 => emit!(TRUE),
+                    0xc4 | 0xc5 | 0xc6 => {
+                        let len = match t {
+                            0xc4 => {
+                                need!(1);
+                                let v = *src.add(p) as usize;
+                                p += 1;
+                                v
+                            }
+                            0xc5 => {
+                                need!(2);
+                                let v = be16(src, p) as usize;
+                                p += 2;
+                                v
+                            }
+                            _ => {
+                                need!(4);
+                                let v = be32(src, p) as usize;
+                                p += 4;
+                                v
+                            }
+                        };
+                        if len > MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        need!(len);
+                        let data = std::slice::from_raw_parts(src.add(p), len);
+                        append_b!(data, token_start);
+                        p += len;
+                        emit!(word(BIN, len));
+                    }
+                    0xcc => {
+                        need!(1);
+                        emit!((((*src.add(p) as u32) << 4) | INT) as u32);
+                        p += 1;
+                    }
+                    0xcd => {
+                        need!(2);
+                        emit!(((be16(src, p) as u32) << 4) | INT);
+                        p += 2;
+                    }
+                    0xce => {
+                        need!(4);
+                        let v = be32(src, p);
+                        p += 4;
+                        if v < (1 << 27) {
+                            emit!((v << 4) | INT);
+                        } else {
+                            emit!(F64);
+                            *f0.add(fi) = v as f64;
+                            fi += 1;
+                        }
+                    }
+                    0xcf => {
+                        need!(8);
+                        let v = be64(src, p);
+                        p += 8;
+                        let bits = 64 - v.leading_zeros() as usize;
+                        let len = (bits + 8) >> 3;
+                        let be = v.to_be_bytes();
+                        if len == 9 {
+                            let mut tmp = [0u8; 9];
+                            tmp[1..].copy_from_slice(&be);
+                            append_b!(&tmp, token_start);
+                        } else {
+                            append_b!(&be[8 - len..], token_start);
+                        }
+                        if len > MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        emit!(word(BIGINT, len));
+                    }
+                    0xd3 => {
+                        need!(8);
+                        let v = be64(src, p) as i64;
+                        p += 8;
+                        let x = if v < 0 { !(v as u64) } else { v as u64 };
+                        let bits = 64 - x.leading_zeros() as usize;
+                        let len = (bits + 8) >> 3;
+                        let be = (v as u64).to_be_bytes();
+                        append_b!(&be[8 - len..], token_start);
+                        if len > MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        emit!(word(BIGINT, len));
+                    }
+                    0xca => {
+                        need!(4);
+                        num!(f32::from_bits(be32(src, p)) as f64);
+                        p += 4;
+                    }
+                    0xcb => {
+                        need!(8);
+                        num!(f64::from_bits(be64(src, p)));
+                        p += 8;
+                    }
+                    0xd0 => {
+                        need!(1);
+                        let v = *src.add(p) as i8 as i32;
+                        p += 1;
+                        emit!(((v as u32) << 4) | INT);
+                    }
+                    0xd1 => {
+                        need!(2);
+                        let v = be16(src, p) as i16 as i32;
+                        p += 2;
+                        emit!(((v as u32) << 4) | INT);
+                    }
+                    0xd2 => {
+                        need!(4);
+                        let v = be32(src, p) as i32;
+                        p += 4;
+                        if v >= -(1 << 27) && v < (1 << 27) {
+                            emit!(((v as u32) << 4) | INT);
+                        } else {
+                            emit!(F64);
+                            *f0.add(fi) = v as f64;
+                            fi += 1;
+                        }
+                    }
+                    0xd9 => {
+                        need!(1);
+                        let l = *src.add(p) as usize;
+                        p += 1;
+                        string_token!(token_start, l);
+                    }
+                    0xda => {
+                        need!(2);
+                        let l = be16(src, p) as usize;
+                        p += 2;
+                        string_token!(token_start, l);
+                    }
+                    0xdb => {
+                        need!(4);
+                        let l = be32(src, p) as usize;
+                        p += 4;
+                        string_token!(token_start, l);
+                    }
+                    0xdc => {
+                        need!(2);
+                        let n = be16(src, p) as usize;
+                        p += 2;
+                        if n > MAX_PAYLOAD || n > end - p {
+                            return Err(E_EOF);
+                        }
+                        emit!(word(ARR, n));
+                        add = n as u64;
+                    }
+                    0xdd => {
+                        need!(4);
+                        let n = be32(src, p) as usize;
+                        p += 4;
+                        if n > MAX_PAYLOAD || n > end - p {
+                            return Err(E_EOF);
+                        }
+                        emit!(word(ARR, n));
+                        add = n as u64;
+                    }
+                    0xd4 if p < end && *src.add(p) == 0x72 => {
+                        need!(2);
+                        let id_byte = *src.add(p + 1);
+                        let q = p + 2;
+                        if map_active {
+                            if let Some(s) = map_snap.as_mut() {
+                                if s.slots.is_none() {
+                                    s.slots = Some(slots);
+                                }
+                            }
+                        }
+                        match define_record_fast(
+                            mp,
+                            end,
+                            q,
+                            id_byte,
+                            mode,
+                            shapes,
+                            seq_dec,
+                            dict_dec,
+                            &mut slots,
+                        )? {
+                            Some((q_end, shape_id, count)) => {
+                                p = q_end;
+                                emit!(word(OBJ, shape_id as usize));
+                                add = count as u64;
+                            }
+                            None => fallback!(token_start),
+                        }
+                    }
+                    0xd4..=0xd8 | 0xc7..=0xc9 => {
+                        let len = match t {
+                            0xc7 => {
+                                need!(1);
+                                let v = *src.add(p) as usize;
+                                p += 1;
+                                v
+                            }
+                            0xc8 => {
+                                need!(2);
+                                let v = be16(src, p) as usize;
+                                p += 2;
+                                v
+                            }
+                            0xc9 => {
+                                need!(4);
+                                let v = be32(src, p) as usize;
+                                p += 4;
+                                v
+                            }
+                            0xd4 => 1,
+                            0xd5 => 2,
+                            0xd6 => 4,
+                            0xd7 => 8,
+                            _ => 16,
+                        };
+                        need!(1);
+                        let ty = *src.add(p);
+                        p += 1;
+                        if ty != 0x42 {
+                            fallback!(token_start);
+                        }
+                        if len == 0 {
+                            return Err(E_EXT);
+                        }
+                        need!(len);
+                        let data = std::slice::from_raw_parts(src.add(p), len);
+                        let canon = bigint::canonical(data);
+                        if canon.len() > MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        append_b!(canon, token_start);
+                        p += len;
+                        emit!(word(BIGINT, canon.len()));
+                    }
+                    0xe0..=0xff => emit!(((t as i8 as i32 as u32) << 4) | INT),
+                    _ => fallback!(token_start),
                 }
             }
-            0xe0..=0xff => emit!(((t as i8 as i32 as u32) << 4) | INT),
-            _ => fallback!(token_start),
-        }
-        left = match left.checked_sub(1).and_then(|v| v.checked_add(add)) {
-            Some(v) => v,
-            None => return Err(E_EOF),
-        };
+
+            if map_active {
+                if let Some(top) = frames.last_mut() {
+                    match top {
+                        FastFrame::Values { remaining } => *remaining -= 1,
+                        FastFrame::Map {
+                            remaining,
+                            expecting_key,
+                            ..
+                        } => {
+                            *remaining -= 1;
+                            *expecting_key = true;
+                        }
+                    }
+                }
+                if let Some((obj_pos, pairs, keys_start)) = new_map {
+                    frames.push(FastFrame::Map {
+                        remaining: (pairs as u64) * 2,
+                        expecting_key: true,
+                        obj_pos,
+                        pairs,
+                        keys_start,
+                    });
+                } else if add != 0 {
+                    frames.push(FastFrame::Values { remaining: add });
+                }
+                loop {
+                    let done = match frames.last() {
+                        Some(FastFrame::Values { remaining }) => *remaining == 0,
+                        Some(FastFrame::Map { remaining, .. }) => *remaining == 0,
+                        None => break,
+                    };
+                    if !done {
+                        break;
+                    }
+                    match frames.pop().unwrap() {
+                        FastFrame::Values { .. } => {}
+                        FastFrame::Map {
+                            obj_pos,
+                            pairs,
+                            keys_start,
+                            ..
+                        } => {
+                            let shape_id =
+                                finish_map(&mut enc, &mut keybuf, keys_start, pairs, shapes)?;
+                            // Safety: `obj_pos` is within the word reservation
+                            // made by `decode_root`/`decode_block_fast` and was
+                            // emitted as a placeholder earlier in this loop.
+                            unsafe {
+                                *w0.add(obj_pos) = word(OBJ, shape_id as usize);
+                            }
+                        }
+                    }
+                }
+                if frames.is_empty() {
+                    map_active = false;
+                    map_snap = None;
+                }
+                left = match left
+                    .checked_sub(1)
+                    .and_then(|v| v.checked_add(add))
+                {
+                    Some(v) => v,
+                    None => return Err(E_EOF),
+                };
+            } else {
+                left -= 1;
+                if add != 0 {
+                    left = match left.checked_add(add) {
+                        Some(v) => v,
+                        None => return Err(E_EOF),
+                    };
+                }
+            }
         }
         c.roots = match c.roots.checked_add(1) {
             Some(v) => v,

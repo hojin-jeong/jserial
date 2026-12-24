@@ -455,7 +455,7 @@ impl<'a> Decoder<'a> {
     fn ext_key(&self, ty: u8, data: &[u8]) -> R<String> {
         match ty {
             0x00 => Ok("undefined".to_string()),
-            0x42 => Ok(bigint::to_decimal(&bigint::canonicalize(data))),
+            0x42 => Ok(bigint::to_decimal(bigint::canonical(data))),
             _ => Err(E_KEY),
         }
     }
@@ -610,11 +610,11 @@ impl<'a> Decoder<'a> {
                 if data.is_empty() {
                     return Err(E_EXT);
                 }
-                let canon = bigint::canonicalize(data);
+                let canon = bigint::canonical(data);
                 if canon.len() > MAX_PAYLOAD {
                     return Err(E_TAPE);
                 }
-                self.append_b(&canon)?;
+                self.append_b(canon)?;
                 self.push_word(word(BIGINT, canon.len()))
             }
             0xff => {
