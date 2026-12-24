@@ -7,6 +7,15 @@ const { PassThrough, Writable } = require('node:stream')
 const { spawnSync } = require('node:child_process')
 const LZ4 = require('../lib/lz4')
 const Candidate = require('../lib/jserial')
+const {
+  withTimeout,
+  protoName,
+  valueText,
+  compareValues,
+  expectedDecodedError,
+  compareErrors,
+  expectStreamEnd,
+} = require('./core-helpers')
 
 const CANDIDATE_PATH = path.resolve(__dirname, '../lib/jserial.js')
 const STORAGE_ROOTS = ['/dev/shm/jserial', '/run/shm/jserial', path.join(os.tmpdir(), 'jserial')]
@@ -33,134 +42,6 @@ function cleanupNamespace (namespace) {
       fs.rmSync(path.join(root, namespace), { recursive: true, force: true })
     } catch {}
   }
-}
-
-function withTimeout (promise, ms, label) {
-  let timer
-  return Promise.race([
-    Promise.resolve(promise).finally(() => clearTimeout(timer)),
-    new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
-    }),
-  ])
-}
-
-function protoName (value) {
-  if (value === null) return 'null'
-  const proto = Object.getPrototypeOf(value)
-  const ctor = proto && proto.constructor
-  return ctor && ctor.name ? ctor.name : '(unknown)'
-}
-
-function valueText (value) {
-  if (typeof value === 'string') {
-    const text = value.length > 60 ? `${value.slice(0, 60)}...(${value.length})` : value
-    return `string(${JSON.stringify(text)})`
-  }
-  if (typeof value === 'number' && Object.is(value, -0)) return '-0'
-  if (value === null || typeof value !== 'object') return `${typeof value} ${String(value)}`
-  if (value instanceof Error) return `${protoName(value)}(${JSON.stringify(value.message)})`
-  if (value instanceof Date) return `Date(${String(value.getTime())})`
-  return `${protoName(value)}`
-}
-
-function compareValues (actual, expected, at = '$', seen = new Map()) {
-  if (Object.is(actual, expected)) return null
-  if (actual === null || expected === null || typeof actual !== 'object' || typeof expected !== 'object') {
-    return `${at}: expected ${valueText(expected)}, got ${valueText(actual)}`
-  }
-  const actualProto = Object.getPrototypeOf(actual)
-  const expectedProto = Object.getPrototypeOf(expected)
-  if (actualProto !== expectedProto) {
-    return `${at}: prototype expected ${protoName(expected)}, got ${protoName(actual)}`
-  }
-  const previous = seen.get(expected)
-  if (previous) return previous === actual ? null : `${at}: reference identity expected same earlier object, got a different object`
-  seen.set(expected, actual)
-  if (Array.isArray(actual) && actual.length !== expected.length) {
-    return `${at}: array length expected ${expected.length}, got ${actual.length}`
-  }
-  if (actual instanceof Date) {
-    if (!Object.is(actual.getTime(), expected.getTime())) {
-      return `${at}: Date expected ${String(expected.getTime())}, got ${String(actual.getTime())}`
-    }
-  } else if (actual instanceof RegExp) {
-    if (actual.source !== expected.source || actual.flags !== expected.flags || !Object.is(actual.lastIndex, expected.lastIndex)) {
-      return `${at}: RegExp expected ${String(expected)}@${expected.lastIndex}, got ${String(actual)}@${actual.lastIndex}`
-    }
-  } else if (actual instanceof Error) {
-    if (actual.name !== expected.name || actual.message !== expected.message) {
-      return `${at}: error expected ${expected.name}(${JSON.stringify(expected.message)}), got ${actual.name}(${JSON.stringify(actual.message)})`
-    }
-    if (('cause' in actual) !== ('cause' in expected)) {
-      return `${at}: error cause presence expected ${'cause' in expected}, got ${'cause' in actual}`
-    }
-    if ('cause' in actual) {
-      const causeIssue = compareValues(actual.cause, expected.cause, `${at}.cause`)
-      if (causeIssue) return causeIssue
-    }
-    if (actual instanceof AggregateError || expected instanceof AggregateError) {
-      if (!(actual instanceof AggregateError) || !(expected instanceof AggregateError)) {
-        return `${at}: AggregateError expected ${expected instanceof AggregateError}, got ${actual instanceof AggregateError}`
-      }
-      const errorsIssue = compareValues(actual.errors, expected.errors, `${at}.errors`)
-      if (errorsIssue) return errorsIssue
-    }
-    return null
-  } else if (actual instanceof Set) {
-    if (actual.size !== expected.size) return `${at}: Set size expected ${expected.size}, got ${actual.size}`
-    return compareValues([...actual], [...expected], `${at}<Set>`)
-  } else if (actual instanceof Map) {
-    if (actual.size !== expected.size) return `${at}: Map size expected ${expected.size}, got ${actual.size}`
-    return compareValues([...actual.entries()], [...expected.entries()], `${at}<Map>`)
-  } else if (actual instanceof ArrayBuffer) {
-    const a = Buffer.from(actual)
-    const e = Buffer.from(expected)
-    if (a.length !== e.length || !a.equals(e)) return `${at}: ArrayBuffer bytes expected ${e.toString('hex')}, got ${a.toString('hex')}`
-    return null
-  } else if (ArrayBuffer.isView(actual)) {
-    if (actual.byteLength !== expected.byteLength) {
-      return `${at}: ${protoName(actual)} byteLength expected ${expected.byteLength}, got ${actual.byteLength}`
-    }
-    const a = Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength)
-    const e = Buffer.from(expected.buffer, expected.byteOffset, expected.byteLength)
-    if (!a.equals(e)) return `${at}: ${protoName(actual)} bytes expected ${e.toString('hex')}, got ${a.toString('hex')}`
-    return null
-  }
-  const actualKeys = Object.keys(actual)
-  const expectedKeys = Object.keys(expected)
-  if (actualKeys.length !== expectedKeys.length || actualKeys.some((key, i) => key !== expectedKeys[i])) {
-    return `${at}: keys expected [${expectedKeys.join(',')}], got [${actualKeys.join(',')}]`
-  }
-  for (const key of expectedKeys) {
-    const descriptor = Object.getOwnPropertyDescriptor(actual, key)
-    const expectedDescriptor = Object.getOwnPropertyDescriptor(expected, key)
-    if (!descriptor || !expectedDescriptor) return `${at}[${JSON.stringify(key)}]: missing own property`
-    const issue = compareValues(descriptor.value, expectedDescriptor.value, `${at}[${JSON.stringify(key)}]`, seen)
-    if (issue) return issue
-  }
-  return null
-}
-
-function expectedDecodedError (Ctor, message, causeMessage) {
-  const error = new Ctor(message)
-  const cause = new Error(causeMessage)
-  cause.cause = undefined
-  error.cause = cause
-  return error
-}
-
-function compareErrors (actual, expected) {
-  if (!(actual instanceof Error) || !(expected instanceof Error)) {
-    return `expected ${valueText(expected)}, got ${valueText(actual)}`
-  }
-  if (Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) {
-    return `error prototype expected ${protoName(expected)}, got ${protoName(actual)}`
-  }
-  if (actual.name !== expected.name || actual.message !== expected.message) {
-    return `error expected ${expected.name}(${JSON.stringify(expected.message)}), got ${actual.name}(${JSON.stringify(actual.message)})`
-  }
-  return null
 }
 
 function runPair (from, to, value) {
@@ -519,21 +400,6 @@ function assertPayloadDiffers (kind, optionFrame, defaultFrame, context) {
   if (optionPayload.equals(defaultPayload)) {
     fail(context, 'option did not change the msgpack payload')
   }
-}
-
-async function expectStreamEnd (reader, source, getSourceError, context) {
-  const pending = reader.read()
-  source.end()
-  let end
-  try {
-    end = await withTimeout(pending, 5000, `${context} eof`)
-  } catch (err) {
-    return `${context}: eof read failed: ${err.name}: ${err.message}`
-  }
-  const sourceError = typeof getSourceError === 'function' ? getSourceError() : getSourceError
-  if (sourceError) return `${context}: source error: ${sourceError.message}`
-  if (end !== null && end !== undefined) return `${context}: expected clean end, got ${valueText(end)}`
-  return null
 }
 
 function makeOptionFixtures () {
@@ -1526,154 +1392,17 @@ async function testBlockCopyBuffersMulti (Old, Candidate) {
   }
 }
 
-const PACK_EXT_SIZES = [1, 2, 4, 5, 8, 16, 17, 300]
-
-class PackExt {
-  constructor (payload) {
-    this.payload = Buffer.from(payload)
-  }
-}
-
-function registerPackExtension (Lib) {
-  if (typeof Lib.addExtension !== 'function') throw new Error('addExtension is unavailable')
-  Lib.addExtension({
-    Class: PackExt,
-    type: 35,
-    pack (value) {
-      return Buffer.from(value.payload)
-    },
-    unpack (data) {
-      return new PackExt(Buffer.from(data))
-    },
-  })
-}
-
-function assertPackExt (got, expected, context) {
-  if (got instanceof Error && !(got instanceof PackExt)) {
-    throw new Error(`${context}: ${got.name}: ${got.message}`)
-  }
-  if (!(got instanceof PackExt)) throw new Error(`${context}: expected PackExt, got ${valueText(got)}`)
-  if (Object.getPrototypeOf(got) !== PackExt.prototype) throw new Error(`${context}: wrong PackExt prototype`)
-  if (!Buffer.from(got.payload).equals(Buffer.from(expected.payload))) {
-    throw new Error(`${context}: payload expected ${expected.payload.length} bytes, got ${got.payload.length}`)
-  }
-}
-
-function makeBlockPair (Writer, Reader, context) {
-  const transport = new PassThrough({ highWaterMark: 1 << 20 })
-  const errors = []
-  transport.on('error', (err) => errors.push(err))
-  const writer = Writer.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
-  const reader = Reader.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
-  return { context, transport, errors, writer, reader }
-}
-
-function destroyBlockPair (pair) {
-  try { pair.writer.destroy() } catch {}
-  try { pair.reader.destroy() } catch {}
-  try { pair.transport.destroy() } catch {}
-}
-
-async function sendBlockValue (pair, value, context) {
-  await withTimeout(pair.writer.write(value), 5000, `${context} write`)
-  await withTimeout(pair.writer.flush(), 5000, `${context} flush`)
-  const got = await withTimeout(pair.reader.read(), 5000, `${context} read`)
-  if (pair.errors.length > 0) throw new Error(`${context}: stream error ${pair.errors[0].message}`)
-  return got
-}
-
-async function sendBlockPackValues (pair, values, context) {
-  for (const value of values) {
-    await withTimeout(pair.writer.write(value), 5000, `${context} write`)
-  }
-  await withTimeout(pair.writer.flush(), 5000, `${context} flush`)
-  for (let i = 0; i < values.length; i++) {
-    const got = await withTimeout(pair.reader.read(), 5000, `${context} read[${i}]`)
-    if (pair.errors.length > 0) throw new Error(`${context}: stream error ${pair.errors[0].message}`)
-    assertPackExt(got, values[i], `${context} item=${i} size=${values[i].payload.length}`)
-  }
-}
-
-async function extensionChildMain (caseName) {
-  if (!process.env.JSERIAL_OLD) throw new Error('JSERIAL_OLD required for extension child')
-  const Old = require(path.resolve(process.env.JSERIAL_OLD))
-  const New = require(CANDIDATE_PATH)
-  if (!['before-stream', 'after-stream', 'after-messages'].includes(caseName)) {
-    throw new Error(`unknown extension child case: ${caseName}`)
-  }
-  const values = PACK_EXT_SIZES.map((size, index) =>
-    new PackExt(Buffer.from(Array.from({ length: size }, (_, j) => (j + index * 17) & 0xff))))
-  if (caseName === 'before-stream') {
-    registerPackExtension(Old)
-    registerPackExtension(New)
-  }
-  const directions = [
-    ['old->new', Old, New],
-    ['new->old', New, Old],
-  ]
-  const pairs = directions.map(([label, Writer, Reader]) =>
-    makeBlockPair(Writer, Reader, `${caseName} direction=${label}`))
-  try {
-    if (caseName === 'after-stream') {
-      registerPackExtension(Old)
-      registerPackExtension(New)
-    }
-    if (caseName === 'after-messages') {
-      for (const pair of pairs) {
-        const before = { shapeKey: 'before', id: 1, nested: { flag: true } }
-        const got = await sendBlockValue(pair, before, `${pair.context} before-registration`)
-        const issue = compareValues(got, before)
-        if (issue) throw new Error(`${pair.context} before-registration: ${issue}`)
-      }
-      registerPackExtension(Old)
-      registerPackExtension(New)
-    }
-    for (const pair of pairs) {
-      await sendBlockPackValues(pair, values, `${pair.context} block`)
-      if (caseName === 'after-messages') {
-        const after = { shapeKey: 'before', id: 2, nested: { flag: false } }
-        const got = await sendBlockValue(pair, after, `${pair.context} after-registration`)
-        const issue = compareValues(got, after)
-        if (issue) throw new Error(`${pair.context} after-registration: ${issue}`)
-      }
-    }
-    for (const pair of pairs) {
-      const endIssue = await expectStreamEnd(pair.reader, pair.transport, () => pair.errors[0], pair.context)
-      if (endIssue) throw new Error(endIssue)
-    }
-  } finally {
-    for (const pair of pairs) destroyBlockPair(pair)
-  }
-  for (const [label, Writer, Reader] of directions) {
-    const serializer = new Writer({ options: { copyBuffers: true } })
-    const reader = new Reader({ options: { copyBuffers: true } })
-    try {
-      for (let i = 0; i < values.length; i++) {
-        const frame = serializer.serialize(values[i])
-        if (frame instanceof Error) throw frame
-        const got = reader.deserialize(frame)
-        assertPackExt(got, values[i], `${caseName} ordinary direction=${label} item=${i} size=${values[i].payload.length}`)
-      }
-    } finally {
-      try { serializer.destroy && serializer.destroy() } catch {}
-      try { reader.destroy && reader.destroy() } catch {}
-    }
-  }
-  process.stdout.write(`PASS extension child ${caseName}\n`)
-}
-
 function testExtensionPackers () {
-  for (const caseName of ['before-stream', 'after-stream', 'after-messages']) {
-    const result = spawnSync(process.execPath, [__filename, '--extension-child', caseName], {
-      encoding: 'utf8',
-      env: { ...process.env, JSERIAL_OLD: process.env.JSERIAL_OLD || '' },
-      timeout: 30000,
-    })
-    checks++
-    if (result.status !== 0) {
-      const output = (result.stderr || result.stdout || '').trim().split('\n').slice(0, 3).join(' | ')
-      fail(`extension-packers case=${caseName}`, output || `child exited ${result.status}`)
-    }
+  const result = spawnSync(process.execPath, [path.join(__dirname, 'core-extensions.test.js')], {
+    encoding: 'utf8',
+    env: { ...process.env, JSERIAL_OLD: process.env.JSERIAL_OLD || '' },
+    timeout: 180000,
+  })
+  checks++
+  if (result.status !== 0) {
+    const lines = `${result.stderr || ''}\n${result.stdout || ''}`.trim().split('\n').filter(Boolean)
+    const useful = lines.slice(0, 12).join(' | ')
+    fail('extension-packers suite', useful || `child exited ${result.status}${result.signal ? ` signal=${result.signal}` : ''}`)
   }
 }
 
@@ -1964,9 +1693,7 @@ if (require.main === module) {
         ? codegenChildMain
         : mode === '--native-child'
           ? nativeChildMain
-          : mode === '--extension-child'
-            ? async () => extensionChildMain(process.argv[3])
-            : main
+          : main
   Promise.resolve().then(run).catch((err) => {
     console.error(err && err.stack ? err.stack : String(err))
     process.exit(1)
