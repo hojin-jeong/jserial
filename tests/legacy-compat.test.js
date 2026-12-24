@@ -24,6 +24,7 @@ const stats = {
   dictionary: {},
   frameStream: {},
   blockFrameStream: {},
+  oneByteInteger: {},
 }
 
 function count (feature, key, n = 1) {
@@ -846,6 +847,150 @@ async function testBlockFrameStreams (Candidate, oldClasses) {
   }
 }
 
+// --- one-byte integers with writer options -------------------------------
+
+const ONE_BYTE_INT_OPTIONS = [
+  { name: 'useRecordsFalse', options: { useRecords: false } },
+  { name: 'useRecordsFalseMapsAsObjectsFalse', options: { useRecords: false, mapsAsObjects: false } },
+  { name: 'useRecordsFalseUseFloat32', options: { useRecords: false, useFloat32: 3 } },
+]
+
+function makeOneByteIntegerCases () {
+  const values = []
+  for (const n of [63, 64, 85, 127, 128]) {
+    values.push({ name: `top-${n}`, value: n })
+    values.push({ name: `field-${n}`, value: { n } })
+    values.push({ name: `array-${n}`, value: [n] })
+  }
+  values.push({ name: 'array-all', value: [63, 64, 85, 127, 128] })
+  values.push({ name: 'field-siblings', value: { a: 1, n: 85, s: 'x' } })
+  return values
+}
+
+function oneByteExpected (surface, value) {
+  if (surface === 'BlockFrameStream' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    return new Map(Object.entries(value))
+  }
+  return value
+}
+
+async function testOneByteIntegerFrames (Candidate, oldClasses) {
+  const classes = { ...oldClasses, [CANDIDATE]: Candidate }
+  const cases = makeOneByteIntegerCases()
+  for (const version of ['0.1.16', '0.1.17', '0.2.6']) {
+    const Old = classes[version]
+    for (const optionCase of ONE_BYTE_INT_OPTIONS) {
+      for (const [writer, reader, Writer, Reader] of [
+        [version, CANDIDATE, Old, Candidate],
+        [CANDIDATE, version, Candidate, Old],
+      ]) {
+        const baseContext = `feature=oneByteInteger surface=deserialize version=${version} direction=${writer}->${reader} writer=${writer} reader=${reader} option=${optionCase.name}`
+        await withContext(baseContext, async () => {
+          let writerSerializer = null
+          let readerSerializer = null
+          try {
+            writerSerializer = new Writer({ options: optionCase.options })
+            readerSerializer = new Reader()
+            for (const testCase of cases) {
+              const context = `${baseContext} case=${testCase.name}`
+              activeContext = context
+              const frame = serializeFrame(writerSerializer, testCase.value, context)
+              let got
+              try {
+                got = readerSerializer.deserialize(Buffer.from(frame))
+              } catch (err) {
+                fail(context, err)
+              }
+              assertValues(got, oneByteExpected('deserialize', testCase.value), context)
+              count('oneByteInteger', `deserialize:${writer}->${reader}`)
+            }
+          } finally {
+            destroyStream(writerSerializer)
+            destroyStream(readerSerializer)
+          }
+        })
+      }
+    }
+  }
+
+  for (const version of ['0.1.17', '0.2.6']) {
+    const Old = classes[version]
+    for (const optionCase of ONE_BYTE_INT_OPTIONS) {
+      for (const [writer, reader, Writer, Reader] of [
+        [version, CANDIDATE, Old, Candidate],
+        [CANDIDATE, version, Candidate, Old],
+      ]) {
+        const baseContext = `feature=oneByteInteger surface=FrameStream version=${version} direction=${writer}->${reader} writer=${writer} reader=${reader} option=${optionCase.name}`
+        await withContext(baseContext, async () => {
+          const { stream: sink, chunks } = makeSink()
+          let writerSerializer = null
+          let writerStream = null
+          try {
+            writerSerializer = new Writer({ options: optionCase.options })
+            writerStream = Writer.createFrameStream(writerSerializer, sink)
+            for (const testCase of cases) {
+              activeContext = `${baseContext} case=${testCase.name}`
+              await withTimeout(writerStream.write(testCase.value), STREAM_TIMEOUT_MS, 'FrameStream write')
+            }
+          } finally {
+            destroyStream(writerStream)
+            destroyStream(sink)
+            destroyStream(writerSerializer)
+          }
+          const wire = Buffer.concat(chunks)
+          await withReader(Reader, (R, stream) => R.createFrameStream(new R(), stream), async (readerStream, source) => {
+            activeContext = `${baseContext} case=feed`
+            feedChunks(source.stream, wire, 37)
+            await readCases(readerStream, source, baseContext, cases,
+              (testCase) => oneByteExpected('FrameStream', testCase.value),
+              'FrameStream read', 'oneByteInteger', `FrameStream:${writer}->${reader}`)
+            await expectCleanEnd(readerStream, source, baseContext, 'FrameStream eof', reader !== '0.1.17')
+            activeContext = null
+          })
+        })
+      }
+    }
+  }
+
+  for (const optionCase of ONE_BYTE_INT_OPTIONS) {
+    for (const [writer, reader, Writer, Reader] of [
+      ['0.2.6', CANDIDATE, classes['0.2.6'], Candidate],
+      [CANDIDATE, '0.2.6', Candidate, classes['0.2.6']],
+    ]) {
+      const baseContext = `feature=oneByteInteger surface=BlockFrameStream version=0.2.6 direction=${writer}->${reader} writer=${writer} reader=${reader} option=${optionCase.name}`
+      await withContext(baseContext, async () => {
+        const { stream: sink, chunks } = makeSink()
+        let blockWriter = null
+        try {
+          blockWriter = Writer.createBlockFrameStream(sink, {
+            flushInterval: 0,
+            packrOptions: optionCase.options,
+          })
+          for (const testCase of cases) {
+            activeContext = `${baseContext} case=${testCase.name}`
+            await withTimeout(blockWriter.write(testCase.value), STREAM_TIMEOUT_MS, 'BlockFrameStream write')
+          }
+          activeContext = `${baseContext} case=flush`
+          await withTimeout(blockWriter.flush(), STREAM_TIMEOUT_MS, 'BlockFrameStream flush')
+        } finally {
+          destroyStream(blockWriter)
+          destroyStream(sink)
+        }
+        const wire = Buffer.concat(chunks)
+        await withReader(Reader, (R, stream) => R.createBlockFrameStream(stream, { flushInterval: 0 }), async (readerStream, source) => {
+          activeContext = `${baseContext} case=feed`
+          feedChunks(source.stream, wire, 41)
+          await readCases(readerStream, source, baseContext, cases,
+            (testCase) => oneByteExpected('BlockFrameStream', testCase.value),
+            'BlockFrameStream read', 'oneByteInteger', `BlockFrameStream:${writer}->${reader}`)
+          await expectCleanEnd(readerStream, source, baseContext, 'BlockFrameStream eof')
+          activeContext = null
+        })
+      })
+    }
+  }
+}
+
 // --- dictionary (separate processes) --------------------------------------
 
 function runWorker (args, input, context) {
@@ -1111,6 +1256,7 @@ async function main () {
     await testBundledStrings(Candidate, oldClasses)
     await testFrameStreams(Candidate, oldClasses)
     await testBlockFrameStreams(Candidate, oldClasses)
+    await testOneByteIntegerFrames(Candidate, oldClasses)
     await testDictionary(storageRoot, createdNamespaces, nextNamespace)
   } finally {
     cleanupAllSync()

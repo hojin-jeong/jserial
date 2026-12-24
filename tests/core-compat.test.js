@@ -2194,6 +2194,298 @@ async function testBlockFrameStreamRejectedWrite (Old, Candidate) {
   }
 }
 
+const ONE_BYTE_INT_OPTIONS = [
+  { name: 'useRecordsFalse', options: { useRecords: false } },
+  { name: 'useRecordsFalseMapsAsObjectsFalse', options: { useRecords: false, mapsAsObjects: false } },
+  { name: 'useRecordsFalseUseFloat32', options: { useRecords: false, useFloat32: 3 } },
+]
+const ONE_BYTE_STREAM_TIMEOUT = 2000
+
+function makeOneByteIntegerCases () {
+  const values = []
+  for (const n of [63, 64, 85, 127, 128]) {
+    values.push({ name: `top-${n}`, value: n })
+    values.push({ name: `field-${n}`, value: { n } })
+    values.push({ name: `array-${n}`, value: [n] })
+  }
+  values.push({ name: 'array-all', value: [63, 64, 85, 127, 128] })
+  values.push({ name: 'field-siblings', value: { a: 1, n: 85, s: 'x' } })
+  return values
+}
+
+function oneByteExpected (surface, value) {
+  if (surface === 'block' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    return new Map(Object.entries(value))
+  }
+  return value
+}
+
+function makeOneByteSink () {
+  const chunks = []
+  const stream = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  return { stream, chunks }
+}
+
+function destroyOneByteStream (stream) {
+  try { if (stream && typeof stream.destroy === 'function') stream.destroy() } catch {}
+}
+
+function testOneByteIntegerDeserialize (Old, Candidate) {
+  const cases = makeOneByteIntegerCases()
+  const directions = [
+    ['old->old', Old, Old],
+    ['old->new', Old, Candidate],
+    ['new->old', Candidate, Old],
+    ['new->new', Candidate, Candidate],
+  ]
+  for (const optionCase of ONE_BYTE_INT_OPTIONS) {
+    for (const [direction, WriterLib, ReaderLib] of directions) {
+      let writer = null
+      let reader = null
+      try {
+        writer = new WriterLib({ options: optionCase.options })
+        reader = new ReaderLib()
+        for (const testCase of cases) {
+          const context = `feature=oneByteInteger surface=deserialize option=${optionCase.name} direction=${direction} value=${testCase.name}`
+          let frame
+          try {
+            frame = writer.serialize(testCase.value)
+          } catch (err) {
+            checks++
+            fail(context, `serialize threw ${err.name}: ${err.message}`)
+            continue
+          }
+          if (frame instanceof Error || !(frame instanceof Uint8Array)) {
+            checks++
+            fail(context, `serialize failed: ${valueText(frame)}`)
+            continue
+          }
+          let got
+          try {
+            got = reader.deserialize(frame)
+          } catch (err) {
+            checks++
+            fail(context, `deserialize threw ${err.name}: ${err.message}`)
+            continue
+          }
+          if (got instanceof Error) {
+            checks++
+            fail(context, `deserialize returned ${got.name}: ${got.message}`)
+            continue
+          }
+          checks++
+          const issue = compareValues(got, oneByteExpected('deserialize', testCase.value))
+          if (issue) fail(context, issue)
+        }
+      } finally {
+        destroyOneByteStream(writer)
+        destroyOneByteStream(reader)
+      }
+    }
+  }
+}
+
+async function runOneByteFrameStreamDirection (WriterLib, ReaderLib, optionCase, cases, direction) {
+  const contextBase = `feature=oneByteInteger surface=FrameStream option=${optionCase.name} direction=${direction}`
+  const sink = makeOneByteSink()
+  let writerSerializer = null
+  let writerStream = null
+  try {
+    writerSerializer = new WriterLib({ options: optionCase.options })
+    writerStream = WriterLib.createFrameStream(writerSerializer, sink.stream)
+    for (const testCase of cases) {
+      const context = `${contextBase} value=${testCase.name}`
+      try {
+        await withTimeout(writerStream.write(testCase.value), ONE_BYTE_STREAM_TIMEOUT, `${context} write`)
+      } catch (err) {
+        checks++
+        fail(`${context} write`, `${err.name}: ${err.message}`)
+        return
+      }
+    }
+  } catch (err) {
+    checks++
+    fail(contextBase, `${err.name}: ${err.message}`)
+    return
+  } finally {
+    destroyOneByteStream(writerStream)
+    destroyOneByteStream(sink.stream)
+    destroyOneByteStream(writerSerializer)
+  }
+  const wire = Buffer.concat(sink.chunks)
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  let sourceError = null
+  receive.on('error', (err) => { if (!sourceError) sourceError = err })
+  let readerSerializer = null
+  let readerStream = null
+  try {
+    readerSerializer = new ReaderLib()
+    readerStream = ReaderLib.createFrameStream(readerSerializer, receive)
+    for (let offset = 0; offset < wire.length; offset += 37) {
+      receive.write(wire.subarray(offset, Math.min(offset + 37, wire.length)))
+    }
+    if (sourceError) {
+      checks++
+      fail(`${contextBase} feed`, `${sourceError.name}: ${sourceError.message}`)
+      return
+    }
+    for (const testCase of cases) {
+      const context = `${contextBase} value=${testCase.name}`
+      let got
+      try {
+        got = await withTimeout(readerStream.read(), ONE_BYTE_STREAM_TIMEOUT, `${context} read`)
+      } catch (err) {
+        checks++
+        fail(`${context} read`, `${err.name}: ${err.message}${sourceError ? `; stream error ${sourceError.message}` : ''}`)
+        return
+      }
+      if (sourceError) {
+        checks++
+        fail(`${context} read`, `stream error: ${sourceError.name}: ${sourceError.message}`)
+        return
+      }
+      checks++
+      const issue = compareValues(got, oneByteExpected('FrameStream', testCase.value))
+      if (issue) {
+        fail(context, issue)
+        return
+      }
+    }
+    const endIssue = await expectStreamEnd(readerStream, receive, () => sourceError, `${contextBase} eof`)
+    checks++
+    if (endIssue) fail(`${contextBase} eof`, endIssue)
+  } catch (err) {
+    checks++
+    fail(contextBase, `${err.name}: ${err.message}`)
+  } finally {
+    destroyOneByteStream(readerStream)
+    destroyOneByteStream(receive)
+    destroyOneByteStream(readerSerializer)
+  }
+}
+
+async function testOneByteIntegerFrameStreams (Old, Candidate) {
+  const cases = makeOneByteIntegerCases()
+  for (const optionCase of ONE_BYTE_INT_OPTIONS) {
+    for (const [direction, WriterLib, ReaderLib] of [
+      ['old->old', Old, Old],
+      ['old->new', Old, Candidate],
+      ['new->old', Candidate, Old],
+      ['new->new', Candidate, Candidate],
+    ]) {
+      await runOneByteFrameStreamDirection(WriterLib, ReaderLib, optionCase, cases, direction)
+    }
+  }
+}
+
+async function runOneByteBlockStreamDirection (WriterLib, ReaderLib, optionCase, cases, direction) {
+  const contextBase = `feature=oneByteInteger surface=BlockFrameStream option=${optionCase.name} direction=${direction}`
+  const sink = makeOneByteSink()
+  let writer = null
+  try {
+    writer = WriterLib.createBlockFrameStream(sink.stream, {
+      flushInterval: 0,
+      packrOptions: optionCase.options,
+    })
+    for (const testCase of cases) {
+      const context = `${contextBase} value=${testCase.name}`
+      try {
+        await withTimeout(writer.write(testCase.value), ONE_BYTE_STREAM_TIMEOUT, `${context} write`)
+      } catch (err) {
+        checks++
+        fail(`${context} write`, `${err.name}: ${err.message}`)
+        return
+      }
+    }
+    try {
+      await withTimeout(writer.flush(), ONE_BYTE_STREAM_TIMEOUT, `${contextBase} flush`)
+    } catch (err) {
+      checks++
+      fail(`${contextBase} flush`, `${err.name}: ${err.message}`)
+      return
+    }
+  } catch (err) {
+    checks++
+    fail(contextBase, `${err.name}: ${err.message}`)
+    return
+  } finally {
+    destroyOneByteStream(writer)
+    destroyOneByteStream(sink.stream)
+  }
+  const wire = Buffer.concat(sink.chunks)
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  let sourceError = null
+  receive.on('error', (err) => { if (!sourceError) sourceError = err })
+  let reader = null
+  try {
+    reader = ReaderLib.createBlockFrameStream(receive, { flushInterval: 0 })
+    for (let offset = 0; offset < wire.length; offset += 41) {
+      receive.write(wire.subarray(offset, Math.min(offset + 41, wire.length)))
+    }
+    if (sourceError) {
+      checks++
+      fail(`${contextBase} feed`, `${sourceError.name}: ${sourceError.message}`)
+      return
+    }
+    for (const testCase of cases) {
+      const context = `${contextBase} value=${testCase.name}`
+      if (sourceError) {
+        checks++
+        fail(`${context} read`, `stream error: ${sourceError.name}: ${sourceError.message}`)
+        return
+      }
+      let got
+      try {
+        got = await withTimeout(reader.read(), ONE_BYTE_STREAM_TIMEOUT, `${context} read`)
+      } catch (err) {
+        checks++
+        fail(`${context} read`, `${err.name}: ${err.message}${sourceError ? `; stream error ${sourceError.message}` : ''}`)
+        return
+      }
+      if (sourceError) {
+        checks++
+        fail(`${context} read`, `stream error: ${sourceError.name}: ${sourceError.message}`)
+        return
+      }
+      checks++
+      const issue = compareValues(got, oneByteExpected('block', testCase.value))
+      if (issue) {
+        fail(context, issue)
+        return
+      }
+    }
+    const endIssue = await expectStreamEnd(reader, receive, () => sourceError, `${contextBase} eof`)
+    checks++
+    if (endIssue) fail(`${contextBase} eof`, endIssue)
+  } catch (err) {
+    checks++
+    fail(contextBase, `${err.name}: ${err.message}`)
+  } finally {
+    destroyOneByteStream(reader)
+    destroyOneByteStream(receive)
+  }
+}
+
+async function testOneByteIntegerBlockStreams (Old, Candidate) {
+  const cases = makeOneByteIntegerCases()
+  for (const optionCase of ONE_BYTE_INT_OPTIONS) {
+    for (const [direction, WriterLib, ReaderLib] of [
+      ['old->old', Old, Old],
+      ['old->new', Old, Candidate],
+      ['new->old', Candidate, Old],
+      ['new->new', Candidate, Candidate],
+    ]) {
+      await runOneByteBlockStreamDirection(WriterLib, ReaderLib, optionCase, cases, direction)
+    }
+  }
+}
+
 async function main () {
   if (!process.env.JSERIAL_OLD) {
     console.error('FAIL JSERIAL_OLD must point to the 0.2.8 lib/jserial.js')
@@ -2227,6 +2519,9 @@ async function main () {
   testNativeAccelerationStates()
   await testBlockFrameStreamEdgeCases(Old, Candidate)
   await testBlockFrameStreamRejectedWrite(Old, Candidate)
+  testOneByteIntegerDeserialize(Old, Candidate)
+  await testOneByteIntegerFrameStreams(Old, Candidate)
+  await testOneByteIntegerBlockStreams(Old, Candidate)
   if (failures.length > 0) {
     console.error(`FAIL ${failures.length} check(s) failed:`)
     for (const failure of failures) console.error(`- ${failure}`)
