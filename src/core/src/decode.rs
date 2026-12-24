@@ -69,6 +69,7 @@ struct Decoder<'a> {
     seq_dec: &'a mut SeqDec,
     dict: &'a mut DictState,
     dict_dec: &'a mut DictDecFrame,
+    ext_kinds: &'a [u8; 256],
     mode: DecodeMode,
     slots: [Option<u32>; 64],
     bundle: Option<Bundle>,
@@ -559,7 +560,7 @@ impl<'a> Decoder<'a> {
         self.push_frame(stack, Frame::Values(1))
     }
 
-    fn handle_ext(&mut self, ty: u8, data: &'a [u8], stack: &mut Vec<Frame>) -> R<()> {
+    fn handle_ext(&mut self, ty: u8, data: &'a [u8], fixext1: bool, stack: &mut Vec<Frame>) -> R<()> {
         match ty {
             0x00 => self.push_word(UNDEF),
             0x42 => {
@@ -609,12 +610,17 @@ impl<'a> Decoder<'a> {
             }
             0x65 | 0x78 => self.ext_value(ty, stack),
             _ => {
-                // jserial write/read extensions are emitted as fixext1 with a
-                // zero filler byte followed by the packed value.
-                if data.len() == 1 && data[0] == 0 {
+                // write/read extensions are a fixext1 marker followed by the
+                // packed value; pack/unpack extensions carry raw bytes.
+                if fixext1 && self.ext_kinds[ty as usize] == 1 {
                     self.ext_value(ty, stack)
                 } else {
-                    Err(E_EXT)
+                    if data.len() > u32::MAX as usize {
+                        return Err(E_TAPE);
+                    }
+                    self.append_b(data)?;
+                    self.push_word(word(TYPED, 0x100 | ty as usize))?;
+                    self.push_word(data.len() as u32)
                 }
             }
         }
@@ -707,7 +713,7 @@ impl<'a> Decoder<'a> {
                     if ty == 0x72 {
                         return Err(E_EXT);
                     }
-                    return self.handle_ext(ty, data, stack);
+                    return self.handle_ext(ty, data, false, stack);
                 }
                 0xd4..=0xd8 => {
                     let len = match t {
@@ -729,7 +735,7 @@ impl<'a> Decoder<'a> {
                         continue;
                     }
                     let data = self.take(len)?;
-                    return self.handle_ext(ty, data, stack);
+                    return self.handle_ext(ty, data, t == 0xd4, stack);
                 }
                 0xca => {
                     let v = f32::from_bits(self.be(4)? as u32) as f64;
@@ -840,6 +846,7 @@ fn decode_root_slow(
         seq_dec,
         dict,
         dict_dec,
+        ext_kinds,
         ..
     } = codec;
     let mut dec = Decoder {
@@ -853,6 +860,7 @@ fn decode_root_slow(
         seq_dec,
         dict,
         dict_dec,
+        ext_kinds,
         mode,
         slots,
         bundle: None,

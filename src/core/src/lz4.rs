@@ -35,6 +35,13 @@ fn read_uint_be(buf: &[u8], offset: usize, byte_len: usize) -> usize {
     value
 }
 
+/// A raw LZ4 block cannot expand by more than 255x (each length extension
+/// byte contributes at most 255 output bytes). Reject impossible headers
+/// before reserving the claimed output size.
+fn expansion_ok(s0: usize, s1: usize) -> bool {
+    s1 > 0 && (s0 as u64) <= (s1 as u64) * 255 + 16
+}
+
 /// Raw LZ4 block compression.
 pub fn compress_raw(src: &[u8], dst: &mut [u8]) -> R<usize> {
     if src.is_empty() {
@@ -90,6 +97,9 @@ pub fn parse_frame_header(frame: &[u8]) -> R<(usize, usize, usize)> {
     if s0 == 0 {
         return Err(E_HEADER);
     }
+    if !expansion_ok(s0, s1) {
+        return Err(E_LZ4);
+    }
     if frame.len() != header_size + s1 {
         return Err(E_LZ4);
     }
@@ -124,7 +134,10 @@ pub fn frame_decompressed_size(frame: &[u8]) -> R<usize> {
     if s0 == 0 {
         return Err(E_HEADER);
     }
-    let _ = n1;
+    let s1 = read_uint_be(frame, 2 + n0, n1);
+    if !expansion_ok(s0, s1) {
+        return Err(E_LZ4);
+    }
     Ok(s0)
 }
 

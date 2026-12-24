@@ -92,6 +92,7 @@
 use crate::decode::DecodeMode;
 use crate::encode::EncodeMode;
 use crate::error::*;
+use crate::frame;
 use crate::tape::Codec;
 
 static mut CODEC: Option<Codec> = None;
@@ -286,6 +287,16 @@ pub extern "C" fn js_shapes_over() -> u32 {
 #[no_mangle]
 pub extern "C" fn js_subtype() -> u32 {
     codec().subtype
+}
+
+#[no_mangle]
+pub extern "C" fn js_ext_set(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() || len != 256 {
+        return E_HEADER;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, 256) };
+    codec().ext_kinds.copy_from_slice(bytes);
+    0
 }
 
 #[no_mangle]
@@ -538,6 +549,82 @@ pub extern "C" fn js_block_next_raw() -> u32 {
     c.out_len = 0;
     match c.block_next_raw() {
         Ok(0) => 0,
+        Ok(_) => 1,
+        Err(e) => {
+            if e & 0x4000_0000 != 0 {
+                0x100 | (e & 0x00ff_ffff)
+            } else {
+                0x100 | e
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_frame_header(ptr: *const u8, len: usize, offset: usize, max_data: usize) -> u32 {
+    if ptr.is_null() && len > 0 {
+        return 0;
+    }
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    frame::header_status(bytes, offset, max_data)
+}
+
+#[no_mangle]
+pub extern "C" fn js_frame_reserve(len: usize) -> u32 {
+    let c = codec();
+    if c.frame_recv.try_reserve(len).is_err() {
+        return 0;
+    }
+    let ptr = unsafe { c.frame_recv.as_mut_ptr().add(c.frame_recv.len()) };
+    ptr as u32
+}
+
+#[no_mangle]
+pub extern "C" fn js_frame_commit(len: usize) -> u32 {
+    match codec().frame_commit(len) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_frame_next(max_data: usize) -> u32 {
+    let c = codec();
+    c.json.clear();
+    c.out_len = 0;
+    match c.frame_next(max_data) {
+        Ok(frame::FRAME_NEED_MORE) => 0,
+        Ok(frame::FRAME_TOO_LARGE) => 2,
+        Ok(_) => {
+            c.shapes.mark_over();
+            if c.shapes.over {
+                1 | FLAG_SHAPES_OVER
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            if e & 0x4000_0000 != 0 {
+                0x100 | (e & 0x00ff_ffff)
+            } else {
+                0x100 | e
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_frame_next_raw(max_data: usize) -> u32 {
+    let c = codec();
+    c.json.clear();
+    c.out_len = 0;
+    match c.frame_next_raw(max_data) {
+        Ok(frame::FRAME_NEED_MORE) => 0,
+        Ok(frame::FRAME_TOO_LARGE) => 2,
         Ok(_) => 1,
         Err(e) => {
             if e & 0x4000_0000 != 0 {
