@@ -2170,8 +2170,9 @@ async function runRandomWriteMix (Old, Candidate, context) {
     }
     const wire = Buffer.concat(chunks)
     const failureCount = failures.length
-    readBlockWire(Old, wire, accepted, `${scriptContext} reader=old`)
-    readBlockWire(Candidate, wire, accepted, `${scriptContext} reader=candidate`)
+    await readBlockWire(Old, wire, accepted, `${scriptContext} reader=old`)
+    if (failures.length > failureCount) return
+    await readBlockWire(Candidate, wire, accepted, `${scriptContext} reader=candidate`)
     if (failures.length > failureCount) return
   }
 }
