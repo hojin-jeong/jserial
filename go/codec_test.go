@@ -244,6 +244,29 @@ func TestUnsupportedGoValues(t *testing.T) {
 	}
 }
 
+func TestSharedBackingSlices(t *testing.T) {
+	c := newCodec(t)
+
+	shared := []any{float64(1), nil}
+	shared[1] = shared[:1]
+	assertValue(t, roundTrip(t, c, shared), []any{float64(1), []any{float64(1)}})
+
+	set := jserial.Set{float64(2), nil}
+	set[1] = set[:1]
+	assertValue(t, roundTrip(t, c, set), jserial.Set{float64(2), jserial.Set{float64(2)}})
+
+	cycleSlice := make([]any, 2)
+	cycleSlice[0] = cycleSlice[:1]
+	if _, err := c.Encode(cycleSlice); err == nil || !strings.Contains(err.Error(), "cyclic value") {
+		t.Fatalf("Encode(cyclic slice) error = %v, want cyclic value", err)
+	}
+	cycleSet := make(jserial.Set, 1)
+	cycleSet[0] = cycleSet
+	if _, err := c.Encode(cycleSet); err == nil || !strings.Contains(err.Error(), "cyclic value") {
+		t.Fatalf("Encode(cyclic Set) error = %v, want cyclic value", err)
+	}
+}
+
 func TestOutOfRangeTime(t *testing.T) {
 	c := newCodec(t)
 	far := time.Date(300000, 1, 1, 0, 0, 0, 0, time.UTC)
