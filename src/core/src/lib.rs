@@ -11,6 +11,7 @@ pub mod date;
 pub mod decode;
 pub mod encode;
 pub mod error;
+mod fast;
 pub mod json;
 pub mod lz4;
 pub mod shape;

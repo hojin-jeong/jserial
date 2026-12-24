@@ -42,7 +42,7 @@ enum Action {
     FinishMap(usize, Vec<String>),
 }
 
-fn resolve_slot(shapes: &mut ShapeCache, slot: &mut SlotKeys) -> R<u32> {
+pub(crate) fn resolve_slot(shapes: &mut ShapeCache, slot: &mut SlotKeys) -> R<u32> {
     if let Some(id) = slot.cached {
         if (id as usize) < shapes.shapes.len() {
             return Ok(id);
@@ -820,6 +820,135 @@ fn js_number_string(v: f64) -> String {
     s
 }
 
+/// Decode one root value from `start` with the general stack decoder,
+/// expecting `left` pending value nodes from the enclosing preorder stream.
+/// Returns the byte position after the value (and its bundled strings).
+fn decode_root_slow(
+    codec: &mut Codec,
+    mp: &[u8],
+    start: usize,
+    left: u64,
+    mode: DecodeMode,
+    slots: [Option<u32>; 64],
+) -> R<usize> {
+    let Codec {
+        w,
+        f,
+        s,
+        b,
+        shapes,
+        seq_dec,
+        dict,
+        dict_dec,
+        ..
+    } = codec;
+    let mut dec = Decoder {
+        b: mp,
+        p: start,
+        w,
+        f,
+        s,
+        bl: b,
+        shapes,
+        seq_dec,
+        dict,
+        dict_dec,
+        mode,
+        slots,
+        bundle: None,
+    };
+    let mut stack: Vec<Frame> = Vec::new();
+    if stack.try_reserve(16).is_err() {
+        return Err(E_ALLOC);
+    }
+    stack.push(Frame::Values(left));
+    loop {
+        let action = {
+            let top = match stack.last_mut() {
+                Some(f) => f,
+                None => break,
+            };
+            match top {
+                Frame::Values(v) => {
+                    if *v == 0 {
+                        Action::Pop
+                    } else {
+                        *v -= 1;
+                        Action::Value
+                    }
+                }
+                Frame::Map {
+                    at,
+                    pairs_left,
+                    keys,
+                    expecting_key,
+                } => {
+                    if *pairs_left == 0 && *expecting_key {
+                        Action::FinishMap(*at, std::mem::take(keys))
+                    } else if *expecting_key {
+                        Action::Key
+                    } else {
+                        *expecting_key = true;
+                        *pairs_left -= 1;
+                        Action::Value
+                    }
+                }
+            }
+        };
+        match action {
+            Action::Pop => {
+                stack.pop();
+            }
+            Action::Value => dec.parse_value(&mut stack)?,
+            Action::Key => {
+                let key = dec.parse_key_token()?;
+                match stack.last_mut() {
+                    Some(Frame::Map {
+                        keys,
+                        expecting_key,
+                        ..
+                    }) => {
+                        if keys.try_reserve(1).is_err() {
+                            return Err(E_ALLOC);
+                        }
+                        keys.push(key);
+                        *expecting_key = false;
+                    }
+                    _ => return Err(E_REC),
+                }
+            }
+            Action::FinishMap(at, keys) => {
+                stack.pop();
+                let shape_id = dec.shapes.intern_keys(&keys)?;
+                if shape_id as usize > MAX_PAYLOAD {
+                    return Err(E_TAPE);
+                }
+                let wv = word(OBJ, shape_id as usize);
+                match dec.w.get_mut(at) {
+                    Some(slot) => *slot = wv,
+                    None => return Err(E_TAPE),
+                }
+            }
+        }
+    }
+    if let Some(bundle) = dec.bundle.take() {
+        if dec.p > bundle.end {
+            return Err(E_EXT);
+        }
+        dec.p = bundle.end;
+    }
+    Ok(dec.p)
+}
+
+fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode) -> R<usize> {
+    match crate::fast::decode_root(codec, mp, start, mode)? {
+        crate::fast::FastOutcome::Done(p) => Ok(p),
+        crate::fast::FastOutcome::Fallback { p, left, slots } => {
+            decode_root_slow(codec, mp, p, left, mode, slots)
+        }
+    }
+}
+
 /// Decode one or more msgpack values from `mp` into codec tape lanes.
 /// `multi == false` requires the input to be fully consumed by one root value.
 pub fn decode_mp_into_tape(codec: &mut Codec, mp: &[u8], mode: DecodeMode, multi: bool) -> R<u32> {
@@ -836,96 +965,7 @@ pub fn decode_mp_into_tape(codec: &mut Codec, mp: &[u8], mode: DecodeMode, multi
             break;
         }
         let start_p = p;
-        let mut dec = Decoder {
-            b: mp,
-            p,
-            w: &mut codec.w,
-            f: &mut codec.f,
-            s: &mut codec.s,
-            bl: &mut codec.b,
-            shapes: &mut codec.shapes,
-            seq_dec: &mut codec.seq_dec,
-            dict: &mut codec.dict,
-            dict_dec: &mut codec.dict_dec,
-            mode,
-            slots: [None; 64],
-            bundle: None,
-        };
-        let mut stack: Vec<Frame> = Vec::with_capacity(16);
-        stack.push(Frame::Values(1));
-        loop {
-            let action = {
-                let top = match stack.last_mut() {
-                    Some(f) => f,
-                    None => break,
-                };
-                match top {
-                    Frame::Values(v) => {
-                        if *v == 0 {
-                            Action::Pop
-                        } else {
-                            *v -= 1;
-                            Action::Value
-                        }
-                    }
-                    Frame::Map {
-                        at,
-                        pairs_left,
-                        keys,
-                        expecting_key,
-                    } => {
-                        if *pairs_left == 0 && *expecting_key {
-                            Action::FinishMap(*at, std::mem::take(keys))
-                        } else if *expecting_key {
-                            Action::Key
-                        } else {
-                            *expecting_key = true;
-                            *pairs_left -= 1;
-                            Action::Value
-                        }
-                    }
-                }
-            };
-            match action {
-                Action::Pop => {
-                    stack.pop();
-                }
-                Action::Value => dec.parse_value(&mut stack)?,
-                Action::Key => {
-                    let key = dec.parse_key_token()?;
-                    match stack.last_mut() {
-                        Some(Frame::Map {
-                            keys,
-                            expecting_key,
-                            ..
-                        }) => {
-                            keys.push(key);
-                            *expecting_key = false;
-                        }
-                        _ => return Err(E_REC),
-                    }
-                }
-                Action::FinishMap(at, keys) => {
-                    stack.pop();
-                    let shape_id = dec.shapes.intern_keys(&keys)?;
-                    if shape_id as usize > MAX_PAYLOAD {
-                        return Err(E_TAPE);
-                    }
-                    let wv = word(OBJ, shape_id as usize);
-                    match dec.w.get_mut(at) {
-                        Some(slot) => *slot = wv,
-                        None => return Err(E_TAPE),
-                    }
-                }
-            }
-        }
-        if let Some(bundle) = dec.bundle.take() {
-            if dec.p > bundle.end {
-                return Err(E_EXT);
-            }
-            dec.p = bundle.end;
-        }
-        p = dec.p;
+        p = decode_root(codec, mp, p, mode)?;
         count += 1;
         if !multi {
             if p != mp.len() {
@@ -962,103 +1002,12 @@ pub fn decode_one_from_mp(
     } else {
         None
     };
-    let mut dec = Decoder {
-        b: mp,
-        p: start,
-        w: &mut codec.w,
-        f: &mut codec.f,
-        s: &mut codec.s,
-        bl: &mut codec.b,
-        shapes: &mut codec.shapes,
-        seq_dec: &mut codec.seq_dec,
-        dict: &mut codec.dict,
-        dict_dec: &mut codec.dict_dec,
-        mode,
-        slots: [None; 64],
-        bundle: None,
-    };
     let result = (|| -> R<usize> {
-        let mut stack: Vec<Frame> = Vec::with_capacity(16);
-        stack.push(Frame::Values(1));
-        loop {
-            let action = {
-                let top = match stack.last_mut() {
-                    Some(f) => f,
-                    None => break,
-                };
-                match top {
-                    Frame::Values(v) => {
-                        if *v == 0 {
-                            Action::Pop
-                        } else {
-                            *v -= 1;
-                            Action::Value
-                        }
-                    }
-                    Frame::Map {
-                        at,
-                        pairs_left,
-                        keys,
-                        expecting_key,
-                    } => {
-                        if *pairs_left == 0 && *expecting_key {
-                            Action::FinishMap(*at, std::mem::take(keys))
-                        } else if *expecting_key {
-                            Action::Key
-                        } else {
-                            *expecting_key = true;
-                            *pairs_left -= 1;
-                            Action::Value
-                        }
-                    }
-                }
-            };
-            match action {
-                Action::Pop => {
-                    stack.pop();
-                }
-                Action::Value => dec.parse_value(&mut stack)?,
-                Action::Key => {
-                    let key = dec.parse_key_token()?;
-                    match stack.last_mut() {
-                        Some(Frame::Map {
-                            keys,
-                            expecting_key,
-                            ..
-                        }) => {
-                            if keys.try_reserve(1).is_err() {
-                                return Err(E_ALLOC);
-                            }
-                            keys.push(key);
-                            *expecting_key = false;
-                        }
-                        _ => return Err(E_REC),
-                    }
-                }
-                Action::FinishMap(at, keys) => {
-                    stack.pop();
-                    let shape_id = dec.shapes.intern_keys(&keys)?;
-                    if shape_id as usize > MAX_PAYLOAD {
-                        return Err(E_TAPE);
-                    }
-                    let wv = word(OBJ, shape_id as usize);
-                    match dec.w.get_mut(at) {
-                        Some(slot) => *slot = wv,
-                        None => return Err(E_TAPE),
-                    }
-                }
-            }
-        }
-        if let Some(bundle) = dec.bundle.take() {
-            if dec.p > bundle.end {
-                return Err(E_EXT);
-            }
-            dec.p = bundle.end;
-        }
-        if dec.p <= start {
+        let p = decode_root(codec, mp, start, mode)?;
+        if p <= start {
             return Err(E_EXT);
         }
-        Ok(dec.p)
+        Ok(p)
     })();
     if result.is_err() {
         if let Some(slots) = saved_seq {
