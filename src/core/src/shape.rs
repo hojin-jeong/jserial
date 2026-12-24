@@ -18,16 +18,55 @@ pub struct Shape {
     pub slot: u8,
 }
 
-#[derive(Default)]
 pub struct ShapeCache {
     pub shapes: Vec<Shape>,
     pub by_enc: HashMap<Vec<u8>, u32>,
     pub key_bytes: usize,
     pub epoch: u32,
     pub over: bool,
+    /// Recently interned/looked-up shape ids for cheap repeated record definitions.
+    recent: [u32; 4],
+}
+
+impl Default for ShapeCache {
+    fn default() -> Self {
+        Self {
+            shapes: Vec::new(),
+            by_enc: HashMap::new(),
+            key_bytes: 0,
+            epoch: 0,
+            over: false,
+            recent: [u32::MAX; 4],
+        }
+    }
 }
 
 impl ShapeCache {
+    #[inline]
+    pub fn lookup(&mut self, raw: &[u8]) -> Option<u32> {
+        for &id in &self.recent {
+            if id == u32::MAX {
+                continue;
+            }
+            if let Some(sh) = self.shapes.get(id as usize) {
+                if sh.enc.as_slice() == raw {
+                    return Some(id);
+                }
+            }
+        }
+        let id = self.by_enc.get(raw).copied()?;
+        self.remember(id);
+        Some(id)
+    }
+
+    #[inline]
+    fn remember(&mut self, id: u32) {
+        if self.recent[0] == id {
+            return;
+        }
+        self.recent.copy_within(0..3, 1);
+        self.recent[0] = id;
+    }
     pub fn intern_keys(&mut self, keys: &[String]) -> R<u32> {
         if keys.len() > 0x0fff_ffff {
             return Err(E_TAPE);
@@ -42,6 +81,7 @@ impl ShapeCache {
             put_str(&mut enc, k.as_bytes());
         }
         if let Some(&id) = self.by_enc.get(enc.as_slice()) {
+            self.remember(id);
             return Ok(id);
         }
         let id = self.shapes.len() as u32;
@@ -66,6 +106,7 @@ impl ShapeCache {
             epoch: 0,
             slot: 0,
         });
+        self.remember(id);
         Ok(id)
     }
 
@@ -86,5 +127,6 @@ impl ShapeCache {
         self.key_bytes = 0;
         self.epoch = 0;
         self.over = false;
+        self.recent = [u32::MAX; 4];
     }
 }

@@ -438,7 +438,7 @@ fn define_record_fast(
     };
     let raw = &b[header_start..q_end];
     let idx = (id_byte & 0x3f) as usize;
-    let (shape_id, parsed_keys) = match shapes.by_enc.get(raw).copied() {
+    let (shape_id, parsed_keys) = match shapes.lookup(raw) {
         Some(id) => (id, None),
         None => {
             let keys = match parse_key_strings(b, keys_start, n) {

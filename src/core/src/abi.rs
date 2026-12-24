@@ -169,6 +169,23 @@ fn finish(res: R<()>) -> u32 {
     }
 }
 
+#[inline]
+fn finish_sync(c: &mut Codec, res: R<()>) -> u32 {
+    let status = match res {
+        Ok(()) => {
+            c.shapes.mark_over();
+            if c.shapes.over {
+                FLAG_SHAPES_OVER
+            } else {
+                0
+            }
+        }
+        Err(e) => e,
+    };
+    sync_static(c);
+    status
+}
+
 /// Grow one tape lane (0=words, 1=f64, 2=utf8, 3=bytes), keeping `used`
 /// elements/bytes and reserving at least `cap`. Returns the lane pointer as a
 /// linear-memory byte offset, or 0 on allocation failure.
@@ -493,67 +510,63 @@ pub extern "C" fn js_block_feed(ptr: *const u8, len: usize) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn js_block_next() -> u32 {
-    let res = {
-        let c = codec();
-        c.json.clear();
-        c.out_len = 0;
-        if c.shapes.over {
-            c.clear_shapes();
-        }
-        match c.block_next() {
-            Ok(0) => 0,
-            Ok(_) => {
-                c.shapes.mark_over();
-                if c.shapes.over {
-                    1 | FLAG_SHAPES_OVER
-                } else {
-                    1
-                }
+    let c = codec();
+    c.json.clear();
+    c.out_len = 0;
+    if c.shapes.over {
+        c.clear_shapes();
+    }
+    let res = match c.block_next() {
+        Ok(0) => 0,
+        Ok(_) => {
+            c.shapes.mark_over();
+            if c.shapes.over {
+                1 | FLAG_SHAPES_OVER
+            } else {
+                1
             }
-            Err(e) => {
-                if e & 0x4000_0000 != 0 {
-                    0x100 | (e & 0x00ff_ffff)
-                } else {
-                    0x100 | e
-                }
+        }
+        Err(e) => {
+            if e & 0x4000_0000 != 0 {
+                0x100 | (e & 0x00ff_ffff)
+            } else {
+                0x100 | e
             }
         }
     };
-    sync_static(codec());
+    sync_static(c);
     res
 }
 
 #[no_mangle]
 pub extern "C" fn js_block_next_batch() -> u32 {
-    let res = {
-        let c = codec();
-        c.json.clear();
-        c.out_len = 0;
-        c.block_error = 0;
-        c.block_shapes.clear();
-        if c.shapes.over {
-            c.clear_shapes();
+    let c = codec();
+    c.json.clear();
+    c.out_len = 0;
+    c.block_error = 0;
+    c.block_shapes.clear();
+    if c.shapes.over {
+        c.clear_shapes();
+    }
+    let res = match c.block_next_batch() {
+        Ok(0) => 0,
+        Ok(n) => {
+            c.shapes.mark_over();
+            let mut res = n & 0x3fff_ffff;
+            if c.shapes.over {
+                res |= 0x4000_0000;
+            }
+            if c.block_error != 0 {
+                res |= 0x8000_0000;
+            }
+            res
         }
-        match c.block_next_batch() {
-            Ok(0) => 0,
-            Ok(n) => {
-                c.shapes.mark_over();
-                let mut res = n & 0x3fff_ffff;
-                if c.shapes.over {
-                    res |= 0x4000_0000;
-                }
-                if c.block_error != 0 {
-                    res |= 0x8000_0000;
-                }
-                res
-            }
-            Err(e) => {
-                c.block_error = e;
-                0x8000_0000
-            }
+        Err(e) => {
+            c.block_error = e;
+            0x8000_0000
         }
     };
-    sync_static(codec());
+    sync_static(c);
     res
 }
 
@@ -650,54 +663,50 @@ pub extern "C" fn js_frame_commit(len: usize) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn js_frame_next(max_data: usize) -> u32 {
-    let res = {
-        let c = codec();
-        c.json.clear();
-        c.out_len = 0;
-        match c.frame_next(max_data) {
-            Ok(frame::FRAME_NEED_MORE) => 0,
-            Ok(frame::FRAME_TOO_LARGE) => 2,
-            Ok(_) => {
-                c.shapes.mark_over();
-                if c.shapes.over {
-                    1 | FLAG_SHAPES_OVER
-                } else {
-                    1
-                }
+    let c = codec();
+    c.json.clear();
+    c.out_len = 0;
+    let res = match c.frame_next(max_data) {
+        Ok(frame::FRAME_NEED_MORE) => 0,
+        Ok(frame::FRAME_TOO_LARGE) => 2,
+        Ok(_) => {
+            c.shapes.mark_over();
+            if c.shapes.over {
+                1 | FLAG_SHAPES_OVER
+            } else {
+                1
             }
-            Err(e) => {
-                if e & 0x4000_0000 != 0 {
-                    0x100 | (e & 0x00ff_ffff)
-                } else {
-                    0x100 | e
-                }
+        }
+        Err(e) => {
+            if e & 0x4000_0000 != 0 {
+                0x100 | (e & 0x00ff_ffff)
+            } else {
+                0x100 | e
             }
         }
     };
-    sync_static(codec());
+    sync_static(c);
     res
 }
 
 #[no_mangle]
 pub extern "C" fn js_frame_next_raw(max_data: usize) -> u32 {
-    let res = {
-        let c = codec();
-        c.json.clear();
-        c.out_len = 0;
-        match c.frame_next_raw(max_data) {
-            Ok(frame::FRAME_NEED_MORE) => 0,
-            Ok(frame::FRAME_TOO_LARGE) => 2,
-            Ok(_) => 1,
-            Err(e) => {
-                if e & 0x4000_0000 != 0 {
-                    0x100 | (e & 0x00ff_ffff)
-                } else {
-                    0x100 | e
-                }
+    let c = codec();
+    c.json.clear();
+    c.out_len = 0;
+    let res = match c.frame_next_raw(max_data) {
+        Ok(frame::FRAME_NEED_MORE) => 0,
+        Ok(frame::FRAME_TOO_LARGE) => 2,
+        Ok(_) => 1,
+        Err(e) => {
+            if e & 0x4000_0000 != 0 {
+                0x100 | (e & 0x00ff_ffff)
+            } else {
+                0x100 | e
             }
         }
     };
-    sync_static(codec());
+    sync_static(c);
     res
 }
 
@@ -711,9 +720,8 @@ pub extern "C" fn js_decode(ptr: *const u8, len: usize) -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    let status = finish(c.decode_frame(frame, DecodeMode::Normal));
-    sync_static(codec());
-    status
+    let res = c.decode_frame(frame, DecodeMode::Normal);
+    finish_sync(c, res)
 }
 
 #[no_mangle]
@@ -726,9 +734,8 @@ pub extern "C" fn js_decode_with_dict(ptr: *const u8, len: usize) -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    let status = finish(c.decode_frame(frame, DecodeMode::Dict));
-    sync_static(codec());
-    status
+    let res = c.decode_frame(frame, DecodeMode::Dict);
+    finish_sync(c, res)
 }
 
 #[no_mangle]
