@@ -1049,6 +1049,93 @@ async function testFrameStreamCost () {
   }
 }
 
+// ---- core review regression fixes ----
+
+async function testBlockDecodeErrors () {
+  const cases = [
+    ['prefix', Buffer.from([2, 0, 0, 0, 3, 0, 0, 0, 32, 1, 0xdb]), 1],
+    ['zero', makeRawBlock(Buffer.from('d47240', 'hex')), null],
+  ]
+  for (const [name, wire, prefix] of cases) {
+    const context = `block-decode-error-${name}`
+    const transport = new PassThrough({ highWaterMark: 1 << 20 })
+    const errors = []
+    transport.on('error', (err) => {
+      errors.push(err)
+      noteTrap(context, err)
+    })
+    const stream = Json.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+    try {
+      const first = prefix !== null ? withTimeout(stream.read(), READ_TIMEOUT_MS, `${context} first`) : null
+      transport.write(wire)
+      await new Promise((resolve) => setImmediate(resolve))
+      if (first) {
+        const got = await first
+        check(`${context} prefix`, got === prefix, `got ${valueText(got)}`)
+      }
+      check(`${context} error event`, errors.length === 1 && errors[0] instanceof Error,
+        `got ${errors.length} errors: ${errors.map((err) => err.message).join(', ')}`)
+      await withTimeout(stream.write({ good: 1 }), READ_TIMEOUT_MS, `${context} write`)
+      await withTimeout(stream.flush(), READ_TIMEOUT_MS, `${context} flush`)
+      const later = await withTimeout(stream.read(), READ_TIMEOUT_MS, `${context} later`)
+      check(`${context} later block`, isDeepStrictEqual(later, { good: 1 }), `got ${valueText(later)}`)
+      check(`${context} error count`, errors.length === 1, `got ${errors.length} events`)
+    } catch (err) {
+      if (!noteTrap(context, err)) fail(context, err)
+    } finally {
+      try { stream.destroy() } catch {}
+      try { transport.destroy() } catch {}
+    }
+  }
+}
+
+async function testBlockShapeRollback () {
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  trackedInstances.length = 0
+  trackingInstances = true
+  let writer
+  try {
+    writer = Json.createBlockFrameStream(sink, { flushInterval: 0 })
+  } finally {
+    trackingInstances = false
+  }
+  const core = trackedInstances[0]
+  try {
+    await writer.write({ keep: 1 })
+    let rejected = 0
+    for (let i = 0; i < 2000; i++) {
+      try {
+        await writer.write({ ['id' + i]: Symbol() })
+      } catch {
+        rejected++
+      }
+    }
+    check('shape-rollback rejected', rejected === 2000, `rejected ${rejected}/2000`)
+    await writer.write(5)
+    await writer.flush()
+    const entries = core && core.shapeRoot && core.shapeRoot.m ? core.shapeRoot.m.size : 0
+    check('shape-rollback trie', entries <= 1, `shapeRoot.m.size=${entries}`)
+    const { values } = await readBlockWire(chunks, 2, 'shape-rollback-read')
+    check('shape-rollback values', values.length === 2 &&
+      isDeepStrictEqual(values[0], { keep: 1 }) && values[1] === 5,
+      `got ${values.map(valueText).join(', ')}`)
+  } catch (err) {
+    if (!noteTrap('shape-rollback', err)) fail('shape-rollback', err)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+    trackingInstances = false
+    trackedInstances.length = 0
+  }
+}
+
 async function runSections (sections) {
   for (const [label, fn] of sections) {
     try {
@@ -1070,6 +1157,8 @@ async function main () {
       ['corrupt-frame-stream', testCorruptFrameStream],
       ['frame-stream-resync', testFrameStreamResync],
       ['frame-stream-cost', testFrameStreamCost],
+      ['block-decode-errors', testBlockDecodeErrors],
+      ['block-shape-rollback', testBlockShapeRollback],
     ])
     process.stdout.write(JSON.stringify({ checks, failures }) + '\n')
     return

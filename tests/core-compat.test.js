@@ -2194,6 +2194,163 @@ async function testBlockFrameStreamRejectedWrite (Old, Candidate) {
   }
 }
 
+// ---- core review regression fixes ----
+
+function testReviewViewShapeGrowth (Old, Candidate) {
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `review=view-shape-growth version=${label}`
+    const writer = new Lib()
+    const reader = new Lib()
+    try {
+      const bigKey = 'k'.repeat(50000)
+      const frame = writer.serialize([Buffer.from('abc'), { [bigKey]: 1 }])
+      if (frame instanceof Error) {
+        check(context, false, frame)
+        continue
+      }
+      const got = reader.deserialize(frame)
+      if (got instanceof Error) {
+        check(context, false, got)
+        continue
+      }
+      check(`${context} buffer`, Buffer.isBuffer(got[0]) && got[0].length === 3 && got[0].toString() === 'abc',
+        `got ${got[0] && got[0].length}`)
+      check(`${context} key`, !!got[1] && got[1][bigKey] === 1, 'missing large key')
+      check(`${context} backing`, got[0].buffer.byteLength > 256 * 1024, `backing ${got[0].buffer.byteLength}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { writer.destroy && writer.destroy() } catch {}
+      try { reader.destroy && reader.destroy() } catch {}
+    }
+  }
+}
+
+async function runReviewBlockNested (Lib, mode, context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  const nestedPromises = []
+  try {
+    await stream.write('before')
+    await stream.write({
+      get x () {
+        try {
+          let promise
+          if (mode === 'flush') promise = stream.flush()
+          else if (mode === 'writeV') promise = stream.writeV(['inner'])
+          else promise = stream.write('inner')
+          promise.catch((err) => errors.push(err))
+          nestedPromises.push(promise)
+        } catch (err) {
+          errors.push(err)
+        }
+        return 5
+      }
+    })
+    for (const promise of nestedPromises) {
+      try { await promise } catch {}
+    }
+    await stream.write('after')
+    await stream.flush()
+    const count = mode === 'flush' ? 3 : 4
+    const values = []
+    for (let i = 0; i < count; i++) {
+      values.push(await withTimeout(stream.read(), 2000, `${context} read[${i}]`))
+    }
+    return { values, errors }
+  } catch (err) {
+    fail(context, err)
+    return null
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+async function testReviewBlockStreamIsolation (Old, Candidate) {
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `review=block-view-outbound version=${label}`
+    const transport = new PassThrough({ highWaterMark: 1 << 20 })
+    const stream = Lib.createBlockFrameStream(transport, {
+      blockSize: 1 << 20,
+      flushInterval: 0,
+      packrOptions: { copyBuffers: false }
+    })
+    try {
+      await stream.write(Buffer.from('Hello'))
+      await stream.flush()
+      const kept = await withTimeout(stream.read(), 2000, `${context} kept`)
+      await stream.write(Buffer.from('World'))
+      await stream.write(Buffer.alloc(200000, 0x41))
+      check(`${context} bytes`, Buffer.isBuffer(kept) && kept.length === 5 && kept.toString() === 'Hello',
+        `got length ${kept && kept.length} text ${Buffer.isBuffer(kept) ? kept.toString().slice(0, 16) : ''}`)
+      check(`${context} backing`, kept && kept.buffer.byteLength > 256 * 1024, `backing ${kept && kept.buffer.byteLength}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { stream.destroy() } catch {}
+      try { transport.destroy() } catch {}
+    }
+  }
+
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `review=block-nested-flush version=${label}`
+    const result = await runReviewBlockNested(Lib, 'flush', context)
+    if (!result) continue
+    const issue = compareValues(result.values, ['before', { x: 5 }, 'after'])
+    check(`${context} values`, !issue, issue || '')
+    check(`${context} errors`, result.errors.length === 0, `got ${result.errors.length} errors`)
+  }
+
+  for (const mode of ['writeV', 'write']) {
+    const context = `review=block-nested-${mode} version=candidate`
+    const result = await runReviewBlockNested(Candidate, mode, context)
+    if (!result) continue
+    check(`${context} length`, result.values.length === 4, `got ${result.values.length}`)
+    if (result.values.length === 4) {
+      const middle = result.values.slice(1, 3)
+      const ordered = compareValues(middle, [{ x: 5 }, 'inner']) === null ||
+        compareValues(middle, ['inner', { x: 5 }]) === null
+      check(`${context} values`, result.values[0] === 'before' && result.values[3] === 'after' && ordered,
+        `got ${JSON.stringify(result.values)}`)
+    }
+    check(`${context} errors`, result.errors.length === 0, `got ${result.errors.length} errors`)
+  }
+}
+
+async function testReviewFrameErrorValue (Old, Candidate) {
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `review=frame-error-value version=${label}`
+    const serializer = new Lib()
+    const transport = new PassThrough({ highWaterMark: 1 << 20 })
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const stream = Lib.createFrameStream(serializer, transport)
+    try {
+      const pending = stream.read()
+      await stream.write(new Error('oops'))
+      transport.end()
+      const got = await withTimeout(pending, 2000, context)
+      check(`${context} value`, got === null, `got ${got instanceof Error ? `Error(${got.message})` : valueText(got)}`)
+      check(`${context} error`, errors.length === 1 && errors[0] instanceof Error && errors[0].message === 'oops',
+        `got ${errors.length} errors: ${errors.map((err) => err.message).join(', ')}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { serializer.destroy && serializer.destroy() } catch {}
+      try { transport.destroy() } catch {}
+    }
+  }
+}
+
+async function testReviewCoreFixes (Old, Candidate) {
+  testReviewViewShapeGrowth(Old, Candidate)
+  await testReviewBlockStreamIsolation(Old, Candidate)
+  await testReviewFrameErrorValue(Old, Candidate)
+}
+
 async function main () {
   if (!process.env.JSERIAL_OLD) {
     console.error('FAIL JSERIAL_OLD must point to the 0.2.8 lib/jserial.js')
@@ -2227,6 +2384,7 @@ async function main () {
   testNativeAccelerationStates()
   await testBlockFrameStreamEdgeCases(Old, Candidate)
   await testBlockFrameStreamRejectedWrite(Old, Candidate)
+  await testReviewCoreFixes(Old, Candidate)
   if (failures.length > 0) {
     console.error(`FAIL ${failures.length} check(s) failed:`)
     for (const failure of failures) console.error(`- ${failure}`)
