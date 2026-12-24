@@ -748,16 +748,16 @@ async function testCorruptBlockStreams () {
     const corruptFirst = Buffer.from(blocks[0])
     corruptFirst.fill(0xff, 8)
     const corruptFirstLabel = 'corrupt-block-dependent-first'
-    const afterCorruptFirst = await readBlockWire([corruptFirst, blocks[1], blocks[2]], 1, corruptFirstLabel)
-    check(`${corruptFirstLabel} value`, afterCorruptFirst.values.length === 1 &&
-      isDeepStrictEqual(afterCorruptFirst.values[0], 64),
+    const afterCorruptFirst = await readBlockWire([corruptFirst, blocks[1], blocks[2]], 5, corruptFirstLabel)
+    check(`${corruptFirstLabel} value`, afterCorruptFirst.values.length === 5 &&
+      isDeepStrictEqual(afterCorruptFirst.values, [64, value2.id, value2.text, value2.bytes, value3]),
       `got ${afterCorruptFirst.values.map(valueText).join(', ')}; input=${inputHex(corruptFirst)}`)
     recover(serializer, corruptFirstLabel, goodFrame, inputHex(corruptFirst))
 
     const dependentOnlyLabel = 'corrupt-block-dependent-without-definition'
-    const dependentOnly = await readBlockWire([blocks[1], blocks[0]], 1, dependentOnlyLabel)
-    check(`${dependentOnlyLabel} value`, dependentOnly.values.length === 1 &&
-      isDeepStrictEqual(dependentOnly.values[0], 64),
+    const dependentOnly = await readBlockWire([blocks[1], blocks[0]], 5, dependentOnlyLabel)
+    check(`${dependentOnlyLabel} value`, dependentOnly.values.length === 5 &&
+      isDeepStrictEqual(dependentOnly.values, [64, value2.id, value2.text, value2.bytes, value1]),
       `got ${dependentOnly.values.map(valueText).join(', ')}`)
     recover(serializer, dependentOnlyLabel, goodFrame, inputHex(blocks[1]))
 
