@@ -214,6 +214,8 @@ pub struct Codec {
     /// Incoming BlockFrameStream bytes.
     pub recv: Vec<u8>,
     pub recv_pos: usize,
+    /// Incoming FrameStream bytes.
+    pub frame_recv: Vec<u8>,
 
     // Last unsupported subtype (JS-only type) for JSON-text errors
     pub subtype: u32,
@@ -247,6 +249,7 @@ impl Default for Codec {
             block_shapes: Vec::new(),
             recv: Vec::new(),
             recv_pos: 0,
+            frame_recv: Vec::new(),
             subtype: 0,
         }
     }
