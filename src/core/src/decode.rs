@@ -69,6 +69,7 @@ struct Decoder<'a> {
     seq_dec: &'a mut SeqDec,
     dict: &'a mut DictState,
     dict_dec: &'a mut DictDecFrame,
+    ext_kinds: &'a [u8; 256],
     mode: DecodeMode,
     slots: [Option<u32>; 64],
     bundle: Option<Bundle>,
@@ -265,8 +266,12 @@ impl<'a> Decoder<'a> {
     /// Resolve a `c1` reference to a byte range in the input.
     fn read_bundle_ref(&mut self) -> R<(usize, usize, usize)> {
         let n = self.read_ref_count()?;
+        let raw_units = n.unsigned_abs();
+        if raw_units > MAX_PAYLOAD as u64 {
+            return Err(E_TAPE);
+        }
+        let units = usize::try_from(raw_units).map_err(|_| E_TAPE)?;
         let bundle = self.bundle.as_mut().ok_or(E_EXT)?;
-        let units = n.unsigned_abs() as usize;
         if n == 0 {
             return Ok((bundle.nl_start, bundle.nl_start, 0));
         }
@@ -280,6 +285,9 @@ impl<'a> Decoder<'a> {
         }
         let rel = crate::util::str_end(&self.b[start..end], pos - start, units).ok_or(E_EXT)?;
         let e = start + rel;
+        if crate::util::sanitize_utf8(&self.b[pos..e]).1 != units {
+            return Err(E_EXT);
+        }
         if n > 0 {
             bundle.lat_pos = e;
         } else {
@@ -291,15 +299,10 @@ impl<'a> Decoder<'a> {
     fn read_string_value(&mut self, t: u8) -> R<()> {
         if t == 0xc1 {
             let (s, e, units) = self.read_bundle_ref()?;
-            if units > MAX_PAYLOAD {
-                return Err(E_TAPE);
-            }
             let raw = self.b.get(s..e).ok_or(E_EXT)?.to_vec();
-            let (cow, u2) = crate::util::sanitize_utf8(&raw);
-            // The reference length is authoritative; valid bundles match it.
-            let u = if cow.len() == raw.len() { units } else { u2 };
+            let (cow, _) = crate::util::sanitize_utf8(&raw);
             self.append_s(&cow)?;
-            return self.push_word(word(STR, u));
+            return self.push_word(word(STR, units));
         }
         let len = self.string_len_by_token(t)?.ok_or(E_EXT)?;
         let raw = self.take(len)?;
@@ -361,6 +364,35 @@ impl<'a> Decoder<'a> {
         }
         match t {
             0..=0x3f => Ok((t as i64).to_string()),
+            0x40..=0x7f => {
+                let idx = (t & 0x3f) as usize;
+                let undefined = match self.mode {
+                    DecodeMode::Normal => self.slots.get(idx).and_then(|s| *s).is_none(),
+                    DecodeMode::Sequential => {
+                        idx >= 32 || self.seq_dec.slots[idx].is_none()
+                    }
+                    DecodeMode::Dict => {
+                        if idx < 32 {
+                            if self.dict_dec.shared_override.contains_key(&idx)
+                                || self.dict.shared.get(idx).is_some()
+                            {
+                                false
+                            } else if self.dict.loaded {
+                                true
+                            } else {
+                                return Err(E_NEED_SHARED);
+                            }
+                        } else {
+                            self.dict_dec.own[idx - 32].is_none()
+                        }
+                    }
+                };
+                if undefined {
+                    Ok((t as i64).to_string())
+                } else {
+                    Err(E_KEY)
+                }
+            }
             0xe0..=0xff => Ok((t as i8 as i64).to_string()),
             0xc0 => Ok("null".to_string()),
             0xc2 => Ok("false".to_string()),
@@ -502,7 +534,7 @@ impl<'a> Decoder<'a> {
                     return Err(E_REC);
                 }
                 let enc = self.shapes.shapes[shape_id as usize].enc.clone();
-                self.seq_dec.slots[idx] = Some(SlotKeys {
+                self.seq_dec.set_slot(idx, SlotKeys {
                     keys,
                     enc,
                     cached: Some(shape_id),
@@ -523,24 +555,36 @@ impl<'a> Decoder<'a> {
     fn reference_record(&mut self, token: u8, stack: &mut Vec<Frame>) -> R<()> {
         let idx = (token & 0x3f) as usize;
         let shape_id = match self.mode {
-            DecodeMode::Normal => *self.slots.get(idx).and_then(|s| s.as_ref()).ok_or(E_REC)?,
+            DecodeMode::Normal => match self.slots.get(idx).and_then(|s| *s) {
+                Some(id) => id,
+                None => return self.push_word(word(INT, token as usize)),
+            },
             DecodeMode::Sequential => {
                 if idx >= 32 {
-                    return Err(E_REC);
+                    return self.push_word(word(INT, token as usize));
                 }
-                let slot = self.seq_dec.slots[idx].as_mut().ok_or(E_REC)?;
+                let slot = match self.seq_dec.slots[idx].as_mut() {
+                    Some(slot) => slot,
+                    None => return self.push_word(word(INT, token as usize)),
+                };
                 resolve_slot(self.shapes, slot)?
             }
             DecodeMode::Dict => {
                 if idx < 32 {
                     if let Some(&id) = self.dict_dec.shared_override.get(&idx) {
                         id
-                    } else {
-                        let slot = self.dict.shared.get_mut(idx).ok_or(E_NEED_SHARED)?;
+                    } else if let Some(slot) = self.dict.shared.get_mut(idx) {
                         resolve_slot(self.shapes, slot)?
+                    } else if self.dict.loaded {
+                        return self.push_word(word(INT, token as usize));
+                    } else {
+                        return Err(E_NEED_SHARED);
                     }
                 } else {
-                    self.dict_dec.own[idx - 32].ok_or(E_REC)?
+                    match self.dict_dec.own[idx - 32] {
+                        Some(id) => id,
+                        None => return self.push_word(word(INT, token as usize)),
+                    }
                 }
             }
         };
@@ -559,7 +603,7 @@ impl<'a> Decoder<'a> {
         self.push_frame(stack, Frame::Values(1))
     }
 
-    fn handle_ext(&mut self, ty: u8, data: &'a [u8], stack: &mut Vec<Frame>) -> R<()> {
+    fn handle_ext(&mut self, ty: u8, data: &'a [u8], fixext1: bool, stack: &mut Vec<Frame>) -> R<()> {
         match ty {
             0x00 => self.push_word(UNDEF),
             0x42 => {
@@ -609,12 +653,17 @@ impl<'a> Decoder<'a> {
             }
             0x65 | 0x78 => self.ext_value(ty, stack),
             _ => {
-                // jserial write/read extensions are emitted as fixext1 with a
-                // zero filler byte followed by the packed value.
-                if data.len() == 1 && data[0] == 0 {
+                // write/read extensions are a fixext1 marker followed by the
+                // packed value; pack/unpack extensions carry raw bytes.
+                if fixext1 && self.ext_kinds[ty as usize] == 1 {
                     self.ext_value(ty, stack)
                 } else {
-                    Err(E_EXT)
+                    if data.len() > u32::MAX as usize {
+                        return Err(E_TAPE);
+                    }
+                    self.append_b(data)?;
+                    self.push_word(word(TYPED, 0x100 | ty as usize))?;
+                    self.push_word(data.len() as u32)
                 }
             }
         }
@@ -707,7 +756,7 @@ impl<'a> Decoder<'a> {
                     if ty == 0x72 {
                         return Err(E_EXT);
                     }
-                    return self.handle_ext(ty, data, stack);
+                    return self.handle_ext(ty, data, false, stack);
                 }
                 0xd4..=0xd8 => {
                     let len = match t {
@@ -729,7 +778,7 @@ impl<'a> Decoder<'a> {
                         continue;
                     }
                     let data = self.take(len)?;
-                    return self.handle_ext(ty, data, stack);
+                    return self.handle_ext(ty, data, t == 0xd4, stack);
                 }
                 0xca => {
                     let v = f32::from_bits(self.be(4)? as u32) as f64;
@@ -788,8 +837,8 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// JS Number.prototype.toString for map keys (best effort: exact for integers,
-/// short decimals and the special values; exponents follow JS style).
+/// JS Number.prototype.toString for map keys: shortest round-trip decimal
+/// digits (via serde_json/ryu) formatted with ECMAScript's fixed/exponent cutoffs.
 fn js_number_string(v: f64) -> String {
     if v.is_nan() {
         return "NaN".to_string();
@@ -803,21 +852,64 @@ fn js_number_string(v: f64) -> String {
     if v == 0.0 {
         return "0".to_string();
     }
-    if v.fract() == 0.0 && v.abs() < 1e21 {
-        if v >= 0.0 && v <= u64::MAX as f64 && (v as u64) as f64 == v {
-            return (v as u64).to_string();
-        }
-        if v >= i64::MIN as f64 && v <= i64::MAX as f64 && (v as i64) as f64 == v {
-            return (v as i64).to_string();
-        }
-    }
     let s = serde_json::to_string(&v).unwrap_or_else(|_| v.to_string());
-    if let Some(ep) = s.find('e') {
-        if !s[ep + 1..].starts_with('+') && !s[ep + 1..].starts_with('-') {
-            return format!("{}e+{}", &s[..ep], &s[ep + 1..]);
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.as_str()),
+    };
+    let (mant, exp10) = match body.find(['e', 'E']) {
+        Some(ep) => {
+            let e = body[ep + 1..].parse::<i32>().unwrap_or(0);
+            (&body[..ep], e)
+        }
+        None => (body, 0i32),
+    };
+    let point = mant.find('.').unwrap_or(mant.len()) as i32;
+    let mut digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let lead = digits.bytes().take_while(|b| *b == b'0').count();
+    if lead == digits.len() {
+        return "0".to_string();
+    }
+    digits.drain(..lead);
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    let k = digits.len() as i32;
+    let n = point - lead as i32 + exp10;
+    let sign = if neg { "-" } else { "" };
+    if n >= k && n <= 21 {
+        let mut out = String::with_capacity(sign.len() + n as usize);
+        out.push_str(sign);
+        out.push_str(&digits);
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+        out
+    } else if n > 0 && n <= 21 {
+        let cut = n as usize;
+        format!("{}{}.{}", sign, &digits[..cut], &digits[cut..])
+    } else if n > -6 && n <= 0 {
+        let mut out = String::with_capacity(sign.len() + 2 + (-n) as usize + digits.len());
+        out.push_str(sign);
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+        out
+    } else {
+        let exp = n - 1;
+        let mant = if k == 1 {
+            digits
+        } else {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        };
+        if exp >= 0 {
+            format!("{}{}e+{}", sign, mant, exp)
+        } else {
+            format!("{}{}e{}", sign, mant, exp)
         }
     }
-    s
 }
 
 /// Decode one root value from `start` with the general stack decoder,
@@ -840,6 +932,7 @@ fn decode_root_slow(
         seq_dec,
         dict,
         dict_dec,
+        ext_kinds,
         ..
     } = codec;
     let mut dec = Decoder {
@@ -853,6 +946,7 @@ fn decode_root_slow(
         seq_dec,
         dict,
         dict_dec,
+        ext_kinds,
         mode,
         slots,
         bundle: None,
@@ -997,11 +1091,6 @@ pub fn decode_one_from_mp(
     mode: DecodeMode,
 ) -> R<usize> {
     codec.clear_tape();
-    let saved_seq = if mode == DecodeMode::Sequential {
-        Some(codec.seq_dec.slots.clone())
-    } else {
-        None
-    };
     let result = (|| -> R<usize> {
         let p = decode_root(codec, mp, start, mode)?;
         if p <= start {
@@ -1010,11 +1099,83 @@ pub fn decode_one_from_mp(
         Ok(p)
     })();
     if result.is_err() {
-        if let Some(slots) = saved_seq {
-            codec.seq_dec.slots = slots;
+        if mode == DecodeMode::Sequential {
+            codec.seq_dec.rollback_undo();
         }
+    } else if mode == DecodeMode::Sequential {
+        codec.seq_dec.commit_undo();
     }
     result
+}
+
+/// Decode every remaining sequential value in a decompressed block into a
+/// single tape wrapped in a top-level ARR. Stops at a corrupt tail while
+/// keeping earlier complete values; truncates the failed value and restores
+/// sequential slots. Returns `(end_pos, value_count, tail_error)` with a
+/// non-zero tail error only when at least one value was decoded.
+pub fn decode_block_values(codec: &mut Codec, mp: &[u8], start: usize) -> R<(usize, u32, u32)> {
+    codec.clear_tape();
+    if codec.shapes.over {
+        codec.clear_shapes();
+    }
+    codec.seq_dec.commit_undo();
+    if let Some((p, count)) = crate::fast::decode_block_fast(codec, mp, start)? {
+        return Ok((p, count, 0));
+    }
+    codec.clear_tape();
+    let mut p = start;
+    let mut count = 0u32;
+    let mut tail_error = 0u32;
+    while p < mp.len() {
+        let wlen = codec.w.len();
+        let flen = codec.f.len();
+        let slen = codec.s.len();
+        let blen = codec.b.len();
+        let value_start = p;
+        match decode_root(codec, mp, p, DecodeMode::Sequential) {
+            Ok(np) => {
+                if np <= value_start {
+                    codec.seq_dec.rollback_undo();
+                    codec.w.truncate(wlen);
+                    codec.f.truncate(flen);
+                    codec.s.truncate(slen);
+                    codec.b.truncate(blen);
+                    tail_error = E_EXT;
+                    break;
+                }
+                codec.seq_dec.commit_undo();
+                p = np;
+                count += 1;
+                if count > 0x3fff_ffff {
+                    codec.seq_dec.rollback_undo();
+                    codec.w.truncate(wlen);
+                    codec.f.truncate(flen);
+                    codec.s.truncate(slen);
+                    codec.b.truncate(blen);
+                    return Err(E_TAPE);
+                }
+            }
+            Err(e) => {
+                codec.seq_dec.rollback_undo();
+                codec.w.truncate(wlen);
+                codec.f.truncate(flen);
+                codec.s.truncate(slen);
+                codec.b.truncate(blen);
+                tail_error = e;
+                break;
+            }
+        }
+    }
+    if count == 0 {
+        codec.clear_tape();
+        return Err(if tail_error != 0 { tail_error } else { E_EXT });
+    }
+    if codec.w.try_reserve(1).is_err() {
+        codec.clear_tape();
+        return Err(E_ALLOC);
+    }
+    codec.w.insert(0, word(ARR, count as usize));
+    Ok((p, count, tail_error))
 }
 
 fn decode_frame_inner(
@@ -1040,14 +1201,17 @@ fn decode_frame_inner(
             crate::error::E_LZ4
         }
     })?;
-    mp.clear();
-    if mp.try_reserve(s0).is_err() {
-        return Err(E_ALLOC);
+    // Keep the initialized high-water length: LZ4 overwrites every byte of
+    // `mp[..s0]`, so only bytes beyond the previous length need zeroing.
+    if mp.len() < s0 {
+        if mp.try_reserve(s0 - mp.len()).is_err() {
+            return Err(E_ALLOC);
+        }
+        mp.resize(s0, 0);
     }
-    mp.resize(s0, 0);
     let compressed = &frame[header_size..header_size + s1];
     let written =
-        lz4_flex::decompress_into(compressed, &mut mp[..s0]).map_err(|_| crate::error::E_LZ4)?;
+        crate::lz4::decompress_into_checked(compressed, &mut mp[..s0])?;
     if written != s0 {
         return Err(crate::error::E_LZ4);
     }

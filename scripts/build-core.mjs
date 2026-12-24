@@ -36,7 +36,9 @@ const rustflags = [
 function runBuild() {
   const targetDir = mkdtempSync(join(tmpdir(), 'jserial-core-build-'))
   try {
-    execFileSync('cargo', ['+' + TOOLCHAIN, 'build', '--locked', '--offline', '--release', '--target', 'wasm32-unknown-unknown'], {
+    // Cargo drops profile LTO when the crate also lists rlib, which the native
+    // Rust API uses. Build only the cdylib for WASM so LTO applies.
+    execFileSync('cargo', ['+' + TOOLCHAIN, 'rustc', '--locked', '--offline', '--release', '--target', 'wasm32-unknown-unknown', '--crate-type', 'cdylib'], {
       cwd: crateDir,
       stdio: ['ignore', 'inherit', 'inherit'],
       env: {

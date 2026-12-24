@@ -102,6 +102,24 @@ func New() (*Codec, error) {
 		return nil, errors.New("jserial: core allocation failed")
 	}
 	c.retPtr = uint32(ret)
+	extKinds := make([]byte, 256)
+	for i := range extKinds {
+		extKinds[i] = 1
+	}
+	ptr, err := c.writeInput(extKinds)
+	if err != nil {
+		_ = mod.Close(ctx)
+		return nil, err
+	}
+	status, err := c.call("js_ext_set", uint64(ptr), uint64(len(extKinds)))
+	if err != nil {
+		_ = mod.Close(ctx)
+		return nil, err
+	}
+	if uint32(status) != 0 {
+		_ = mod.Close(ctx)
+		return nil, fmt.Errorf("jserial: extension kinds failed: %d", status)
+	}
 	return c, nil
 }
 

@@ -1,6 +1,7 @@
 'use strict'
 
 const { spawnSync } = require('node:child_process')
+const { EventEmitter } = require('node:events')
 const Fs = require('node:fs')
 const Os = require('node:os')
 const Path = require('node:path')
@@ -747,16 +748,16 @@ async function testCorruptBlockStreams () {
     const corruptFirst = Buffer.from(blocks[0])
     corruptFirst.fill(0xff, 8)
     const corruptFirstLabel = 'corrupt-block-dependent-first'
-    const afterCorruptFirst = await readBlockWire([corruptFirst, blocks[1], blocks[2]], 1, corruptFirstLabel)
-    check(`${corruptFirstLabel} value`, afterCorruptFirst.values.length === 1 &&
-      isDeepStrictEqual(afterCorruptFirst.values[0], value3),
+    const afterCorruptFirst = await readBlockWire([corruptFirst, blocks[1], blocks[2]], 5, corruptFirstLabel)
+    check(`${corruptFirstLabel} value`, afterCorruptFirst.values.length === 5 &&
+      isDeepStrictEqual(afterCorruptFirst.values, [64, value2.id, value2.text, value2.bytes, value3]),
       `got ${afterCorruptFirst.values.map(valueText).join(', ')}; input=${inputHex(corruptFirst)}`)
     recover(serializer, corruptFirstLabel, goodFrame, inputHex(corruptFirst))
 
     const dependentOnlyLabel = 'corrupt-block-dependent-without-definition'
-    const dependentOnly = await readBlockWire([blocks[1], blocks[0]], 1, dependentOnlyLabel)
-    check(`${dependentOnlyLabel} value`, dependentOnly.values.length === 1 &&
-      isDeepStrictEqual(dependentOnly.values[0], value1),
+    const dependentOnly = await readBlockWire([blocks[1], blocks[0]], 5, dependentOnlyLabel)
+    check(`${dependentOnlyLabel} value`, dependentOnly.values.length === 5 &&
+      isDeepStrictEqual(dependentOnly.values, [64, value2.id, value2.text, value2.bytes, value1]),
       `got ${dependentOnly.values.map(valueText).join(', ')}`)
     recover(serializer, dependentOnlyLabel, goodFrame, inputHex(blocks[1]))
 
@@ -984,6 +985,67 @@ async function testFrameStreamResync () {
   }
 }
 
+const HUGE_ANNOUNCED_FRAME = Buffer.concat([
+  Buffer.from([4, 3, 128, 0, 0, 0, 129, 0, 0]),
+  Buffer.alloc(0x810000),
+])
+
+async function testHugeAnnouncedFrameRecovery () {
+  const optionCases = [
+    ['default', {}],
+    ['msgpackr-options', { options: { useRecords: false } }],
+  ]
+  for (const [optionName, options] of optionCases) {
+    const label = `frame-stream-huge-${optionName}`
+    const serializer = new Json(options)
+    try {
+      const source = new EventEmitter()
+      source.write = () => true
+      const errors = []
+      source.on('error', (err) => {
+        errors.push(err)
+        noteTrap(`${label} error`, err)
+      })
+      const reader = Json.createFrameStream(serializer, source)
+      const got = []
+      let stop = false
+      const pump = (async () => {
+        try {
+          while (!stop) {
+            const value = await reader.read()
+            if (stop) break
+            got.push(value)
+          }
+        } catch (err) {
+          noteTrap(`${label} pump`, err)
+        }
+      })()
+      source.emit('data', HUGE_ANNOUNCED_FRAME)
+      await new Promise(resolve => setImmediate(resolve))
+      for (let i = 1; i <= 3; i++) {
+        const frame = serializer.serialize({ i })
+        if (frame instanceof Error) throw frame
+        source.emit('data', Buffer.from(frame))
+        await new Promise(resolve => setImmediate(resolve))
+      }
+      for (let i = 0; i < 50 && got.length < 4; i++) {
+        await new Promise(resolve => setImmediate(resolve))
+      }
+      check(`${label} values`,
+        got.length === 4 && got[0] === null && isDeepStrictEqual(got.slice(1), [{ i: 1 }, { i: 2 }, { i: 3 }]),
+        `got ${valueText(got)}`)
+      check(`${label} errors`,
+        errors.length === 1 && errors[0] instanceof Error && errors[0].message === 'Decompression failed',
+        `errors=${errors.map(err => valueText(err)).join(' | ')}`)
+      stop = true
+      source.emit('end')
+      await withTimeout(pump, RESYNC_READ_TIMEOUT_MS, `${label} pump`)
+    } finally {
+      try { serializer.destroy() } catch {}
+    }
+  }
+}
+
 async function measureFrameCostRun (chunk, count, payload, label) {
   const serializer = new Json({ options: { copyBuffers: true } })
   const stream = new PassThrough({ highWaterMark: 1 << 24 })
@@ -1069,6 +1131,7 @@ async function main () {
       ['corrupt-block-streams', testCorruptBlockStreams],
       ['corrupt-frame-stream', testCorruptFrameStream],
       ['frame-stream-resync', testFrameStreamResync],
+      ['frame-stream-huge', testHugeAnnouncedFrameRecovery],
       ['frame-stream-cost', testFrameStreamCost],
     ])
     process.stdout.write(JSON.stringify({ checks, failures }) + '\n')

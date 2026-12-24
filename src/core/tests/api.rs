@@ -585,13 +585,18 @@ fn decode_errors_are_readable_and_named() {
         codec.decode(&frame_from_mp(&[0x92, 0x01])),
         Err(Error::UnexpectedEof)
     );
-    // Unknown extension with non-zero single-byte payload.
+    // Raw extension bytes are a custom class.
     assert_eq!(
-        codec.decode(&frame_from_mp(&[0xd4, 0x01, 0x05])),
-        Err(Error::Extension)
+        codec.decode(&frame_from_mp(&[0xc7, 0x02, 0x01, 0x05, 0x06])),
+        Err(Error::UnsupportedJsType(
+            "custom class (extension 0x01)".to_string()
+        ))
     );
-    // Bare record id without a definition.
-    assert_eq!(codec.decode(&frame_from_mp(&[0x40])), Err(Error::Record));
+    // Undefined record slot tokens decode as fixints 64..127.
+    assert_eq!(
+        codec.decode(&frame_from_mp(&[0x40])),
+        Ok(Value::Number(64.0))
+    );
     // Map with an array key.
     assert_eq!(
         codec.decode(&frame_from_mp(&[0x81, 0x91, 0x01, 0x02])),

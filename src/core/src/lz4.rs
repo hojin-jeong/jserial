@@ -35,6 +35,13 @@ fn read_uint_be(buf: &[u8], offset: usize, byte_len: usize) -> usize {
     value
 }
 
+/// A raw LZ4 block cannot expand by more than 255x (each length extension
+/// byte contributes at most 255 output bytes). Reject impossible headers
+/// before reserving the claimed output size.
+fn expansion_ok(s0: usize, s1: usize) -> bool {
+    s1 > 0 && (s0 as u64) <= (s1 as u64).saturating_mul(255).saturating_add(16)
+}
+
 /// Raw LZ4 block compression.
 pub fn compress_raw(src: &[u8], dst: &mut [u8]) -> R<usize> {
     if src.is_empty() {
@@ -43,12 +50,93 @@ pub fn compress_raw(src: &[u8], dst: &mut [u8]) -> R<usize> {
     lz4_flex::compress_into(src, dst).map_err(|_| E_LZ4)
 }
 
-/// Raw LZ4 block decompression.
-pub fn decompress_raw(src: &[u8], dst: &mut [u8]) -> R<usize> {
+#[inline]
+fn guard_needed(src_len: usize, dst_len: usize) -> bool {
+    (src_len as u128) * 255 + 19 + (dst_len as u128) > usize::MAX as u128
+}
+
+/// Validate enough LZ4 length arithmetic before calling upstream on targets where
+/// a hostile length extension could overflow `usize` inside lz4_flex (wasm32).
+fn validate_block(src: &[u8], out_len: usize) -> bool {
+    let mut ip = 0usize;
+    let mut op = 0usize;
+    while ip < src.len() {
+        let token = src[ip];
+        ip += 1;
+        let mut lit = (token >> 4) as u64;
+        if lit == 15 {
+            loop {
+                if ip >= src.len() {
+                    return false;
+                }
+                let b = src[ip];
+                ip += 1;
+                lit = match lit.checked_add(b as u64) {
+                    Some(v) if v <= usize::MAX as u64 => v,
+                    _ => return false,
+                };
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let lit = lit as usize;
+        if lit > src.len() - ip || lit > out_len - op {
+            return false;
+        }
+        ip += lit;
+        op += lit;
+        if ip >= src.len() {
+            return true;
+        }
+        if src.len() - ip < 2 {
+            return false;
+        }
+        let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
+        ip += 2;
+        if offset == 0 || offset > op {
+            return false;
+        }
+        let mut match_len = 4u64 + (token & 0xf) as u64;
+        if (token & 0xf) == 15 {
+            loop {
+                if ip >= src.len() {
+                    return false;
+                }
+                let b = src[ip];
+                ip += 1;
+                match_len = match match_len.checked_add(b as u64) {
+                    Some(v) if v <= usize::MAX as u64 => v,
+                    _ => return false,
+                };
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let match_len = match_len as usize;
+        if match_len > out_len - op {
+            return false;
+        }
+        op += match_len;
+    }
+    true
+}
+
+/// Raw LZ4 block decompression guarded against upstream usize overflow on wasm32.
+pub fn decompress_into_checked(src: &[u8], dst: &mut [u8]) -> R<usize> {
     if src.is_empty() {
         return Err(E_LZ4);
     }
+    if guard_needed(src.len(), dst.len()) && !validate_block(src, dst.len()) {
+        return Err(E_LZ4);
+    }
     lz4_flex::decompress_into(src, dst).map_err(|_| E_LZ4)
+}
+
+/// Raw LZ4 block decompression.
+pub fn decompress_raw(src: &[u8], dst: &mut [u8]) -> R<usize> {
+    decompress_into_checked(src, dst)
 }
 
 /// Compress `src` into `out` with a jserial header. Returns `(header_start, total_len)`
@@ -81,6 +169,9 @@ pub fn parse_frame_header(frame: &[u8]) -> R<(usize, usize, usize)> {
     }
     let n0 = frame[0] as usize;
     let n1 = frame[1] as usize;
+    if n0 > 4 || n1 > 4 {
+        return Err(E_HEADER);
+    }
     let header_size = 2 + n0 + n1;
     if frame.len() < header_size {
         return Err(E_HEADER);
@@ -90,7 +181,11 @@ pub fn parse_frame_header(frame: &[u8]) -> R<(usize, usize, usize)> {
     if s0 == 0 {
         return Err(E_HEADER);
     }
-    if frame.len() != header_size + s1 {
+    if !expansion_ok(s0, s1) {
+        return Err(E_LZ4);
+    }
+    let total = header_size.checked_add(s1).ok_or(E_LZ4)?;
+    if frame.len() != total {
         return Err(E_LZ4);
     }
     Ok((header_size, s0, s1))
@@ -103,7 +198,7 @@ pub fn decompress_frame(frame: &[u8], dst: &mut [u8]) -> R<usize> {
         return Err(E_LZ4);
     }
     let compressed = &frame[header_size..header_size + s1];
-    let written = lz4_flex::decompress_into(compressed, &mut dst[..s0]).map_err(|_| E_LZ4)?;
+    let written = decompress_into_checked(compressed, &mut dst[..s0])?;
     if written != s0 {
         return Err(E_LZ4);
     }
@@ -117,6 +212,9 @@ pub fn frame_decompressed_size(frame: &[u8]) -> R<usize> {
     }
     let n0 = frame[0] as usize;
     let n1 = frame[1] as usize;
+    if n0 > 4 || n1 > 4 {
+        return Err(E_HEADER);
+    }
     if frame.len() < 2 + n0 + n1 {
         return Err(E_HEADER);
     }
@@ -124,8 +222,29 @@ pub fn frame_decompressed_size(frame: &[u8]) -> R<usize> {
     if s0 == 0 {
         return Err(E_HEADER);
     }
-    let _ = n1;
+    let s1 = read_uint_be(frame, 2 + n0, n1);
+    if !expansion_ok(s0, s1) {
+        return Err(E_LZ4);
+    }
     Ok(s0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::DecodeMode;
+    use crate::tape::Codec;
+
+    #[test]
+    fn rejects_wide_and_overflowing_headers() {
+        let wide = [1u8, 8, 1, 255, 255, 255, 255, 255, 255, 255, 255];
+        assert!(parse_frame_header(&wide).is_err());
+        assert!(frame_decompressed_size(&wide).is_err());
+        assert!(Codec::default().decode_frame(&wide, DecodeMode::Normal).is_err());
+        let max_s1 = [1u8, 4, 1, 0xff, 0xff, 0xff, 0xff];
+        assert!(parse_frame_header(&max_s1).is_err());
+        assert!(frame_decompressed_size(&max_s1).is_ok());
+    }
 }
 
 // ─── C ABI: legacy raw LZ4 (used by `jserial/lz4`) ───────────────────────────

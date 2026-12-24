@@ -4,7 +4,7 @@
 //! decoded by the same msgpack/LZ4 code used by the WASM hosts, so there is no
 //! second codec implementation.
 
-use crate::decode::{decode_frame_to_tape, DecodeMode};
+use crate::decode::DecodeMode;
 use crate::encode::EncodeMode;
 use crate::error::{self, R};
 use crate::tape::{self, Codec as InnerCodec};
@@ -316,8 +316,14 @@ impl Default for Codec {
 
 impl Codec {
     pub fn new() -> Self {
+        let mut inner = InnerCodec::default();
+        // The native Rust API has no extension callbacks. Treat fixext1
+        // extension types as 0.2.8 write/read markers so JS-only custom classes
+        // report UnsupportedJsType instead of leaving a packed child as trailing
+        // data.
+        inner.ext_kinds = [1; 256];
         Codec {
-            inner: InnerCodec::default(),
+            inner,
             checked_shapes: Vec::new(),
         }
     }
@@ -337,7 +343,9 @@ impl Codec {
 
     /// Decode a jserial frame into a value.
     pub fn decode(&mut self, frame: &[u8]) -> Result<Value, Error> {
-        let res = decode_frame_to_tape(&mut self.inner, frame, DecodeMode::Normal)
+        let res = self
+            .inner
+            .decode_frame(frame, DecodeMode::Normal)
             .map_err(Error::from_code)
             .and_then(|()| tape_to_value(&self.inner));
         self.finish_shapes();
@@ -671,6 +679,8 @@ fn tape_to_value(codec: &InnerCodec) -> Result<Value, Error> {
                 bi = end;
                 if n == 1 {
                     Value::Bytes(bytes.to_vec())
+                } else if n >= 0x100 {
+                    return Err(Error::UnsupportedJsType(js_ext_name(n & 0xff)));
                 } else {
                     return Err(Error::UnsupportedJsType(typed_array_name(n)));
                 }

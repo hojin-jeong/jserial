@@ -82,6 +82,7 @@ pub struct SlotKeys {
     pub cached: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct SeqEnc {
     pub slots: Vec<Option<SlotKeys>>,
     pub by_enc: HashMap<Vec<u8>, usize>,
@@ -100,12 +101,33 @@ impl Default for SeqEnc {
 
 pub struct SeqDec {
     pub slots: Vec<Option<SlotKeys>>,
+    undo: Vec<(usize, Option<SlotKeys>)>,
 }
 
 impl Default for SeqDec {
     fn default() -> Self {
         Self {
             slots: (0..32).map(|_| None).collect(),
+            undo: Vec::new(),
+        }
+    }
+}
+
+impl SeqDec {
+    #[inline]
+    pub fn set_slot(&mut self, idx: usize, value: SlotKeys) {
+        let old = self.slots[idx].replace(value);
+        self.undo.push((idx, old));
+    }
+
+    #[inline]
+    pub fn commit_undo(&mut self) {
+        self.undo.clear();
+    }
+
+    pub fn rollback_undo(&mut self) {
+        while let Some((idx, old)) = self.undo.pop() {
+            self.slots[idx] = old;
         }
     }
 }
@@ -186,9 +208,20 @@ pub struct Codec {
     /// Decompressed block currently being decoded.
     pub block_mp: Vec<u8>,
     pub block_pos: usize,
+    /// Error from the tail of a partially decoded block (0 when clean).
+    pub block_error: u32,
+    /// Shapes referenced by the last batch-decoded block tape.
+    pub block_shapes: Vec<u32>,
     /// Incoming BlockFrameStream bytes.
     pub recv: Vec<u8>,
     pub recv_pos: usize,
+    /// Incoming FrameStream bytes.
+    pub frame_recv: Vec<u8>,
+    /// Read offset into `frame_recv` (frames consumed from the front).
+    pub frame_pos: usize,
+    /// Extension decoding kinds indexed by msgpack extension type:
+    /// 0 unknown, 1 write/read marker (fixext1 + child), 2 raw pack/unpack.
+    pub ext_kinds: [u8; 256],
 
     // Last unsupported subtype (JS-only type) for JSON-text errors
     pub subtype: u32,
@@ -218,14 +251,61 @@ impl Default for Codec {
             block: Vec::new(),
             block_mp: Vec::new(),
             block_pos: 0,
+            block_error: 0,
+            block_shapes: Vec::new(),
             recv: Vec::new(),
             recv_pos: 0,
+            frame_recv: Vec::new(),
+            frame_pos: 0,
+            ext_kinds: [0; 256],
             subtype: 0,
         }
     }
 }
 
+fn reset_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+    if v.capacity() > max_cap {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
 impl Codec {
+    /// Reset all codec state for a pooled WASM instance, keeping modest
+    /// capacities to avoid re-growing memory on the next stream.
+    pub fn reset(&mut self) {
+        const KEEP: usize = 4 * 1024 * 1024;
+        reset_vec(&mut self.w, KEEP / 4);
+        reset_vec(&mut self.f, KEEP / 8);
+        reset_vec(&mut self.s, KEEP);
+        reset_vec(&mut self.b, KEEP);
+        self.ascii = true;
+        self.shapes.clear();
+        reset_vec(&mut self.mp, KEEP);
+        reset_vec(&mut self.out, KEEP);
+        self.out_start = 0;
+        self.out_len = 0;
+        reset_vec(&mut self.json, KEEP);
+        reset_vec(&mut self.aux, KEEP);
+        self.seq_enc = SeqEnc::default();
+        self.seq_dec = SeqDec::default();
+        self.dict = DictState::default();
+        self.dict_enc = DictEncFrame::default();
+        self.dict_dec = DictDecFrame::default();
+        self.dict_changed = false;
+        reset_vec(&mut self.block, KEEP);
+        reset_vec(&mut self.block_mp, KEEP);
+        self.block_pos = 0;
+        self.block_error = 0;
+        self.block_shapes.clear();
+        reset_vec(&mut self.recv, KEEP);
+        self.recv_pos = 0;
+        reset_vec(&mut self.frame_recv, KEEP);
+        self.frame_pos = 0;
+        self.subtype = 0;
+    }
+
     pub fn clear_tape(&mut self) {
         self.w.clear();
         self.f.clear();

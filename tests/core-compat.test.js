@@ -2486,6 +2486,70 @@ async function testOneByteIntegerBlockStreams (Old, Candidate) {
   }
 }
 
+function testNumericMapKeysAndBundledLengths (Old, Candidate) {
+  const options = { options: { copyBuffers: true } }
+  const keys = [
+    1e-6, 1e-7, 1.5e-7, 0.1, 1 / 3, 1e20, 1e21, 1.5e21,
+    123456789012345680000, 1000000000000000100, 2 ** 53, 2 ** 53 + 2,
+    2 ** 63, 2 ** 64, -0, NaN, Infinity, -Infinity, 5e-324,
+    1.7976931348623157e308, 0.000001234, 100, -7, 2 ** 31, 4294967296.5,
+    64, 85, 100, 127,
+  ]
+  const directions = [
+    ['old->new', Old, Candidate],
+    ['new->old', Candidate, Old],
+    ['new->new', Candidate, Candidate],
+  ]
+  for (const key of keys) {
+    const value = new Map([[key, 1]])
+    const expected = runPair(new Old(options), new Old(options), value)
+    for (const [direction, WriterLib, ReaderLib] of directions) {
+      const context = `feature=numericMapKey key=${String(key)} direction=${direction}`
+      const actual = runPair(new WriterLib(options), new ReaderLib(options), value)
+      checks++
+      const issue = outcomeDiff(actual, expected)
+      if (issue) fail(context, issue)
+    }
+  }
+  const collision = new Map([[1e-6, 'num'], ['1e-6', 'str']])
+  const expectedCollision = runPair(new Old(options), new Old(options), collision)
+  for (const [direction, WriterLib, ReaderLib] of directions) {
+    const context = `feature=numericMapKey collision direction=${direction}`
+    const actual = runPair(new WriterLib(options), new ReaderLib(options), collision)
+    checks++
+    const issue = outcomeDiff(actual, expectedCollision)
+    if (issue) fail(context, issue)
+  }
+
+  const bundled = [
+    ['value', 'd6620000000ec1cf0000000100000001a0a161'],
+    ['key', 'd6620000000e81c1cf000000010000000100a0a161'],
+    ['key2', 'd6620000001081c1cf000000010000000100a0a161'],
+  ]
+  for (const [name, hex] of bundled) {
+    const frame = makeFrame(Buffer.from(hex, 'hex'))
+    for (const [readerName, Library] of [['old', Old], ['new', Candidate]]) {
+      const context = `feature=bundledStringLength case=${name} reader=${readerName}`
+      let rejected = false
+      let detail = ''
+      try {
+        const result = new Library().deserialize(frame)
+        if (result instanceof Error) {
+          rejected = true
+          detail = `${result.name}: ${result.message}`
+        } else {
+          detail = `decoded ${valueText(result)}`
+        }
+      } catch (err) {
+        rejected = err instanceof Error && err.name !== 'RuntimeError' &&
+          !/unreachable/i.test(String(err.message || err))
+        detail = `${err && err.name}: ${err && err.message}`
+      }
+      check(`${context} rejects`, rejected, detail)
+    }
+  }
+}
+
 async function main () {
   if (!process.env.JSERIAL_OLD) {
     console.error('FAIL JSERIAL_OLD must point to the 0.2.8 lib/jserial.js')
@@ -2522,6 +2586,7 @@ async function main () {
   testOneByteIntegerDeserialize(Old, Candidate)
   await testOneByteIntegerFrameStreams(Old, Candidate)
   await testOneByteIntegerBlockStreams(Old, Candidate)
+  testNumericMapKeysAndBundledLengths(Old, Candidate)
   if (failures.length > 0) {
     console.error(`FAIL ${failures.length} check(s) failed:`)
     for (const failure of failures) console.error(`- ${failure}`)

@@ -12,6 +12,7 @@ mod decode;
 mod encode;
 mod error;
 mod fast;
+mod frame;
 mod json;
 mod lz4;
 mod shape;
@@ -19,12 +20,17 @@ mod tape;
 mod util;
 mod value;
 
+#[cfg(test)]
+mod native_api;
+
 pub use value::{BigInt, Codec, Error, Value};
 
 use crate::decode::{decode_frame_to_tape, decode_one_from_mp, DecodeMode};
 use crate::encode::{encode_tape, EncodeMode};
 use crate::error::*;
-use crate::tape::{payload, Codec as InnerCodec, SlotKeys, ARR, STR, T_MASK};
+use crate::tape::{
+    payload, Codec as InnerCodec, SlotKeys, ARR, EXT, MAP, OBJ, SET, STR, TYPED, T_MASK,
+};
 use crate::util::{hdr, put_str, str_end};
 
 #[cfg(target_arch = "wasm32")]
@@ -78,7 +84,9 @@ impl InnerCodec {
 
     /// Decode a jserial frame into the tape lanes.
     pub fn decode_frame(&mut self, frame: &[u8], mode: DecodeMode) -> R<()> {
-        decode_frame_to_tape(self, frame, mode)
+        decode_frame_to_tape(self, frame, mode)?;
+        self.shapes.mark_over();
+        Ok(())
     }
 
     /// Encode a JSON text value directly into a jserial frame in `self.out`.
@@ -192,11 +200,31 @@ impl InnerCodec {
     /// Encode tape in sequential mode and append the msgpack bytes to the
     /// pending block buffer. Returns the pending byte count.
     pub fn seq_pack(&mut self, mode: EncodeMode) -> R<usize> {
-        encode_tape(self, mode)?;
-        if self.block.try_reserve(self.mp.len()).is_err() {
-            return Err(E_ALLOC);
+        let saved = if mode == EncodeMode::Sequential {
+            Some(self.seq_enc.clone())
+        } else {
+            None
+        };
+        let res = (|| {
+            encode_tape(self, mode)?;
+            if self.block.try_reserve(self.mp.len()).is_err() {
+                return Err(E_ALLOC);
+            }
+            self.block.extend_from_slice(&self.mp);
+            Ok(self.block.len())
+        })();
+        if res.is_err() {
+            if let Some(saved) = saved {
+                self.seq_enc = saved;
+            }
         }
-        self.block.extend_from_slice(&self.mp);
+        res
+    }
+
+    /// Encode a tape rooted at an ARR of sequential values, appending each
+    /// encoded message directly to the pending block buffer.
+    pub fn seq_pack_many(&mut self) -> R<usize> {
+        crate::encode::encode_tape_many(self)?;
         Ok(self.block.len())
     }
 
@@ -265,6 +293,75 @@ impl InnerCodec {
         }
     }
 
+    /// Decompress the next complete block from `recv` into `block_mp`.
+    /// Returns `false` when more input bytes are required.
+    fn load_block(&mut self) -> R<bool> {
+        if !self.block_mp.is_empty() {
+            self.block_mp.clear();
+            self.block_pos = 0;
+        }
+        loop {
+            let avail = self.recv.len().saturating_sub(self.recv_pos);
+            if avail < 8 {
+                self.compact_recv();
+                return Ok(false);
+            }
+            let p = self.recv_pos;
+            let dec_len = u32::from_le_bytes([
+                self.recv[p],
+                self.recv[p + 1],
+                self.recv[p + 2],
+                self.recv[p + 3],
+            ]) as usize;
+            let comp_len = u32::from_le_bytes([
+                self.recv[p + 4],
+                self.recv[p + 5],
+                self.recv[p + 6],
+                self.recv[p + 7],
+            ]) as usize;
+            const MAX_BLOCK: usize = 64 * 1024 * 1024;
+            if dec_len > MAX_BLOCK || comp_len > MAX_BLOCK {
+                self.recv_pos = p + 8;
+                self.compact_recv();
+                continue;
+            }
+            let total = match 8usize.checked_add(comp_len) {
+                Some(t) => t,
+                None => {
+                    self.recv_pos = p + 8;
+                    continue;
+                }
+            };
+            if avail < total {
+                self.compact_recv();
+                return Ok(false);
+            }
+            if dec_len == 0 {
+                self.recv_pos = p + total;
+                self.compact_recv();
+                continue;
+            }
+            if self.block_mp.try_reserve(dec_len).is_err() {
+                return Err(E_ALLOC);
+            }
+            self.block_mp.resize(dec_len, 0);
+            let compressed = &self.recv[p + 8..p + total];
+            let dec = crate::lz4::decompress_into_checked(compressed, &mut self.block_mp);
+            self.recv_pos = p + total;
+            self.compact_recv();
+            match dec {
+                Ok(written) if written == dec_len => {
+                    self.block_pos = 0;
+                    return Ok(true);
+                }
+                _ => {
+                    self.block_mp.clear();
+                    continue;
+                }
+            }
+        }
+    }
+
     /// Decode the next value from buffered BlockFrameStream data.
     /// Returns `BLOCK_VALUE` after decoding one value into the tape lanes,
     /// `BLOCK_NEED_MORE` when more bytes are required, or an error status.
@@ -287,71 +384,96 @@ impl InnerCodec {
                     }
                 }
             }
-            if !self.block_mp.is_empty() {
-                self.block_mp.clear();
-                self.block_pos = 0;
-            }
-            loop {
-                let avail = self.recv.len().saturating_sub(self.recv_pos);
-                if avail < 8 {
-                    self.compact_recv();
-                    return Ok(BLOCK_NEED_MORE);
-                }
-                let p = self.recv_pos;
-                let dec_len = u32::from_le_bytes([
-                    self.recv[p],
-                    self.recv[p + 1],
-                    self.recv[p + 2],
-                    self.recv[p + 3],
-                ]) as usize;
-                let comp_len = u32::from_le_bytes([
-                    self.recv[p + 4],
-                    self.recv[p + 5],
-                    self.recv[p + 6],
-                    self.recv[p + 7],
-                ]) as usize;
-                const MAX_BLOCK: usize = 64 * 1024 * 1024;
-                if dec_len > MAX_BLOCK || comp_len > MAX_BLOCK {
-                    self.recv_pos = p + 8;
-                    self.compact_recv();
-                    continue;
-                }
-                let total = match 8usize.checked_add(comp_len) {
-                    Some(t) => t,
-                    None => {
-                        self.recv_pos = p + 8;
-                        continue;
-                    }
-                };
-                if avail < total {
-                    self.compact_recv();
-                    return Ok(BLOCK_NEED_MORE);
-                }
-                if dec_len == 0 {
-                    self.recv_pos = p + total;
-                    self.compact_recv();
-                    continue;
-                }
-                if self.block_mp.try_reserve(dec_len).is_err() {
-                    return Err(E_ALLOC);
-                }
-                self.block_mp.resize(dec_len, 0);
-                let compressed = &self.recv[p + 8..p + total];
-                let dec = lz4_flex::decompress_into(compressed, &mut self.block_mp);
-                self.recv_pos = p + total;
-                self.compact_recv();
-                match dec {
-                    Ok(written) if written == dec_len => {
-                        self.block_pos = 0;
-                        break;
-                    }
-                    _ => {
-                        self.block_mp.clear();
-                        continue;
-                    }
-                }
+            if !self.load_block()? {
+                return Ok(BLOCK_NEED_MORE);
             }
         }
+    }
+
+    /// Decode all remaining values in the current block into one tape rooted
+    /// at an ARR wrapper. Returns the number of decoded values (0 when no
+    /// complete block is buffered). A corrupt tail is skipped after any
+    /// complete values, with its error recorded in `block_error`.
+    pub fn block_next_batch(&mut self) -> R<u32> {
+        loop {
+            if self.block_pos < self.block_mp.len() {
+                let start = self.block_pos;
+                let mp = std::mem::take(&mut self.block_mp);
+                let res = crate::decode::decode_block_values(self, &mp, start);
+                self.block_mp = mp;
+                match res {
+                    Ok((end, count, tail_error)) => {
+                        self.block_error = tail_error;
+                        if tail_error != 0 {
+                            self.block_mp.clear();
+                            self.block_pos = 0;
+                        } else {
+                            self.block_pos = end;
+                        }
+                        return Ok(count);
+                    }
+                    Err(e) => {
+                        self.block_error = e;
+                        self.block_mp.clear();
+                        self.block_pos = 0;
+                        return Err(e);
+                    }
+                }
+            }
+            if !self.load_block()? {
+                self.block_error = 0;
+                return Ok(0);
+            }
+        }
+    }
+
+    /// Collect the unique shape ids referenced by the current block tape.
+    pub fn collect_block_shapes(&mut self) -> R<u32> {
+        let InnerCodec {
+            w,
+            shapes,
+            block_shapes,
+            ..
+        } = self;
+        block_shapes.clear();
+        let nshapes = shapes.shapes.len();
+        let mut seen = Vec::new();
+        if seen.try_reserve(nshapes).is_err() {
+            return Err(E_ALLOC);
+        }
+        seen.resize(nshapes, false);
+        let mut i = 0usize;
+        let mut pending = 1usize;
+        while pending > 0 {
+            let wd = *w.get(i).ok_or(E_TAPE)?;
+            i += 1;
+            pending -= 1;
+            let n = payload(wd);
+            match wd & T_MASK {
+                ARR => pending = pending.checked_add(n).ok_or(E_TAPE)?,
+                OBJ => {
+                    let idx = n;
+                    if idx >= nshapes {
+                        return Err(E_TAPE);
+                    }
+                    let cnt = shapes.shapes[idx].keys.len();
+                    pending = pending.checked_add(cnt).ok_or(E_TAPE)?;
+                    if !seen[idx] {
+                        seen[idx] = true;
+                        block_shapes.push(idx as u32);
+                    }
+                }
+                SET => pending = pending.checked_add(n).ok_or(E_TAPE)?,
+                MAP => {
+                    let children = n.checked_mul(2).ok_or(E_TAPE)?;
+                    pending = pending.checked_add(children).ok_or(E_TAPE)?;
+                }
+                EXT => pending = pending.checked_add(1).ok_or(E_TAPE)?,
+                TYPED => i += 1,
+                _ => {}
+            }
+        }
+        Ok(block_shapes.len() as u32)
     }
 
     /// Read the next raw decompressed block into `self.out` for a host-side
@@ -402,7 +524,7 @@ impl InnerCodec {
             }
             self.ensure_out_len(dec_len)?;
             let compressed = &self.recv[p + 8..p + total];
-            let dec = lz4_flex::decompress_into(compressed, &mut self.out[..dec_len]);
+            let dec = crate::lz4::decompress_into_checked(compressed, &mut self.out[..dec_len]);
             self.recv_pos = p + total;
             self.compact_recv();
             match dec {
