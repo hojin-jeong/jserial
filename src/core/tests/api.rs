@@ -1,7 +1,7 @@
 use jserial::{BigInt, Codec, Error, Value};
 use serde::de::{Error as DeError, MapAccess, Visitor};
 use serde::ser::Error as SerError;
-use serde::ser::SerializeStruct;
+use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
@@ -130,6 +130,43 @@ fn invalid_date_is_preserved() {
 }
 
 #[test]
+fn date_encoding_requires_js_milliseconds() {
+    let mut codec = Codec::new();
+    for ms in [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        1.5,
+        -0.5,
+        8_640_000_000_000_001.0,
+        -8_640_000_000_000_001.0,
+    ] {
+        let err = codec.encode(&Value::Date(ms)).unwrap_err();
+        assert_eq!(err, Error::InvalidDate, "ms: {ms}");
+        assert!(err.to_string().contains("invalid date"), "{err}");
+    }
+    for ms in [
+        -8_640_000_000_000_000.0,
+        -1.0,
+        -0.0,
+        0.0,
+        1.0,
+        8_640_000_000_000_000.0,
+    ] {
+        let frame = codec.encode(&Value::Date(ms)).expect("valid date");
+        let decoded = codec.decode(&frame).expect("decode date");
+        match decoded {
+            Value::Date(v) => assert_eq!(v, ms),
+            other => panic!("expected date, got {other:?}"),
+        }
+    }
+    // The codec remains usable after an invalid date error.
+    let frame = codec
+        .encode(&Value::Date(123.0))
+        .expect("encode after error");
+    assert_eq!(codec.decode(&frame).unwrap(), Value::Date(123.0));
+}
+
+#[test]
 fn object_insertion_order_is_preserved() {
     let mut codec = Codec::new();
     let value = Value::Object(vec![
@@ -144,6 +181,96 @@ fn object_insertion_order_is_preserved() {
         }
         other => panic!("expected object, got {other:?}"),
     }
+}
+
+#[test]
+fn duplicate_object_keys_are_rejected() {
+    let mut codec = Codec::new();
+    let duplicate = Value::Object(vec![
+        ("x".to_string(), Value::Null),
+        ("x".to_string(), Value::Bool(true)),
+    ]);
+    assert_eq!(
+        codec.encode(&duplicate),
+        Err(Error::DuplicateKey("x".to_string()))
+    );
+    assert!(codec
+        .encode(&duplicate)
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate object key"));
+
+    let nested = Value::Array(vec![Value::Object(vec![(
+        "outer".to_string(),
+        Value::Object(vec![
+            ("k".to_string(), Value::Number(1.0)),
+            ("k".to_string(), Value::Number(2.0)),
+        ]),
+    )])]);
+    assert_eq!(
+        codec.encode(&nested),
+        Err(Error::DuplicateKey("k".to_string()))
+    );
+    assert_eq!(
+        codec.encode_from(&DuplicateSerdeNested),
+        Err(Error::DuplicateKey("dup".to_string()))
+    );
+
+    // After rejecting duplicates the codec still encodes ordinary data.
+    let valid = Value::Object(vec![
+        ("x".to_string(), Value::Null),
+        ("__proto__".to_string(), Value::Bool(true)),
+    ]);
+    assert_eq!(roundtrip(&mut codec, &valid), valid);
+
+    // Duplicate keys nested inside an otherwise repeated valid shape.
+    let repeated = Value::Array(vec![
+        Value::Object(vec![("ok".to_string(), Value::Number(1.0))]),
+        Value::Object(vec![
+            (
+                "outer".to_string(),
+                Value::Object(vec![
+                    ("a".to_string(), Value::Number(1.0)),
+                    ("b".to_string(), Value::Number(2.0)),
+                ]),
+            ),
+            ("extra".to_string(), Value::Null),
+        ]),
+        Value::Object(vec![
+            (
+                "outer".to_string(),
+                Value::Object(vec![
+                    ("a".to_string(), Value::Number(1.0)),
+                    ("b".to_string(), Value::Number(2.0)),
+                ]),
+            ),
+            ("extra".to_string(), Value::Bool(true)),
+        ]),
+    ]);
+    assert_eq!(roundtrip(&mut codec, &repeated), repeated);
+}
+
+#[test]
+fn decoded_duplicate_shape_does_not_poison_later_encodes() {
+    let mut codec = Codec::new();
+    // A wire map with duplicate keys interns a duplicate shape while decoding.
+    let frame = frame_from_mp(&[0x82, 0xa1, b'k', 0x01, 0xa1, b'k', 0x02]);
+    let decoded = codec.decode(&frame).expect("decode duplicate map");
+    assert_eq!(
+        decoded,
+        Value::Object(vec![
+            ("k".to_string(), Value::Number(1.0)),
+            ("k".to_string(), Value::Number(2.0)),
+        ])
+    );
+    // Re-encoding that value rejects the duplicate keys.
+    assert_eq!(
+        codec.encode(&decoded),
+        Err(Error::DuplicateKey("k".to_string()))
+    );
+    // An unrelated valid value still encodes after the duplicate shape.
+    let valid = Value::Object(vec![("x".to_string(), Value::Number(3.0))]);
+    assert_eq!(roundtrip(&mut codec, &valid), valid);
 }
 
 #[test]
@@ -388,6 +515,28 @@ impl fmt::Debug for FailingSerialize {
     }
 }
 
+struct DuplicateSerdeNested;
+
+impl Serialize for DuplicateSerdeNested {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut outer = serializer.serialize_map(Some(2))?;
+        outer.serialize_entry("ok", &1)?;
+        outer.serialize_entry("inner", &DuplicateMap)?;
+        outer.end()
+    }
+}
+
+struct DuplicateMap;
+
+impl Serialize for DuplicateMap {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("dup", &1)?;
+        map.serialize_entry("dup", &2)?;
+        map.end()
+    }
+}
+
 fn uint_bound(v: usize) -> usize {
     if v < 256 {
         1
@@ -547,6 +696,9 @@ fn every_error_variant_is_readable() {
         Error::NeedSharedStructures,
         Error::Dictionary,
         Error::UnsupportedJsType("RegExp".to_string()),
+        Error::NestedTooDeep,
+        Error::DuplicateKey("x".to_string()),
+        Error::InvalidDate,
         Error::OutOfMemory,
     ];
     for err in errors {
@@ -559,6 +711,90 @@ fn every_error_variant_is_readable() {
         let dyn_err: &dyn std::error::Error = &err;
         assert_eq!(dyn_err.to_string(), message);
     }
+}
+
+#[test]
+fn nesting_limit_is_safe_on_default_thread_stack() {
+    let mut deep_mp = vec![0x91u8; 1025];
+    deep_mp.push(0xc0);
+    let deep_frame = frame_from_mp(&deep_mp);
+
+    // An outer array whose first child is a complete value at the limit and
+    // whose second child exceeds it exercises dropping partially assembled
+    // frames.
+    let mut partial_mp = vec![0x92u8];
+    partial_mp.extend_from_slice(&[0x91u8; 1023]);
+    partial_mp.push(0xc0);
+    partial_mp.extend_from_slice(&[0x91u8; 1024]);
+    partial_mp.push(0xc0);
+    let partial_frame = frame_from_mp(&partial_mp);
+
+    // Nested msgpack maps become record objects on the tape; decoding the
+    // 1,025th object must fail before building deeper values.
+    let mut object_mp = Vec::new();
+    for _ in 0..1025 {
+        object_mp.extend_from_slice(&[0x81, 0xa1, b'k']);
+    }
+    object_mp.push(0xc0);
+    let deep_object_frame = frame_from_mp(&object_mp);
+
+    let worker = std::thread::Builder::new()
+        .name("nesting-limit".to_string())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            fn nested_arrays(depth: usize) -> Value {
+                let mut value = Value::Null;
+                for _ in 0..depth {
+                    value = Value::Array(vec![value]);
+                }
+                value
+            }
+            fn nested_mixed(depth: usize) -> Value {
+                let mut value = Value::Null;
+                for i in 0..depth {
+                    value = match i % 3 {
+                        0 => Value::Array(vec![value]),
+                        1 => Value::Set(vec![value]),
+                        _ => Value::Object(vec![("k".to_string(), value)]),
+                    };
+                }
+                value
+            }
+
+            let at_limit = nested_arrays(1024);
+            let too_deep = nested_arrays(1025);
+            let mixed_limit = nested_mixed(1024);
+            let mixed_too_deep = nested_mixed(1025);
+            let mut codec = Codec::new();
+            let frame = codec.encode(&at_limit).expect("encode at limit");
+            assert_eq!(codec.encode(&too_deep), Err(Error::NestedTooDeep));
+            let decoded = codec.decode(&frame).expect("decode at limit");
+            assert_eq!(decoded, at_limit);
+            let cloned = decoded.clone();
+            assert_eq!(cloned, decoded);
+            let debug_text = format!("{cloned:?}");
+            assert!(debug_text.starts_with("Array"), "{debug_text}");
+
+            let mixed_frame = codec.encode(&mixed_limit).expect("encode mixed limit");
+            assert_eq!(codec.decode(&mixed_frame).unwrap(), mixed_limit);
+            assert_eq!(codec.encode(&mixed_too_deep), Err(Error::NestedTooDeep));
+            assert_eq!(codec.decode(&deep_frame), Err(Error::NestedTooDeep));
+            assert_eq!(codec.decode(&partial_frame), Err(Error::NestedTooDeep));
+            assert_eq!(codec.decode(&deep_object_frame), Err(Error::NestedTooDeep));
+            assert_eq!(
+                roundtrip(&mut codec, &Value::String("ok".to_string())),
+                Value::String("ok".to_string())
+            );
+
+            drop(decoded);
+            drop(cloned);
+            drop(at_limit);
+            drop(too_deep);
+            drop(mixed_limit);
+            drop(mixed_too_deep);
+        })
+        .expect("spawn worker");
+    worker.join().expect("nesting worker aborted");
 }
 
 #[test]

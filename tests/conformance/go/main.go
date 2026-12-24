@@ -107,6 +107,24 @@ func buildValue(raw any) (any, error) {
 			return nil, fmt.Errorf("string spec missing v")
 		}
 		return v, nil
+	case "utf16":
+		list, ok := spec["units"].([]any)
+		if !ok {
+			return nil, fmt.Errorf("utf16 spec missing units")
+		}
+		units := make([]uint16, len(list))
+		for i, item := range list {
+			text, err := scalarString(item)
+			if err != nil {
+				return nil, fmt.Errorf("utf16 unit[%d]: %w", i, err)
+			}
+			code, err := strconv.ParseUint(text, 10, 16)
+			if err != nil {
+				return nil, fmt.Errorf("invalid UTF-16 code unit %q", text)
+			}
+			units[i] = uint16(code)
+		}
+		return string(utf16.Decode(units)), nil
 	case "bigint":
 		text, err := scalarString(spec["v"])
 		if err != nil {

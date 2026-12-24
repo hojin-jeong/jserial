@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
-import { expectedDescription } from './neutral.mjs';
+import { compareObjectKeys, expectedDescription } from './neutral.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
@@ -16,9 +16,31 @@ const rustManifest = path.join(here, 'rust', 'Cargo.toml');
 
 const values = JSON.parse(fs.readFileSync(path.join(here, 'values.json'), 'utf8'));
 const caseNames = Object.keys(values);
-const expectedByCase = Object.fromEntries(
-  caseNames.map((name) => [name, expectedDescription(values[name])])
+const sources = ['Node', 'Bun', 'Chrome', 'Go', 'Rust'];
+const expectedBySource = Object.fromEntries(
+  sources.map((source) => [
+    source,
+    Object.fromEntries(
+      caseNames.map((name) => [
+        name,
+        expectedDescription(values[name], { sortObjectKeys: source === 'Go' }),
+      ])
+    ),
+  ])
 );
+
+function canonicalizeObjectOrder(description) {
+  if (!description || typeof description !== 'object') return description;
+  if (description.$ === 'array' || description.$ === 'set') {
+    return { $: description.$, v: description.v.map(canonicalizeObjectOrder) };
+  }
+  if (description.$ === 'object') {
+    const entries = description.v.map(([key, value]) => [key, canonicalizeObjectOrder(value)]);
+    entries.sort((a, b) => compareObjectKeys(a[0], b[0]));
+    return { $: 'object', v: entries };
+  }
+  return description;
+}
 
 function findInPath(names) {
   const dirs = (process.env.PATH || '').split(path.delimiter);
@@ -392,7 +414,6 @@ async function main() {
       return runBinaryRuntime(label, rustBinary, { mode: 'encode', values });
     };
 
-    const sources = ['Node', 'Bun', 'Chrome', 'Go', 'Rust'];
     const encoded = {};
     for (const source of sources) {
       const response = await runEncode(source);
@@ -434,9 +455,16 @@ async function main() {
         const mismatches = [];
         for (const name of caseNames) {
           const key = `${source}:${name}`;
-          const expected = expectedByCase[name];
+          const expected = expectedBySource[source][name];
           const actual = decoded[target].frames[key];
-          if (!isDeepStrictEqual(actual, expected)) {
+          const matches =
+            target === 'Go'
+              ? isDeepStrictEqual(
+                  canonicalizeObjectOrder(actual),
+                  canonicalizeObjectOrder(expected)
+                )
+              : isDeepStrictEqual(actual, expected);
+          if (!matches) {
             mismatches.push({ name, key, expected, actual });
           }
         }

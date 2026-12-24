@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::io::Read;
 
 use jserial::{BigInt, Codec, Value};
@@ -126,6 +125,21 @@ fn build_value(raw: &Json) -> Result<Value, String> {
                 .ok_or("string spec missing v")?
                 .to_string(),
         )),
+        "utf16" => {
+            let units = spec
+                .get("units")
+                .and_then(Json::as_array)
+                .ok_or("utf16 spec missing units")?;
+            let mut codes = Vec::with_capacity(units.len());
+            for unit in units {
+                let code = unit
+                    .as_u64()
+                    .filter(|code| *code <= 0xffff)
+                    .ok_or("invalid UTF-16 code unit")?;
+                codes.push(code as u16);
+            }
+            Ok(Value::String(String::from_utf16_lossy(&codes)))
+        }
         "bigint" => {
             let text = scalar_string(spec.get("v").ok_or("bigint spec missing v")?)?;
             let value =
@@ -185,22 +199,6 @@ fn build_value(raw: &Json) -> Result<Value, String> {
     }
 }
 
-fn utf16_cmp(a: &str, b: &str) -> Ordering {
-    let mut left = a.encode_utf16();
-    let mut right = b.encode_utf16();
-    loop {
-        match (left.next(), right.next()) {
-            (Some(x), Some(y)) => match x.cmp(&y) {
-                Ordering::Equal => {}
-                order => return order,
-            },
-            (Some(_), None) => return Ordering::Greater,
-            (None, Some(_)) => return Ordering::Less,
-            (None, None) => return Ordering::Equal,
-        }
-    }
-}
-
 fn describe_value(value: &Value) -> Result<Json, String> {
     match value {
         Value::Null => Ok(json!({ "$": "null" })),
@@ -226,10 +224,8 @@ fn describe_value(value: &Value) -> Result<Json, String> {
             Ok(json!({ "$": "array", "v": out }))
         }
         Value::Object(entries) => {
-            let mut sorted: Vec<&(String, Value)> = entries.iter().collect();
-            sorted.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
-            let mut out = Vec::with_capacity(sorted.len());
-            for (key, item) in sorted {
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, item) in entries {
                 out.push(Json::Array(vec![
                     Json::String(key.clone()),
                     describe_value(item)?,

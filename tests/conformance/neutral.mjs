@@ -88,6 +88,16 @@ export function buildValue(spec) {
       return Number(spec.v);
     case 'string':
       return spec.v;
+    case 'utf16': {
+      let text = '';
+      for (const unit of spec.units) {
+        if (!Number.isInteger(unit) || unit < 0 || unit > 0xffff) {
+          throw new Error(`invalid UTF-16 code unit: ${unit}`);
+        }
+        text += String.fromCharCode(unit);
+      }
+      return text;
+    }
     case 'bigint':
       return BigInt(spec.v);
     case 'date':
@@ -118,15 +128,29 @@ export function describeValue(value) {
   if (value instanceof Uint8Array) return { $: 'bytes', v: encodeBase64(value) };
   if (Array.isArray(value)) return { $: 'array', v: value.map(describeValue) };
   if (type === 'object') {
-    // Object key order is not portable across hosts (Go maps are unordered);
-    // compare objects by sorted key.
-    const keys = Object.keys(value).sort();
-    return { $: 'object', v: keys.map((key) => [key, describeValue(value[key])]) };
+    return {
+      $: 'object',
+      v: Object.keys(value).map((key) => [key, describeValue(value[key])]),
+    };
   }
   throw new Error(`cannot describe decoded value of type ${type}`);
 }
 
-export function expectedDescription(spec) {
+// Go sorts map keys when encoding; UTF-8 byte order is Unicode scalar order.
+export function compareObjectKeys(a, b) {
+  const left = a[Symbol.iterator]();
+  const right = b[Symbol.iterator]();
+  for (;;) {
+    const x = left.next();
+    const y = right.next();
+    if (x.done || y.done) return x.done ? (y.done ? 0 : -1) : 1;
+    const xc = x.value.codePointAt(0);
+    const yc = y.value.codePointAt(0);
+    if (xc !== yc) return xc < yc ? -1 : 1;
+  }
+}
+
+export function expectedDescription(spec, options = {}) {
   switch (spec.$) {
     case 'null':
       return { $: 'null' };
@@ -142,6 +166,11 @@ export function expectedDescription(spec) {
     }
     case 'string':
       return { $: 'string', v: spec.v };
+    case 'utf16':
+      if (typeof spec.expected !== 'string') {
+        throw new Error('utf16 spec missing expected string');
+      }
+      return { $: 'string', v: spec.expected };
     case 'bigint':
       return { $: 'bigint', v: BigInt(spec.v).toString() };
     case 'date':
@@ -149,12 +178,15 @@ export function expectedDescription(spec) {
     case 'bytes':
       return { $: 'bytes', v: encodeBase64(buildBytes(spec)) };
     case 'array':
-      return { $: 'array', v: spec.v.map(expectedDescription) };
+      return { $: 'array', v: spec.v.map((item) => expectedDescription(item, options)) };
     case 'set':
-      return { $: 'set', v: spec.v.map(expectedDescription) };
+      return { $: 'set', v: spec.v.map((item) => expectedDescription(item, options)) };
     case 'object': {
-      const entries = spec.v.map(([key, value]) => [key, expectedDescription(value)]);
-      entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      const entries = spec.v.map(([key, value]) => [
+        key,
+        expectedDescription(value, options),
+      ]);
+      if (options.sortObjectKeys) entries.sort((a, b) => compareObjectKeys(a[0], b[0]));
       return { $: 'object', v: entries };
     }
     default:

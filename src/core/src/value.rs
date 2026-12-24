@@ -11,7 +11,18 @@ use crate::tape::{self, Codec as InnerCodec};
 use crate::util;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fmt;
+
+/// Maximum container nesting accepted by the Rust value API. Both encoding and
+/// decoding reject deeper values with `Error::NestedTooDeep`, so derived
+/// recursive operations (drop, clone, compare, debug) stay within a default
+/// 2 MiB thread stack even in unoptimized builds. 4,096 overflowed that stack
+/// in a debug build, so the limit is 1,024.
+const MAX_NESTING: usize = 1024;
+
+/// Largest magnitude of an ECMAScript Date in milliseconds (±8.64e15).
+const MAX_DATE_MS: f64 = 8_640_000_000_000_000.0;
 
 /// An arbitrary-precision integer stored as minimal big-endian two's
 /// complement bytes. No external bigint dependency is needed.
@@ -189,11 +200,15 @@ pub enum Value {
     BigInt(BigInt),
     String(String),
     Bytes(Vec<u8>),
-    /// Milliseconds since the Unix epoch; NaN is an invalid date.
+    /// Milliseconds since the Unix epoch; NaN represents an invalid Date.
+    /// Encoding requires integral milliseconds within the JS Date range ±8.64e15
+    /// or NaN.
     Date(f64),
     Array(Vec<Value>),
     Set(Vec<Value>),
-    /// Keys and values in insertion order.
+    /// Keys and values in insertion order. Duplicate keys are rejected when
+    /// encoding. Rust writes a `__proto__` key as-is; 0.2.8 JS readers transform
+    /// it to `__proto_`.
     Object(Vec<(String, Value)>),
 }
 
@@ -226,6 +241,12 @@ pub enum Error {
     Dictionary,
     /// A JavaScript-only type has no native representation.
     UnsupportedJsType(String),
+    /// Containers are nested deeper than the Rust value API allows.
+    NestedTooDeep,
+    /// An object contains the same key more than once.
+    DuplicateKey(String),
+    /// A Date is not an integral millisecond value in the JS Date range or NaN.
+    InvalidDate,
     /// Allocation failed.
     OutOfMemory,
 }
@@ -270,6 +291,9 @@ impl fmt::Display for Error {
             }
             Error::Dictionary => f.write_str("invalid dictionary data"),
             Error::UnsupportedJsType(name) => write!(f, "unsupported JS type: {name}"),
+            Error::NestedTooDeep => f.write_str("nested too deeply"),
+            Error::DuplicateKey(key) => write!(f, "duplicate object key: {key}"),
+            Error::InvalidDate => f.write_str("invalid date milliseconds"),
             Error::OutOfMemory => f.write_str("out of memory"),
         }
     }
@@ -280,6 +304,8 @@ impl std::error::Error for Error {}
 /// Native codec using the shared Rust core.
 pub struct Codec {
     inner: InnerCodec,
+    /// Parallel to the shape cache: whether each shape's keys were checked.
+    checked_shapes: Vec<bool>,
 }
 
 impl Default for Codec {
@@ -292,13 +318,18 @@ impl Codec {
     pub fn new() -> Self {
         Codec {
             inner: InnerCodec::default(),
+            checked_shapes: Vec::new(),
         }
     }
 
     /// Encode a value into a jserial frame.
     pub fn encode(&mut self, value: &Value) -> Result<Vec<u8>, Error> {
-        let res = value_to_tape(&mut self.inner, value)
+        let res = value_to_tape(&mut self.inner, &mut self.checked_shapes, value)
             .and_then(|()| map_status(self.inner.encode_frame(EncodeMode::Normal)));
+        if matches!(&res, Err(Error::DuplicateKey(_))) {
+            self.inner.clear_shapes();
+            self.checked_shapes.clear();
+        }
         self.finish_shapes();
         res?;
         copy_out(&self.inner)
@@ -316,28 +347,55 @@ impl Codec {
     /// Encode a serde value through the JSON-text path.
     pub fn encode_from<T: Serialize>(&mut self, value: &T) -> Result<Vec<u8>, Error> {
         let json = serde_json::to_vec(value).map_err(|e| Error::Json(e.to_string()))?;
-        self.inner
-            .encode_json_frame(&json)
-            .map_err(Error::from_code)?;
-        copy_out(&self.inner)
+        let res = (|| {
+            crate::json::json_in(&mut self.inner, &json).map_err(Error::from_code)?;
+            self.validate_tape_shapes()?;
+            map_status(self.inner.encode_frame(EncodeMode::Normal))?;
+            copy_out(&self.inner)
+        })();
+        if res.is_err() {
+            self.inner.out_len = 0;
+        }
+        self.inner.clear_shapes();
+        self.checked_shapes.clear();
+        res
     }
 
     /// Decode a frame and deserialize it into a serde type.
     pub fn decode_to<T: DeserializeOwned>(&mut self, frame: &[u8]) -> Result<T, Error> {
-        self.inner.decode_json_frame(frame).map_err(|code| {
+        let res = self.inner.decode_json_frame(frame).map_err(|code| {
             if code == error::E_UNSUPPORTED {
                 Error::UnsupportedJsType(js_subtype_name(self.inner.subtype))
             } else {
                 Error::from_code(code)
             }
-        })?;
+        });
+        self.checked_shapes.clear();
+        res?;
         serde_json::from_slice(&self.inner.json).map_err(|e| Error::Json(e.to_string()))
+    }
+
+    /// Check every shape referenced by the JSON tape once for duplicate keys.
+    fn validate_tape_shapes(&mut self) -> Result<(), Error> {
+        let shape_count = self.inner.shapes.shapes.len();
+        if self.checked_shapes.len() < shape_count {
+            self.checked_shapes.resize(shape_count, false);
+        }
+        for &wd in &self.inner.w {
+            if wd & tape::T_MASK == tape::OBJ {
+                let id = tape::payload(wd);
+                let keys = &self.inner.shapes.shapes.get(id).ok_or(Error::Tape)?.keys;
+                check_shape_once(&mut self.checked_shapes, shape_count, id, keys)?;
+            }
+        }
+        Ok(())
     }
 
     fn finish_shapes(&mut self) {
         self.inner.shapes.mark_over();
         if self.inner.shapes.over {
             self.inner.clear_shapes();
+            self.checked_shapes.clear();
         }
     }
 }
@@ -374,13 +432,17 @@ fn tape_extend_b(codec: &mut InnerCodec, bytes: &[u8]) -> Result<(), Error> {
     tape::extend_bytes(&mut codec.b, bytes).map_err(Error::from_code)
 }
 
-fn value_to_tape(codec: &mut InnerCodec, value: &Value) -> Result<(), Error> {
+fn value_to_tape(
+    codec: &mut InnerCodec,
+    checked_shapes: &mut Vec<bool>,
+    value: &Value,
+) -> Result<(), Error> {
     codec.clear_tape();
     let mut ascii = true;
-    let mut stack: Vec<&Value> = Vec::new();
+    let mut stack: Vec<(&Value, usize)> = Vec::new();
     stack.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-    stack.push(value);
-    while let Some(v) = stack.pop() {
+    stack.push((value, 1));
+    while let Some((v, depth)) = stack.pop() {
         match v {
             Value::Null => tape_push_word(codec, tape::NULL)?,
             Value::Undefined => tape_push_word(codec, tape::UNDEF)?,
@@ -423,24 +485,34 @@ fn value_to_tape(codec: &mut InnerCodec, value: &Value) -> Result<(), Error> {
                 tape_push_word(codec, tape::word(tape::BIN, bytes.len()))?;
             }
             Value::Date(ms) => {
+                if !ms.is_nan()
+                    && (!ms.is_finite()
+                        || ms.fract() != 0.0
+                        || !(-MAX_DATE_MS..=MAX_DATE_MS).contains(ms))
+                {
+                    return Err(Error::InvalidDate);
+                }
                 tape_push_word(codec, tape::word(tape::DATE, 0))?;
                 tape_push_f64(codec, *ms)?;
             }
             Value::Array(items) => {
+                check_depth(depth)?;
                 if items.len() > tape::MAX_PAYLOAD {
                     return Err(Error::Tape);
                 }
                 tape_push_word(codec, tape::word(tape::ARR, items.len()))?;
-                push_children(&mut stack, items)?;
+                push_children(&mut stack, items, depth)?;
             }
             Value::Set(items) => {
+                check_depth(depth)?;
                 if items.len() > tape::MAX_PAYLOAD {
                     return Err(Error::Tape);
                 }
                 tape_push_word(codec, tape::word(tape::SET, items.len()))?;
-                push_children(&mut stack, items)?;
+                push_children(&mut stack, items, depth)?;
             }
             Value::Object(entries) => {
+                check_depth(depth)?;
                 if entries.len() > tape::MAX_PAYLOAD {
                     return Err(Error::Tape);
                 }
@@ -454,12 +526,15 @@ fn value_to_tape(codec: &mut InnerCodec, value: &Value) -> Result<(), Error> {
                 if id as usize > tape::MAX_PAYLOAD {
                     return Err(Error::Tape);
                 }
+                let shape_count = codec.shapes.shapes.len();
+                check_shape_once(checked_shapes, shape_count, id as usize, &keys)?;
                 tape_push_word(codec, tape::word(tape::OBJ, id as usize))?;
                 stack
                     .try_reserve(entries.len())
                     .map_err(|_| Error::OutOfMemory)?;
+                let child_depth = depth.checked_add(1).ok_or(Error::NestedTooDeep)?;
                 for (_, child) in entries.iter().rev() {
-                    stack.push(child);
+                    stack.push((child, child_depth));
                 }
             }
         }
@@ -468,12 +543,50 @@ fn value_to_tape(codec: &mut InnerCodec, value: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-fn push_children<'a>(stack: &mut Vec<&'a Value>, items: &'a [Value]) -> Result<(), Error> {
+fn check_shape_once(
+    checked_shapes: &mut Vec<bool>,
+    shape_count: usize,
+    id: usize,
+    keys: &[String],
+) -> Result<(), Error> {
+    if checked_shapes.len() < shape_count {
+        checked_shapes.resize(shape_count, false);
+    }
+    if checked_shapes.get(id).copied().unwrap_or(false) {
+        return Ok(());
+    }
+    let mut seen = HashSet::with_capacity(keys.len());
+    for key in keys {
+        if !seen.insert(key.as_str()) {
+            return Err(Error::DuplicateKey(key.clone()));
+        }
+    }
+    if checked_shapes.len() <= id {
+        checked_shapes.resize(id + 1, false);
+    }
+    checked_shapes[id] = true;
+    Ok(())
+}
+
+fn check_depth(depth: usize) -> Result<(), Error> {
+    if depth > MAX_NESTING {
+        Err(Error::NestedTooDeep)
+    } else {
+        Ok(())
+    }
+}
+
+fn push_children<'a>(
+    stack: &mut Vec<(&'a Value, usize)>,
+    items: &'a [Value],
+    depth: usize,
+) -> Result<(), Error> {
+    let child_depth = depth.checked_add(1).ok_or(Error::NestedTooDeep)?;
     stack
         .try_reserve(items.len())
         .map_err(|_| Error::OutOfMemory)?;
     for child in items.iter().rev() {
-        stack.push(child);
+        stack.push((child, child_depth));
     }
     Ok(())
 }
@@ -566,6 +679,9 @@ fn tape_to_value(codec: &InnerCodec) -> Result<Value, Error> {
                 return Err(Error::UnsupportedJsType(js_ext_name(n)));
             }
             tape::ARR => {
+                if stack.len() >= MAX_NESTING {
+                    return Err(Error::NestedTooDeep);
+                }
                 if n == 0 {
                     Value::Array(Vec::new())
                 } else {
@@ -577,6 +693,9 @@ fn tape_to_value(codec: &InnerCodec) -> Result<Value, Error> {
                 }
             }
             tape::SET => {
+                if stack.len() >= MAX_NESTING {
+                    return Err(Error::NestedTooDeep);
+                }
                 if n == 0 {
                     Value::Set(Vec::new())
                 } else {
@@ -588,6 +707,9 @@ fn tape_to_value(codec: &InnerCodec) -> Result<Value, Error> {
                 }
             }
             tape::OBJ => {
+                if stack.len() >= MAX_NESTING {
+                    return Err(Error::NestedTooDeep);
+                }
                 let shape = shapes.shapes.get(n).ok_or(Error::Tape)?;
                 if shape.keys.is_empty() {
                     Value::Object(Vec::new())
