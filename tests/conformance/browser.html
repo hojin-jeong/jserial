@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>jserial conformance</title></head>
+<body>
+<pre id="result">PENDING</pre>
+<script type="module">
+  import { encodeBase64 } from './neutral.mjs';
+  import { run } from './browser-runtime.mjs';
+
+  const pre = document.getElementById('result');
+  try {
+    const response = await run();
+    const json = JSON.stringify(response);
+    const bytes = new TextEncoder().encode(json);
+    pre.textContent = 'OK:' + encodeBase64(bytes);
+  } catch (err) {
+    const message = err && err.stack ? err.stack : String(err);
+    pre.textContent = 'ERR:' + encodeBase64(new TextEncoder().encode(message));
+  }
+</script>
+</body>
+</html>

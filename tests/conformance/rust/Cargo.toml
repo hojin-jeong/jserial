@@ -1,0 +1,11 @@
+[package]
+name = "jserial-conformance-rust"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+jserial = { path = "../../../src/core" }
+serde_json = "1.0.157"
+
+[workspace]
