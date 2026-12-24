@@ -4,6 +4,7 @@
 //! The pure Rust API in this module is used by the native Rust binding; the
 //! C ABI exports in `abi` are shared by the JS and Go hosts.
 
+#[cfg(target_arch = "wasm32")]
 pub mod abi;
 pub mod bigint;
 pub mod date;

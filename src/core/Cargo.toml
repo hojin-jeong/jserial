@@ -9,12 +9,12 @@ name = "jserial"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-lz4_flex = { version = "=0.14.2", default-features = false, features = ["checked-decode", "safe-decode", "alloc"] }
-serde = "=1.0.230"
-serde_json = { version = "=1.0.157", features = ["float_roundtrip", "arbitrary_precision"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["checked-decode", "safe-decode", "alloc"] }
+serde = "1.0.230"
+serde_json = "1.0.157"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-talc = { version = "=5.1.1", features = ["disable-realloc-in-place"] }
+talc = { version = "5.1.1", features = ["disable-realloc-in-place"] }
 
 [profile.release]
 opt-level = 3

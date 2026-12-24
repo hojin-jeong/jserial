@@ -9,7 +9,7 @@
 //! * `TYPED` (payload = type code) is followed by one raw u32 byte-length word
 //!   (not a tagged node), then the bytes from `b`.
 
-use crate::shape::{ShapeCache, MAX_SHAPES};
+use crate::shape::ShapeCache;
 use crate::util::hdr;
 use std::collections::HashMap;
 
@@ -299,5 +299,3 @@ pub fn keys_array_header(n: usize) -> [u8; 5] {
     out[..len].copy_from_slice(&v);
     out
 }
-
-pub const _MAX_SHAPES_UNUSED: usize = MAX_SHAPES;
