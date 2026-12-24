@@ -48,6 +48,7 @@ var (
 type visit struct {
 	ptr uintptr
 	typ reflect.Type
+	n   int
 }
 
 type tapeBuilder struct {
@@ -61,8 +62,9 @@ type tapeBuilder struct {
 	seen   map[visit]bool
 }
 
-// Encode converts a Go value tree into a jserial frame. Structs require
-// Marshal.
+// Encode converts a Go value tree into a jserial frame. Use Marshal for
+// structs. Big integers are accepted only as *big.Int, and time.Time keeps
+// millisecond precision.
 func (c *Codec) Encode(v any) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -76,13 +78,25 @@ func (c *Codec) Encode(v any) ([]byte, error) {
 		seen:   make(map[visit]bool),
 	}
 	if err := b.value(reflect.ValueOf(v)); err != nil {
-		return nil, err
+		return nil, c.failShapes(err)
 	}
-	return b.finish()
+	out, err := b.finish()
+	if err != nil {
+		return nil, c.failShapes(err)
+	}
+	return out, nil
+}
+
+func visitKey(v reflect.Value) visit {
+	key := visit{ptr: v.Pointer(), typ: v.Type()}
+	if v.Kind() == reflect.Slice {
+		key.n = v.Len()
+	}
+	return key
 }
 
 func (b *tapeBuilder) enter(v reflect.Value) error {
-	key := visit{ptr: v.Pointer(), typ: v.Type()}
+	key := visitKey(v)
 	if b.seen[key] {
 		return errEncodeCycle
 	}
@@ -91,7 +105,7 @@ func (b *tapeBuilder) enter(v reflect.Value) error {
 }
 
 func (b *tapeBuilder) leave(v reflect.Value) {
-	delete(b.seen, visit{ptr: v.Pointer(), typ: v.Type()})
+	delete(b.seen, visitKey(v))
 }
 
 func (b *tapeBuilder) pushWord(tag, payload uint32) error {
@@ -325,6 +339,11 @@ func (b *tapeBuilder) value(v reflect.Value) error {
 			entries = append(entries, entry{key: sanitizeUTF8(k.String()), val: v.MapIndex(k)})
 		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+		for i := 1; i < n; i++ {
+			if entries[i].key == entries[i-1].key {
+				return fmt.Errorf("jserial: duplicate map key %q after UTF-8 normalization", entries[i].key)
+			}
+		}
 		names := make([]string, n)
 		for i := range entries {
 			names[i] = entries[i].key

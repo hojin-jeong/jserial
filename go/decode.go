@@ -23,7 +23,7 @@ func (c *Codec) Decode(frame []byte) (any, error) {
 	}
 	status := uint32(res)
 	if code := status & statusMask; code != 0 {
-		return nil, statusError("decode", code)
+		return nil, c.failShapes(statusError("decode", code))
 	}
 	over := status&flagShapesOver != 0
 	var value any
@@ -31,13 +31,13 @@ func (c *Codec) Decode(frame []byte) (any, error) {
 	if err == nil {
 		value, err = d.decode()
 	}
-	if over {
-		if _, clearErr := c.call("js_shapes_clear"); clearErr != nil && err == nil {
-			err = clearErr
-		}
-	}
 	if err != nil {
-		return nil, err
+		return nil, c.failShapes(err)
+	}
+	if over {
+		if _, err := c.call("js_shapes_clear"); err != nil {
+			return nil, err
+		}
 	}
 	return value, nil
 }

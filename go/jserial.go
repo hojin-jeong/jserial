@@ -247,6 +247,18 @@ func (c *Codec) shapeKeys(id uint32) ([]string, error) {
 	return keys, nil
 }
 
+// failShapes clears shapes interned by a failed operation so the core cache
+// cannot grow across repeated errors.
+func (c *Codec) failShapes(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, clearErr := c.call("js_shapes_clear"); clearErr != nil {
+		return errors.Join(err, clearErr)
+	}
+	return err
+}
+
 func statusError(op string, code uint32) error {
 	switch code {
 	case statusJSON:
