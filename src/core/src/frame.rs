@@ -44,13 +44,6 @@ fn parse_header(buf: &[u8], offset: usize, max_data: usize) -> Header {
     Header::Complete { total }
 }
 
-pub fn header_total(buf: &[u8], offset: usize, max_data: usize) -> Option<usize> {
-    match parse_header(buf, offset, max_data) {
-        Header::Complete { total } => Some(total),
-        _ => None,
-    }
-}
-
 pub fn header_status(buf: &[u8], offset: usize, max_data: usize) -> u32 {
     match parse_header(buf, offset, max_data) {
         Header::Incomplete => 0,
