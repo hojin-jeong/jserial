@@ -3486,6 +3486,529 @@ async function testReviewNestedFalsyThrow (Old, Candidate) {
   }
 }
 
+function bigintBoundaryValues () {
+  const p = (n) => 1n << BigInt(n)
+  return [
+    ['0', 0n],
+    ['1', 1n],
+    ['-1', -1n],
+    ['2^7-1', p(7) - 1n],
+    ['2^7', p(7)],
+    ['-2^7', -p(7)],
+    ['-2^7-1', -p(7) - 1n],
+    ['2^15-1', p(15) - 1n],
+    ['2^15', p(15)],
+    ['-2^15', -p(15)],
+    ['-2^15-1', -p(15) - 1n],
+    ['2^23-1', p(23) - 1n],
+    ['2^23', p(23)],
+    ['-2^23', -p(23)],
+    ['-2^23-1', -p(23) - 1n],
+    ['2^31-1', p(31) - 1n],
+    ['2^31', p(31)],
+    ['-2^31', -p(31)],
+    ['-2^31-1', -p(31) - 1n],
+    ['2^39-1', p(39) - 1n],
+    ['2^39', p(39)],
+    ['-2^39', -p(39)],
+    ['-2^39-1', -p(39) - 1n],
+    ['2^47-1', p(47) - 1n],
+    ['2^47', p(47)],
+    ['-2^47', -p(47)],
+    ['-2^47-1', -p(47) - 1n],
+    ['2^53-1', p(53) - 1n],
+    ['2^53', p(53)],
+    ['-2^53', -p(53)],
+    ['-2^53-1', -p(53) - 1n],
+    ['2^55-1', p(55) - 1n],
+    ['2^55', p(55)],
+    ['-2^55', -p(55)],
+    ['-2^55-1', -p(55) - 1n],
+    ['2^63-1', p(63) - 1n],
+    ['2^63', p(63)],
+    ['-2^63', -p(63)],
+    ['-2^63-1', -p(63) - 1n],
+    ['2^64-1', p(64) - 1n],
+    ['2^64', p(64)],
+    ['-2^64', -p(64)],
+    ['-2^64-1', -p(64) - 1n],
+  ]
+}
+
+function testBigIntBoundaries (Old, Candidate) {
+  const oldWriter = new Old({ options: { copyBuffers: true } })
+  const oldReader = new Old({ options: { copyBuffers: true } })
+  const newWriter = new Candidate({ options: { copyBuffers: true } })
+  const newReader = new Candidate({ options: { copyBuffers: true } })
+  try {
+    const directions = [
+      ['old->old', oldWriter, oldReader],
+      ['old->new', oldWriter, newReader],
+      ['new->old', newWriter, oldReader],
+      ['new->new', newWriter, newReader],
+    ]
+    for (const [name, value] of bigintBoundaryValues()) {
+      const shapes = [
+        ['scalar', value],
+        ['array', [value]],
+        ['object', { big: value }],
+      ]
+      for (const [shape, payload] of shapes) {
+        const base = `bigint-boundary value=${name} shape=${shape}`
+        const expected = runPair(oldWriter, oldReader, payload)
+        checks++
+        if (expected.stage !== 'value') {
+          fail(`${base} baseline`, `old serialize/decode failed: ${expected.stage}${expected.error ? ` ${expected.error.name}: ${expected.error.message}` : ''}`)
+        }
+        for (const [direction, from, to] of directions) {
+          const actual = runPair(from, to, payload)
+          const issue = outcomeDiff(actual, expected)
+          if (issue) fail(`${base} direction=${direction}`, issue)
+        }
+      }
+    }
+  } finally {
+    try { oldWriter.destroy() } catch {}
+    try { oldReader.destroy() } catch {}
+    try { newWriter.destroy() } catch {}
+    try { newReader.destroy() } catch {}
+  }
+}
+
+async function writeSequentialBlockOutcome (Lib, value, context) {
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  sink.on('error', () => {})
+  const writer = Lib.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    await withTimeout(writer.write(value), 5000, `${context} write`)
+    await withTimeout(writer.flush(), 5000, `${context} flush`)
+    return { wire: Buffer.concat(chunks) }
+  } catch (err) {
+    return { error: err }
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function testBigIntBoundaryBlockStreams (Old, Candidate) {
+  for (const [name, value] of bigintBoundaryValues()) {
+    const context = `bigint-boundary-block value=${name}`
+    const oldWrite = await writeSequentialBlockOutcome(Old, value, `${context} old-write`)
+    const newWrite = await writeSequentialBlockOutcome(Candidate, value, `${context} new-write`)
+    if (oldWrite.error || newWrite.error) {
+      checks++
+      if (!oldWrite.error) {
+        fail(`${context} old-accepted`, `0.2.8 wrote the value but candidate rejected it: ${newWrite.error && newWrite.error.name}: ${newWrite.error && newWrite.error.message}`)
+      } else if (!newWrite.error) {
+        fail(`${context} candidate-accepted`, `candidate wrote the value but 0.2.8 rejected it: ${oldWrite.error.name}: ${oldWrite.error.message}`)
+      } else {
+        const issue = compareErrors(newWrite.error, oldWrite.error)
+        if (issue) fail(`${context} error`, issue)
+      }
+      continue
+    }
+    for (const [writerLabel, wire] of [['old', oldWrite.wire], ['new', newWrite.wire]]) {
+      for (const [readerLabel, Reader] of [['old', Old], ['new', Candidate]]) {
+        const read = await readBlockWithOptions(Reader, {}, wire)
+        checks++
+        if (read.error) {
+          fail(`${context} ${writerLabel}->${readerLabel}`, `${read.error.name}: ${read.error.message}`)
+          continue
+        }
+        const issue = compareValues(read.value, value)
+        if (issue) fail(`${context} ${writerLabel}->${readerLabel}`, issue)
+      }
+    }
+  }
+}
+
+function makeBlockFragmentNoise (len) {
+  const bytes = Buffer.allocUnsafe(len)
+  let x = 1
+  for (let i = 0; i < len; i++) {
+    x = (Math.imul(x, 1103515245) + 12345) >>> 0
+    bytes[i] = x >>> 16
+  }
+  return bytes
+}
+
+async function writeSequentialBlocks (Lib, values) {
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  sink.on('error', () => {})
+  const writer = Lib.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    for (const value of values) {
+      await withTimeout(writer.write(value), 5000, 'block-fragment wire write')
+      await withTimeout(writer.flush(), 5000, 'block-fragment wire flush')
+    }
+    return chunks
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+function makeCopyBuffersFalseReader (Lib, transport) {
+  return Lib.createBlockFrameStream(transport, {
+    blockSize: 1 << 20,
+    flushInterval: 0,
+    packrOptions: { copyBuffers: false },
+  })
+}
+
+async function feedChunksAndRead (Lib, chunks, count, context) {
+  const transport = new EventEmitter()
+  transport.write = () => true
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const reader = makeCopyBuffersFalseReader(Lib, transport)
+  try {
+    const reads = []
+    for (let i = 0; i < count; i++) reads.push(reader.read())
+    for (const chunk of chunks) transport.emit('data', chunk)
+    const values = []
+    for (const pending of reads) {
+      values.push(await withTimeout(pending, 5000, `${context} read`))
+    }
+    return { values, errors }
+  } finally {
+    try { reader.destroy() } catch {}
+  }
+}
+
+function pendingFragmentOutcome (promise, ms) {
+  let timer
+  return Promise.race([
+    promise.then((value) => value === null ? 'null' : 'value', () => 'reject'),
+    new Promise((resolve) => { timer = setTimeout(resolve, ms, 'pending') }),
+  ]).finally(() => clearTimeout(timer))
+}
+
+async function testBlockCopyBuffersFragments (Old, Candidate) {
+  const valueA = { id: 'A', bin: Buffer.from([1, 2, 3, 4, 5]) }
+  const valueB = { id: 'B', text: 'hello', bin: Buffer.from('abcdefgh') }
+  const valueC = { id: 'C', n: 3 }
+  const blocks = await writeSequentialBlocks(Candidate, [valueA, valueB, valueC])
+  if (blocks.length !== 3) {
+    check('block-fragment wire', false, `expected 3 blocks, got ${blocks.length}`)
+    return
+  }
+  const multiValues = [{ id: 'A', n: 1 }, { id: 'B', text: 'hello' }, { id: 'C', n: 3 }]
+  const multiBlocks = await writeSequentialBlocks(Candidate, multiValues)
+  if (multiBlocks.length !== 3) {
+    check('block-fragment multi wire', false, `expected 3 blocks, got ${multiBlocks.length}`)
+    return
+  }
+
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    for (const split of [1, 2, 3, 4, 5, 6, 7]) {
+      const context = `block-fragment header-split=${split} version=${label}`
+      try {
+        const result = await feedChunksAndRead(
+          Lib,
+          [blocks[0].subarray(0, split), blocks[0].subarray(split)],
+          1,
+          context,
+        )
+        check(`${context} errors`, result.errors.length === 0,
+          `got ${result.errors.length} errors: ${result.errors.map((err) => valueText(err)).join(', ')}`)
+        const issue = compareValues(result.values[0], valueA)
+        check(`${context} value`, !issue, issue || '')
+      } catch (err) {
+        check(context, false, err)
+      }
+    }
+
+    const multiContext = `block-fragment multi-block version=${label}`
+    try {
+      const result = await feedChunksAndRead(
+        Lib,
+        [Buffer.concat(multiBlocks)],
+        3,
+        multiContext,
+      )
+      check(`${multiContext} errors`, result.errors.length === 0,
+        `got ${result.errors.length} errors: ${result.errors.map((err) => valueText(err)).join(', ')}`)
+      const issue = compareValues(result.values, multiValues)
+      check(`${multiContext} values`, !issue, issue || '')
+    } catch (err) {
+      check(multiContext, false, err)
+    }
+
+    const bigValue = { tag: 'big', payload: makeBlockFragmentNoise(2048) }
+    const bigBlocks = await writeSequentialBlocks(Candidate, [
+      { a: Buffer.from([1, 2, 3, 4]), b: Buffer.from('abcdefgh') },
+      bigValue,
+    ])
+    const retentionContext = `block-fragment retention version=${label}`
+    {
+      const transport = new EventEmitter()
+      transport.write = () => true
+      const errors = []
+      transport.on('error', (err) => errors.push(err))
+      const reader = makeCopyBuffersFalseReader(Lib, transport)
+      try {
+        const pendingFirst = reader.read()
+        transport.emit('data', bigBlocks[0])
+        const first = await withTimeout(pendingFirst, 5000, `${retentionContext} first`)
+        const expectedFirst = { a: Buffer.from([1, 2, 3, 4]), b: Buffer.from('abcdefgh') }
+        const firstIssue = compareValues(first, expectedFirst)
+        check(`${retentionContext} first`, !firstIssue, firstIssue || '')
+        check(`${retentionContext} shared backing`, first.a instanceof Uint8Array && first.b instanceof Uint8Array &&
+          first.a.buffer === first.b.buffer, 'views did not share one block backing')
+        const big = bigBlocks[1]
+        const partialEnd = big.length - 10
+        transport.emit('data', big.subarray(0, 3))
+        transport.emit('data', big.subarray(3, 8))
+        for (let off = 8; off < partialEnd; off += 37) {
+          transport.emit('data', big.subarray(off, Math.min(off + 37, partialEnd)))
+        }
+        const retainedIssue = compareValues(first, expectedFirst)
+        check(`${retentionContext} retained`, !retainedIssue, retainedIssue || '')
+        check(`${retentionContext} retained shared backing`, first.a instanceof Uint8Array && first.b instanceof Uint8Array &&
+          first.a.buffer === first.b.buffer, 'views did not keep one shared block backing while next block arrived')
+        for (let off = partialEnd; off < big.length; off += 3) {
+          transport.emit('data', big.subarray(off, Math.min(off + 3, big.length)))
+        }
+        const second = await withTimeout(reader.read(), 5000, `${retentionContext} second`)
+        const secondIssue = compareValues(second, bigValue)
+        check(`${retentionContext} second`, !secondIssue, secondIssue || '')
+        check(`${retentionContext} errors`, errors.length === 0,
+          `got ${errors.length} errors: ${errors.map((err) => valueText(err)).join(', ')}`)
+      } catch (err) {
+        check(retentionContext, false, err)
+      } finally {
+        try { reader.destroy() } catch {}
+      }
+    }
+  }
+
+  const reuseBlocks = await writeSequentialBlocks(Candidate, [
+    { id: 1, bin: Buffer.from([9, 8]) },
+    { id: 2, bin: Buffer.from([7]) },
+    { id: 3, bin: Buffer.from([6]) },
+  ])
+  const reuseValues = [
+    { id: 1, bin: Buffer.from([9, 8]) },
+    { id: 2, bin: Buffer.from([7]) },
+    { id: 3, bin: Buffer.from([6]) },
+  ]
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `block-fragment reusable-buffer blocks version=${label}`
+    const transport = new EventEmitter()
+    transport.write = () => true
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const reader = makeCopyBuffersFalseReader(Lib, transport)
+    try {
+      const reuse = Buffer.alloc(Math.max(...reuseBlocks.map((block) => block.length)))
+      for (let i = 0; i < reuseBlocks.length; i++) {
+        const block = reuseBlocks[i]
+        const pending = reader.read()
+        block.copy(reuse, 0, 0, block.length)
+        transport.emit('data', reuse.subarray(0, block.length))
+        reuse.fill(0xaa)
+        const value = await withTimeout(pending, 5000, `${context} read[${i}]`)
+        const issue = compareValues(value, reuseValues[i])
+        check(`${context} value[${i}]`, !issue, issue || '')
+      }
+      check(`${context} errors`, errors.length === 0,
+        `got ${errors.length} errors: ${errors.map((err) => valueText(err)).join(', ')}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+  {
+    // 0.2.8 stores chunk references, so reusing a buffer while a block is split
+    // between chunks corrupts it; the new frame loop copies partial fragments.
+    const context = 'block-fragment reusable-buffer-split version=candidate'
+    const splitBlock = reuseBlocks[0]
+    const boundaries = [0, 5, 12, splitBlock.length]
+    const transport = new EventEmitter()
+    transport.write = () => true
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const reader = makeCopyBuffersFalseReader(Candidate, transport)
+    try {
+      const pending = reader.read()
+      const reuse = Buffer.alloc(Math.max(...boundaries.slice(1).map((end, i) => end - boundaries[i])))
+      for (let i = 0; i < boundaries.length - 1; i++) {
+        const start = boundaries[i]
+        const end = boundaries[i + 1]
+        splitBlock.copy(reuse, 0, start, end)
+        transport.emit('data', reuse.subarray(0, end - start))
+        reuse.fill(0x55)
+      }
+      const value = await withTimeout(pending, 5000, `${context} read`)
+      const issue = compareValues(value, reuseValues[0])
+      check(`${context} value`, !issue, issue || '')
+      check(`${context} errors`, errors.length === 0,
+        `got ${errors.length} errors: ${errors.map((err) => valueText(err)).join(', ')}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+
+  const goodRaw = makeRawBlock([0xa1, 0x62])
+  const corruptLz4 = makeRawBlock([0xa1, 0x61])
+  corruptLz4.fill(0xff, 8)
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    for (const [variant, chunks] of [
+      ['same-chunk', [Buffer.concat([corruptLz4, goodRaw])]],
+      ['separate-chunks', [corruptLz4, goodRaw]],
+    ]) {
+      const context = `block-fragment corrupt-lz4 ${variant} version=${label}`
+      try {
+        const result = await feedChunksAndRead(Lib, chunks, 1, context)
+        check(`${context} errors`, result.errors.length === 0,
+          `got ${result.errors.length} errors: ${result.errors.map((err) => valueText(err)).join(', ')}`)
+        const issue = compareValues(result.values[0], 'b')
+        check(`${context} value`, !issue, issue || '')
+      } catch (err) {
+        check(context, false, err)
+      }
+    }
+  }
+
+  const badMsgpack = makeRawBlock([0x82, 0xa1])
+  const goodMsgpack = makeRawBlock([0xa1, 0x61])
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `block-fragment corrupt-msgpack separate-chunks version=${label}`
+    const transport = new EventEmitter()
+    transport.write = () => true
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const reader = makeCopyBuffersFalseReader(Lib, transport)
+    try {
+      transport.emit('data', badMsgpack)
+      await new Promise((resolve) => setImmediate(resolve))
+      transport.emit('data', goodMsgpack)
+      const value = await withTimeout(reader.read(), 5000, `${context} read`)
+      const issue = compareValues(value, 'a')
+      check(`${context} value`, !issue, issue || '')
+      check(`${context} errors`, errors.length === 1 && errors[0] instanceof Error,
+        `expected 1 error, got ${errors.length}: ${errors.map((err) => valueText(err)).join(', ')}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+  {
+    const context = 'block-fragment corrupt-msgpack same-chunk version=candidate'
+    const transport = new EventEmitter()
+    transport.write = () => true
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const reader = makeCopyBuffersFalseReader(Candidate, transport)
+    try {
+      transport.emit('data', Buffer.concat([badMsgpack, goodMsgpack]))
+      const value = await withTimeout(reader.read(), 5000, `${context} read`)
+      const issue = compareValues(value, 'a')
+      check(`${context} value`, !issue, issue || '')
+      check(`${context} errors`, errors.length === 1 && errors[0] instanceof Error,
+        `expected 1 error, got ${errors.length}: ${errors.map((err) => valueText(err)).join(', ')}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+
+  const hugeHeaders = [
+    ['dec-huge', Buffer.from([0xff, 0xff, 0xff, 0x7f, 0x03, 0, 0, 0])],
+    ['comp-huge', Buffer.from([0x02, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f])],
+  ]
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    for (const [hname, header] of hugeHeaders) {
+      for (const [variant, chunks] of [
+        ['same-chunk', [Buffer.concat([header, goodRaw])]],
+        ['split', [header.subarray(0, 3), header.subarray(3, 7), header.subarray(7), goodRaw.subarray(0, 5), goodRaw.subarray(5)]],
+      ]) {
+        const context = `block-fragment huge-header=${hname} ${variant} version=${label}`
+        try {
+          const result = await feedChunksAndRead(Lib, chunks, 1, context)
+          check(`${context} errors`, result.errors.length === 0,
+            `got ${result.errors.length} errors: ${result.errors.map((err) => valueText(err)).join(', ')}`)
+          const issue = compareValues(result.values[0], 'b')
+          check(`${context} value`, !issue, issue || '')
+        } catch (err) {
+          check(context, false, err)
+        }
+      }
+    }
+  }
+
+  const errorValue = { id: 'frag-error', bin: Buffer.from([1, 2, 3, 4]) }
+  const errorBlocks = await writeSequentialBlocks(Candidate, [errorValue])
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `block-fragment transport-error version=${label}`
+    const transport = new EventEmitter()
+    transport.write = () => true
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const reader = makeCopyBuffersFalseReader(Lib, transport)
+    try {
+      const wire = errorBlocks[0]
+      transport.emit('data', wire.subarray(0, 5))
+      transport.emit('error', new Error('transport-error'))
+      transport.emit('data', wire.subarray(5))
+      const first = await withTimeout(reader.read(), 5000, `${context} read`)
+      const issue = compareValues(first, errorValue)
+      check(`${context} value`, !issue, issue || '')
+      check(`${context} errors`, errors.length === 1 && errors[0] instanceof Error && errors[0].message === 'transport-error',
+        `got ${errors.length} errors: ${errors.map((err) => valueText(err)).join(', ')}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `block-fragment destroy-mid-fragment version=${label}`
+    const transport = new EventEmitter()
+    transport.write = () => true
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const reader = makeCopyBuffersFalseReader(Lib, transport)
+    try {
+      const pending = reader.read()
+      const wire = errorBlocks[0]
+      transport.emit('data', wire.subarray(0, 5))
+      reader.destroy()
+      transport.emit('data', wire.subarray(5))
+      const outcome = await pendingFragmentOutcome(pending, 60)
+      check(`${context} pending`, outcome === 'pending', `expected pending, got ${outcome}`)
+      check(`${context} errors`, errors.length === 0,
+        `got ${errors.length} errors: ${errors.map((err) => valueText(err)).join(', ')}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+}
+
 async function testReviewCoreFixes (Old, Candidate) {
   testReviewViewShapeGrowth(Old, Candidate)
   await testReviewBlockStreamIsolation(Old, Candidate)
@@ -3536,6 +4059,9 @@ async function main () {
   await testBlockFrameStreamEdgeCases(Old, Candidate)
   await testBlockFrameStreamRejectedWrite(Old, Candidate)
   await testReviewCoreFixes(Old, Candidate)
+  testBigIntBoundaries(Old, Candidate)
+  await testBigIntBoundaryBlockStreams(Old, Candidate)
+  await testBlockCopyBuffersFragments(Old, Candidate)
   testOneByteIntegerDeserialize(Old, Candidate)
   await testOneByteIntegerFrameStreams(Old, Candidate)
   await testOneByteIntegerBlockStreams(Old, Candidate)

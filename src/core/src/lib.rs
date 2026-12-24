@@ -288,6 +288,49 @@ impl Codec {
         Ok(())
     }
 
+    /// Bytes still needed before the block decoder can make progress: the rest
+    /// of an 8-byte header, or the rest of the current block or skipped
+    /// payload. Follows `load_block`'s 64 MiB limit and header skip rules;
+    /// returns 0 when a complete block is already buffered. Allocates nothing.
+    pub fn block_need(&self) -> usize {
+        if !self.block_mp.is_empty() {
+            return 0;
+        }
+        let mut p = self.recv_pos;
+        loop {
+            let avail = self.recv.len().saturating_sub(p);
+            if avail < 8 {
+                return 8 - avail;
+            }
+            let dec_len = u32::from_le_bytes([
+                self.recv[p],
+                self.recv[p + 1],
+                self.recv[p + 2],
+                self.recv[p + 3],
+            ]) as usize;
+            let comp_len = u32::from_le_bytes([
+                self.recv[p + 4],
+                self.recv[p + 5],
+                self.recv[p + 6],
+                self.recv[p + 7],
+            ]) as usize;
+            const MAX_BLOCK: usize = 64 * 1024 * 1024;
+            if dec_len > MAX_BLOCK || comp_len > MAX_BLOCK {
+                p += 8;
+                continue;
+            }
+            let total = 8 + comp_len;
+            if avail < total {
+                return total - avail;
+            }
+            if dec_len == 0 {
+                p += total;
+                continue;
+            }
+            return 0;
+        }
+    }
+
     fn compact_recv(&mut self) {
         if self.recv_pos == 0 {
             return;

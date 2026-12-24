@@ -95,6 +95,11 @@
 //! * `js_block_feed(ptr, len) -> status`, and `js_block_next() -> result`:
 //!   0 = need more input, 1 = one value decoded into tape, `0x100 | error` =
 //!   decode error (FLAG_SHAPES_OVER may be OR'd with 1).
+//! * `js_block_need() -> n`: additional input bytes the block decoder needs
+//!   before it can make progress (rest of the 8-byte header, then rest of the
+//!   current block or skipped payload, following its 64 MiB limit and header
+//!   skip rules); 0 when a complete block is already buffered. Allocates
+//!   nothing and does not consume input.
 //! * `js_frame_feed(ptr, len) -> status` appends stream bytes;
 //!   `js_frame_next(max) -> result` / `js_frame_next_raw(max) -> result`
 //!   return 0 = need more, 2 = too large, 1 = value/raw frame (raw bytes in
@@ -516,6 +521,11 @@ pub extern "C" fn js_block_feed(ptr: *const u8, len: usize) -> u32 {
         Ok(()) => 0,
         Err(e) => e,
     }
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_need() -> usize {
+    codec().block_need()
 }
 
 #[no_mangle]

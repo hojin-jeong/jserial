@@ -470,6 +470,132 @@ const MALFORMED_PAYLOADS = [
   ['set-truncated-array', 'd4730091'],
 ]
 
+// Malformed values that reach the core fast decoder's length/depth checks.
+// Each entry is tested both as a top-level value and nested in an array and a map.
+const FAST_LOOP_MALFORMED = [
+  ['bin8-no-len', 'c4'],
+  ['bin8-truncated', 'c401'],
+  ['bin8-oversize', 'c405010203'],
+  ['bin16-no-len', 'c5'],
+  ['bin16-half-len', 'c500'],
+  ['bin16-truncated', 'c50001'],
+  ['bin16-oversize', 'c50010010203'],
+  ['bin16-huge-len', 'c57fff'],
+  ['bin32-no-len', 'c6'],
+  ['bin32-part-len', 'c6000000'],
+  ['bin32-truncated', 'c600000001'],
+  ['bin32-oversize', 'c600010000aabb'],
+  ['bin32-huge-len', 'c67fffffff'],
+  ['bigint-u64-no-body', 'cf'],
+  ['bigint-u64-missing-7', 'cf00'],
+  ['bigint-u64-missing-4', 'cf00010203'],
+  ['bigint-u64-missing-1', 'cf00010203040506'],
+  ['bigint-i64-no-body', 'd3'],
+  ['bigint-i64-missing-7', 'd300'],
+  ['bigint-i64-missing-4', 'd300010203'],
+  ['bigint-i64-missing-1', 'd300010203040506'],
+  ['ext8-no-len', 'c7'],
+  ['ext8-no-type', 'c701'],
+  ['ext8-truncated', 'c70142'],
+  ['ext8-empty-42', 'c70042'],
+  ['ext8-oversize', 'c70542010203'],
+  ['ext8-huge-len', 'c77f42'],
+  ['ext16-no-len', 'c8'],
+  ['ext16-half-len', 'c800'],
+  ['ext16-no-type', 'c80001'],
+  ['ext16-truncated', 'c8000142'],
+  ['ext16-oversize', 'c8000542010203'],
+  ['ext16-huge-len', 'c87fff42'],
+  ['ext32-no-len', 'c9'],
+  ['ext32-part-len', 'c9000000'],
+  ['ext32-no-type', 'c900000001'],
+  ['ext32-truncated', 'c90000000142'],
+  ['ext32-oversize', 'c90000000542010203'],
+  ['ext32-huge-len', 'c97fffffff42'],
+  ['fixext1-no-type', 'd4'],
+  ['fixext1-truncated', 'd442'],
+  ['fixext2-no-type', 'd5'],
+  ['fixext2-truncated', 'd54200'],
+  ['fixext4-no-type', 'd6'],
+  ['fixext4-truncated', 'd642000102'],
+  ['fixext8-no-type', 'd7'],
+  ['fixext8-truncated', 'd74200010203040506'],
+  ['fixext16-no-type', 'd8'],
+  ['fixext16-truncated', 'd842000102030405060708090a0b0c0d0e'],
+  ['fixmap-1-no-pairs', '81'],
+  ['fixmap-1-key-truncated', '81a1'],
+  ['fixmap-1-key-str8-truncated', '81d90261'],
+  ['fixmap-1-missing-value', '81a161'],
+  ['fixmap-1-int-key-missing-value', '8101'],
+  ['fixmap-2-missing-second', '82a16101'],
+  ['fixmap-15-truncated', '8fa16101'],
+  ['map16-no-len', 'de'],
+  ['map16-half-len', 'de00'],
+  ['map16-no-pairs', 'de0001'],
+  ['map16-missing-value', 'de0001a161'],
+  ['map16-oversize', 'de7fffa16101'],
+  ['map16-2-missing-second', 'de0002a16101'],
+  ['map32-no-len', 'df'],
+  ['map32-part-len', 'df000000'],
+  ['map32-no-pairs', 'df00000001'],
+  ['map32-missing-value', 'df00000001a161'],
+  ['map32-oversize', 'df7fffffffa16101'],
+  ['map32-2-missing-second', 'df00000002a16101'],
+]
+
+function testFastLoopMalformedFrames () {
+  const serializer = new Json({ options: { copyBuffers: true } })
+  try {
+    const goodFrame = Buffer.from(serializer.serialize(RECOVERY_VALUE))
+    for (const [name, hex] of FAST_LOOP_MALFORMED) {
+      const raw = Buffer.from(hex, 'hex')
+      const wrappers = [
+        ['top', raw, false],
+        ['nested-array', Buffer.concat([Buffer.from([0x91]), raw]), true],
+        ['nested-map-value', Buffer.concat([Buffer.from([0x81, 0xa1, 0x61]), raw]), false],
+      ]
+      for (const [where, payload, useView] of wrappers) {
+        const frame = makeFrame(payload)
+        attemptMustReject(serializer, frame, `fast-loop-malformed-${name}-${where}`, useView, goodFrame)
+      }
+    }
+  } finally {
+    try { serializer.destroy() } catch {}
+  }
+}
+
+async function testFastLoopMalformedBlockStreams () {
+  const goodPayload = Buffer.from([0xa1, 0x61])
+  for (const [name, hex] of FAST_LOOP_MALFORMED) {
+    const label = `fast-loop-block-malformed-${name}`
+    const badBlock = makeRawBlock(Buffer.from(hex, 'hex'))
+    const goodBlock = makeRawBlock(goodPayload)
+    const transport = new EventEmitter()
+    transport.write = () => true
+    const errors = []
+    transport.on('error', (err) => {
+      errors.push(err)
+      noteTrap(label, err)
+    })
+    const reader = Json.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+    try {
+      transport.emit('data', badBlock)
+      transport.emit('data', goodBlock)
+      const got = await withTimeout(reader.read(), READ_TIMEOUT_MS, `${label} read`)
+      checks++
+      if (got !== 'a') fail(label, `expected 'a', got ${valueText(got)}; input=${hex}`)
+      checks++
+      if (errors.length !== 1 || !(errors[0] instanceof Error)) {
+        fail(`${label} errors`, `expected 1 Error, got ${errors.length}: ${errors.map((err) => valueText(err)).join(', ')}; input=${hex}`)
+      }
+    } catch (err) {
+      if (!noteTrap(label, err)) fail(label, `${err.name}: ${err.message}; input=${hex}`)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+}
+
 function testCorruptFrames () {
   const serializer = new Json({ options: { copyBuffers: true } })
   try {
@@ -1287,6 +1413,8 @@ async function main () {
     await runSections([
       ['memory-bound', testMemoryBound],
       ['corrupt-frames', testCorruptFrames],
+      ['fast-loop-malformed-frames', testFastLoopMalformedFrames],
+      ['fast-loop-malformed-block-streams', testFastLoopMalformedBlockStreams],
       ['dictionary', () => testDictionary(namespace)],
       ['corrupt-block-streams', testCorruptBlockStreams],
       ['corrupt-frame-stream', testCorruptFrameStream],

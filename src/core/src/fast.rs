@@ -618,7 +618,9 @@ fn resolve_record_fast(
 }
 
 /// Safety: lane pointers are writable for the reservations made in
-/// `decode_root`; reads stay within `mp`, and `mp` does not overlap `b`.
+/// `decode_root`; every `from_raw_parts` slice below is bounded by `end`
+/// (`need!` checks the length before taking it), and `mp` does not overlap
+/// `b`, so appending to `b` never invalidates `src`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn fast_loop(
     w0: *mut u32,
@@ -649,6 +651,8 @@ unsafe fn fast_loop(
 
     macro_rules! emit {
         ($x:expr) => {{
+            // Safety: callers reserve one word per input byte plus one in
+            // `decode_root` (or `remaining + 2` in `decode_block_fast`).
             *w0.add(wi) = $x;
             wi += 1;
         }};
@@ -668,6 +672,8 @@ unsafe fn fast_loop(
                 emit!(((i as u32) << 4) | INT);
             } else {
                 emit!(F64);
+                // Safety: every F64 token consumes at least five input bytes,
+                // and `decode_root` reserves `end / 5 + 2` f64 entries.
                 *f0.add(fi) = v;
                 fi += 1;
             }
@@ -803,6 +809,7 @@ unsafe fn fast_loop(
                         _ => fallback!(token_start),
                     };
                     need!(len);
+                    // Safety: `need!` above guarantees `p + len <= end`.
                     let raw = std::slice::from_raw_parts(src.add(p), len);
                     if !(raw.is_ascii() || std::str::from_utf8(raw).is_ok()) {
                         fallback!(token_start);
@@ -947,6 +954,7 @@ unsafe fn fast_loop(
                             return Err(E_TAPE);
                         }
                         need!(len);
+                        // Safety: `need!` above guarantees `p + len <= end`.
                         let data = std::slice::from_raw_parts(src.add(p), len);
                         append_b!(data, token_start);
                         p += len;
@@ -1145,6 +1153,7 @@ unsafe fn fast_loop(
                             return Err(E_EXT);
                         }
                         need!(len);
+                        // Safety: `need!` above guarantees `p + len <= end`.
                         let data = std::slice::from_raw_parts(src.add(p), len);
                         let canon = bigint::canonical(data);
                         if canon.len() > MAX_PAYLOAD {
@@ -1174,6 +1183,9 @@ unsafe fn fast_loop(
                     }
                 }
                 if let Some((obj_pos, pairs, keys_start)) = new_map {
+                    if frames.try_reserve(1).is_err() {
+                        return Err(E_ALLOC);
+                    }
                     frames.push(FastFrame::Map {
                         remaining: (pairs as u64) * 2,
                         expecting_key: true,
@@ -1182,6 +1194,9 @@ unsafe fn fast_loop(
                         keys_start,
                     });
                 } else if add != 0 {
+                    if frames.try_reserve(1).is_err() {
+                        return Err(E_ALLOC);
+                    }
                     frames.push(FastFrame::Values { remaining: add });
                 }
                 loop {
