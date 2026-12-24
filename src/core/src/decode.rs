@@ -802,12 +802,15 @@ impl<'a> Decoder<'a> {
                 }
                 0xcf => {
                     let v = self.be(8)?;
-                    let canon = bigint::from_u64(v);
-                    if canon.len() > MAX_PAYLOAD {
-                        return Err(E_TAPE);
+                    let be = v.to_be_bytes();
+                    if be[0] & 0x80 != 0 {
+                        let mut tmp = [0u8; 9];
+                        tmp[1..].copy_from_slice(&be);
+                        self.append_b(&tmp)?;
+                        return self.push_word(word(BIGINT, 9));
                     }
-                    self.append_b(&canon)?;
-                    return self.push_word(word(BIGINT, canon.len()));
+                    self.append_b(&be)?;
+                    return self.push_word(word(BIGINT, 8));
                 }
                 0xd0 => {
                     let v = self.u8()? as i8 as f64;
@@ -822,13 +825,9 @@ impl<'a> Decoder<'a> {
                     return self.num(v);
                 }
                 0xd3 => {
-                    let v = self.be(8)? as i64;
-                    let canon = bigint::from_i64(v);
-                    if canon.len() > MAX_PAYLOAD {
-                        return Err(E_TAPE);
-                    }
-                    self.append_b(&canon)?;
-                    return self.push_word(word(BIGINT, canon.len()));
+                    let v = self.be(8)?;
+                    self.append_b(&v.to_be_bytes())?;
+                    return self.push_word(word(BIGINT, 8));
                 }
                 0xd9..=0xdb => unreachable!(),
                 _ => return Err(E_EXT),

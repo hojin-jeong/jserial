@@ -984,36 +984,23 @@ unsafe fn fast_loop(
                     }
                     0xcf => {
                         need!(8);
-                        let v = be64(src, p);
-                        p += 8;
-                        let bits = 64 - v.leading_zeros() as usize;
-                        let len = (bits + 8) >> 3;
-                        let be = v.to_be_bytes();
-                        if len == 9 {
+                        let bytes = &mp[p..p + 8];
+                        if *src.add(p) & 0x80 != 0 {
                             let mut tmp = [0u8; 9];
-                            tmp[1..].copy_from_slice(&be);
+                            tmp[1..].copy_from_slice(bytes);
                             append_b!(&tmp, token_start);
+                            emit!(word(BIGINT, 9));
                         } else {
-                            append_b!(&be[8 - len..], token_start);
+                            append_b!(bytes, token_start);
+                            emit!(word(BIGINT, 8));
                         }
-                        if len > MAX_PAYLOAD {
-                            return Err(E_TAPE);
-                        }
-                        emit!(word(BIGINT, len));
+                        p += 8;
                     }
                     0xd3 => {
                         need!(8);
-                        let v = be64(src, p) as i64;
+                        append_b!(&mp[p..p + 8], token_start);
                         p += 8;
-                        let x = if v < 0 { !(v as u64) } else { v as u64 };
-                        let bits = 64 - x.leading_zeros() as usize;
-                        let len = (bits + 8) >> 3;
-                        let be = (v as u64).to_be_bytes();
-                        append_b!(&be[8 - len..], token_start);
-                        if len > MAX_PAYLOAD {
-                            return Err(E_TAPE);
-                        }
-                        emit!(word(BIGINT, len));
+                        emit!(word(BIGINT, 8));
                     }
                     0xca => {
                         need!(4);

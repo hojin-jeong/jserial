@@ -279,13 +279,14 @@ impl Codec {
         Ok(())
     }
 
-    /// Append incoming BlockFrameStream bytes.
-    pub fn block_feed(&mut self, chunk: &[u8]) -> R<()> {
-        if self.recv.try_reserve(chunk.len()).is_err() {
+    /// Reserve room for `len` more receive bytes and return the write position.
+    pub fn block_reserve(&mut self, len: usize) -> R<*mut u8> {
+        if self.recv.try_reserve(len).is_err() {
             return Err(E_ALLOC);
         }
-        self.recv.extend_from_slice(chunk);
-        Ok(())
+        let at = self.recv.len();
+        self.recv.resize(at + len, 0);
+        Ok(unsafe { self.recv.as_mut_ptr().add(at) })
     }
 
     /// Bytes still needed before the block decoder can make progress: the rest

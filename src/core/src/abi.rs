@@ -21,8 +21,10 @@
 //!   `keys.len()` value nodes in shape key order
 //! * 9 BIN: payload is byte length; consumes bytes from `bytes`
 //! * 10 DATE: consumes one f64 (milliseconds since epoch, NaN = invalid Date)
-//! * 11 BIGINT: payload is byte length of minimal big-endian two's-complement
-//!   bytes; consumes bytes from `bytes` (at least one byte)
+//! * 11 BIGINT: payload is byte length of big-endian two's-complement bytes;
+//!   values in [-2^63, 2^63) use 8 bytes, [2^63, 2^64) use 9 bytes with a
+//!   leading zero, and larger values use minimal bytes; consumes bytes from
+//!   `bytes` (at least one byte)
 //! * 12 SET: payload is element count; followed by that many value nodes
 //! * 13 TYPED: payload is msgpackr typed-array code (0..10,16,17); followed by
 //!   one raw, untagged `u32` byte-length word; consumes bytes from `bytes`
@@ -92,9 +94,11 @@
 //!   `[u32 LE decompressed][u32 LE compressed][LZ4]` in `out`),
 //!   `js_seq_take_raw() -> status` (pending msgpack bytes in `out`),
 //!   `js_seq_append_raw(ptr, len) -> status` (append msgpack bytes),
-//! * `js_block_feed(ptr, len) -> status`, and `js_block_next() -> result`:
-//!   0 = need more input, 1 = one value decoded into tape, `0x100 | error` =
-//!   decode error (FLAG_SHAPES_OVER may be OR'd with 1).
+//! * `js_block_reserve(len) -> ptr` reserves `len` more receive bytes and
+//!   returns their offset (0 on allocation failure); the host writes the bytes
+//!   there. `js_block_next() -> result`: 0 = need more input, 1 = one value
+//!   decoded into tape, `0x100 | error` = decode error (FLAG_SHAPES_OVER may
+//!   be OR'd with 1).
 //! * `js_block_need() -> n`: additional input bytes the block decoder needs
 //!   before it can make progress (rest of the 8-byte header, then rest of the
 //!   current block or skipped payload, following its 64 MiB limit and header
@@ -508,19 +512,8 @@ pub extern "C" fn js_seq_take_raw() -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn js_block_feed(ptr: *const u8, len: usize) -> u32 {
-    if ptr.is_null() && len > 0 {
-        return E_EOF;
-    }
-    let bytes = if len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(ptr, len) }
-    };
-    match codec().block_feed(bytes) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+pub extern "C" fn js_block_reserve(len: usize) -> *mut u8 {
+    codec().block_reserve(len).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
