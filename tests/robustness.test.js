@@ -25,6 +25,13 @@ const lz4 = LZ4.createInstance()
 
 const CHILD_TIMEOUT_MS = 15000
 const READ_TIMEOUT_MS = 2000
+const RESYNC_READ_TIMEOUT_MS = 1000
+const COST_SEED = 0x5eed1234
+const COST_PAYLOAD_BYTES = 48
+const COST_COUNTS = [5000, 50000]
+const COST_RUNS = 3
+const COST_MAX_GROWTH = 4
+const COST_READ_TIMEOUT_MS = 8000
 const RANDOM_SEED = 0x51a7c0de
 const BLOCK_SEED = 0x0badf00d
 const SENTINEL_MARKER = 'jserial-stale-marker-7f3a9c2e'
@@ -70,6 +77,13 @@ function makeRng (seed) {
     state >>>= 0
     return state / 0x100000000
   }
+}
+
+function makeBytes (len, seed) {
+  const rng = makeRng(seed)
+  const bytes = Buffer.alloc(len)
+  for (let i = 0; i < len; i++) bytes[i] = Math.floor(rng() * 256)
+  return bytes
 }
 
 function isWasmTrap (err) {
@@ -891,6 +905,150 @@ async function testCorruptFrameStream () {
   }
 }
 
+const FRAME_GARBAGE_HEADERS = [
+  ['zeros-64', Buffer.alloc(64, 0)],
+  ['ones-64', Buffer.alloc(64, 1)],
+  ['bad-body-64', (() => {
+    const bytes = Buffer.alloc(64, 0)
+    bytes.set([1, 1, 0, 1, 0xff])
+    return bytes
+  })()],
+  ['oversize-header', Buffer.from([0, 4, 0x7f, 0xff, 0xff, 0xff])],
+]
+
+async function testFrameStreamResync () {
+  const values = [1, 2, 3, 4].map(i => ({ i, text: `resync-${i}`, bytes: Buffer.from([i, i + 1]) }))
+  for (const [name, garbage] of FRAME_GARBAGE_HEADERS) {
+    for (const [mode, joinCount] of [['separate', 0], ['joined', 2]]) {
+      const label = `frame-stream-resync-${name}-${mode}`
+      const serializer = new Json({ options: { copyBuffers: true } })
+      try {
+        const goodFrame = Buffer.from(serializer.serialize(RECOVERY_VALUE))
+        const frames = values.map(value => Buffer.from(serializer.serialize(value)))
+        const stream = new PassThrough({ highWaterMark: 1 << 20 })
+        const errors = []
+        let resolveFirstError
+        const firstError = new Promise(resolve => { resolveFirstError = resolve })
+        stream.on('error', (err) => {
+          errors.push(err)
+          noteTrap(label, err)
+          resolveFirstError()
+        })
+        const reader = Json.createFrameStream(serializer, stream)
+        try {
+          let failed = false
+          if (joinCount === 0) {
+            stream.write(garbage)
+          } else {
+            stream.write(Buffer.concat([garbage, ...frames.slice(0, joinCount)]))
+          }
+          try {
+            await withTimeout(firstError, RESYNC_READ_TIMEOUT_MS, `${label} error`)
+          } catch (err) {
+            if (!noteTrap(`${label} error`, err)) {
+              fail(`${label} error`, `${err.message}; garbage=${inputHex(garbage)}`)
+            }
+            failed = true
+          }
+          for (let i = joinCount; !failed && i < frames.length; i++) {
+            const pending = reader.read()
+            stream.write(frames[i])
+            let got
+            try {
+              got = await withTimeout(pending, RESYNC_READ_TIMEOUT_MS, `${label} good[${i}]`)
+            } catch (err) {
+              if (!noteTrap(`${label} good[${i}]`, err)) {
+                fail(`${label} good[${i}]`, `${err.message}; garbage=${inputHex(garbage)}`)
+              }
+              failed = true
+              break
+            }
+            if (!isDeepStrictEqual(got, values[i])) {
+              fail(`${label} good[${i}]`, `got ${valueText(got)}; garbage=${inputHex(garbage)}`)
+              failed = true
+              break
+            }
+          }
+          if (!failed) {
+            check(`${label} errors`, errors.length === 1,
+              `expected 1 error, got ${errors.length} (${errors.map(err => err.message).join(' | ')}); garbage=${inputHex(garbage)}`)
+            recover(serializer, label, goodFrame, inputHex(garbage))
+          }
+        } finally {
+          try { stream.destroy() } catch {}
+        }
+      } finally {
+        try { serializer.destroy() } catch {}
+      }
+    }
+  }
+}
+
+async function measureFrameCostRun (chunk, count, payload, label) {
+  const serializer = new Json({ options: { copyBuffers: true } })
+  const stream = new PassThrough({ highWaterMark: 1 << 24 })
+  const errors = []
+  stream.on('error', (err) => {
+    errors.push(err)
+    noteTrap(`${label} stream`, err)
+  })
+  const reader = Json.createFrameStream(serializer, stream)
+  try {
+    const pending = reader.readV(count)
+    const start = performance.now()
+    stream.write(chunk)
+    const values = await withTimeout(pending, COST_READ_TIMEOUT_MS, `${label} readV`)
+    const elapsed = performance.now() - start
+    if (errors.length > 0) throw errors[0]
+    if (!Array.isArray(values) || values.length !== count) {
+      throw new Error(`expected ${count} values, got ${values && values.length}`)
+    }
+    for (let i = 0; i < values.length; i++) {
+      if (!Buffer.isBuffer(values[i]) || !values[i].equals(payload)) {
+        throw new Error(`decoded value ${i} mismatch`)
+      }
+    }
+    return elapsed
+  } finally {
+    try { stream.destroy() } catch {}
+    try { serializer.destroy() } catch {}
+  }
+}
+
+async function testFrameStreamCost () {
+  const serializer = new Json({ options: { copyBuffers: true } })
+  try {
+    const payload = makeBytes(COST_PAYLOAD_BYTES, COST_SEED)
+    const rawFrame = serializer.serialize(payload)
+    if (rawFrame instanceof Error) throw rawFrame
+    const frame = Buffer.from(rawFrame)
+    const chunks = {}
+    for (const count of COST_COUNTS) {
+      const chunk = Buffer.allocUnsafe(frame.length * count)
+      for (let i = 0; i < count; i++) frame.copy(chunk, i * frame.length)
+      chunks[count] = chunk
+    }
+    const best = {}
+    for (const count of COST_COUNTS) {
+      let min = Infinity
+      for (let run = 0; run < COST_RUNS; run++) {
+        min = Math.min(min, await measureFrameCostRun(
+          chunks[count], count, payload, `frame-stream-cost-${count}`))
+      }
+      best[count] = min
+    }
+    const small = COST_COUNTS[0]
+    const large = COST_COUNTS[COST_COUNTS.length - 1]
+    const growth = (best[large] / large) / (best[small] / small)
+    check('frame-stream-cost linearity', Number.isFinite(growth) && growth <= COST_MAX_GROWTH,
+      `per-frame time grew ${growth.toFixed(2)}x from ${small} to ${large} frames ` +
+      `(limit ${COST_MAX_GROWTH}x; best ${small}=${best[small].toFixed(2)}ms, best ${large}=${best[large].toFixed(2)}ms; ` +
+      `seed=0x${COST_SEED.toString(16)}, frame=${inputHex(frame)})`)
+  } finally {
+    try { serializer.destroy() } catch {}
+  }
+}
+
 async function runSections (sections) {
   for (const [label, fn] of sections) {
     try {
@@ -910,6 +1068,8 @@ async function main () {
       ['dictionary', () => testDictionary(namespace)],
       ['corrupt-block-streams', testCorruptBlockStreams],
       ['corrupt-frame-stream', testCorruptFrameStream],
+      ['frame-stream-resync', testFrameStreamResync],
+      ['frame-stream-cost', testFrameStreamCost],
     ])
     process.stdout.write(JSON.stringify({ checks, failures }) + '\n')
     return
