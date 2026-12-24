@@ -4,24 +4,25 @@
 //! The pure Rust API in this module is used by the native Rust binding; the
 //! C ABI exports in `abi` are shared by the JS and Go hosts.
 
-pub mod abi;
-pub mod bigint;
-pub mod date;
-pub mod decode;
-pub mod encode;
-pub mod error;
-pub mod json;
-pub mod lz4;
-pub mod shape;
-pub mod tape;
-pub mod util;
+mod abi;
+mod bigint;
+mod date;
+mod decode;
+mod encode;
+mod error;
+mod json;
+mod lz4;
+mod shape;
+mod tape;
+mod util;
+mod value;
 
-pub use decode::{decode_frame_to_tape, decode_one_from_mp, DecodeMode};
-pub use encode::{encode_tape, EncodeMode};
-pub use error::*;
-pub use tape::{Codec, DictState};
+pub use value::{BigInt, Codec, Error, Value};
 
-use crate::tape::{payload, SlotKeys, ARR, STR, T_MASK};
+use crate::decode::{decode_frame_to_tape, decode_one_from_mp, DecodeMode};
+use crate::encode::{encode_tape, EncodeMode};
+use crate::error::*;
+use crate::tape::{payload, Codec as InnerCodec, SlotKeys, ARR, STR, T_MASK};
 use crate::util::{hdr, put_str, str_end};
 
 #[cfg(target_arch = "wasm32")]
@@ -29,10 +30,10 @@ use crate::util::{hdr, put_str, str_end};
 static ALLOC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 
 /// Result of `block_next`: no complete value yet, one value decoded, or an error.
-pub const BLOCK_NEED_MORE: u32 = 0;
-pub const BLOCK_VALUE: u32 = 1;
+pub(crate) const BLOCK_NEED_MORE: u32 = 0;
+pub(crate) const BLOCK_VALUE: u32 = 1;
 
-impl Codec {
+impl InnerCodec {
     fn ensure_out_len(&mut self, need: usize) -> R<()> {
         if self.out.len() < need {
             let add = need - self.out.len();
