@@ -1440,6 +1440,153 @@ async function testBlockCopyBuffersMulti (Old, Candidate) {
   }
 }
 
+const PACK_EXT_SIZES = [1, 2, 4, 5, 8, 16, 17, 300]
+
+class PackExt {
+  constructor (payload) {
+    this.payload = Buffer.from(payload)
+  }
+}
+
+function registerPackExtension (Lib) {
+  if (typeof Lib.addExtension !== 'function') throw new Error('addExtension is unavailable')
+  Lib.addExtension({
+    Class: PackExt,
+    type: 35,
+    pack (value) {
+      return Buffer.from(value.payload)
+    },
+    unpack (data) {
+      return new PackExt(Buffer.from(data))
+    },
+  })
+}
+
+function assertPackExt (got, expected, context) {
+  if (got instanceof Error && !(got instanceof PackExt)) {
+    throw new Error(`${context}: ${got.name}: ${got.message}`)
+  }
+  if (!(got instanceof PackExt)) throw new Error(`${context}: expected PackExt, got ${valueText(got)}`)
+  if (Object.getPrototypeOf(got) !== PackExt.prototype) throw new Error(`${context}: wrong PackExt prototype`)
+  if (!Buffer.from(got.payload).equals(Buffer.from(expected.payload))) {
+    throw new Error(`${context}: payload expected ${expected.payload.length} bytes, got ${got.payload.length}`)
+  }
+}
+
+function makeBlockPair (Writer, Reader, context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const writer = Writer.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  const reader = Reader.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  return { context, transport, errors, writer, reader }
+}
+
+function destroyBlockPair (pair) {
+  try { pair.writer.destroy() } catch {}
+  try { pair.reader.destroy() } catch {}
+  try { pair.transport.destroy() } catch {}
+}
+
+async function sendBlockValue (pair, value, context) {
+  await withTimeout(pair.writer.write(value), 5000, `${context} write`)
+  await withTimeout(pair.writer.flush(), 5000, `${context} flush`)
+  const got = await withTimeout(pair.reader.read(), 5000, `${context} read`)
+  if (pair.errors.length > 0) throw new Error(`${context}: stream error ${pair.errors[0].message}`)
+  return got
+}
+
+async function sendBlockPackValues (pair, values, context) {
+  for (const value of values) {
+    await withTimeout(pair.writer.write(value), 5000, `${context} write`)
+  }
+  await withTimeout(pair.writer.flush(), 5000, `${context} flush`)
+  for (let i = 0; i < values.length; i++) {
+    const got = await withTimeout(pair.reader.read(), 5000, `${context} read[${i}]`)
+    if (pair.errors.length > 0) throw new Error(`${context}: stream error ${pair.errors[0].message}`)
+    assertPackExt(got, values[i], `${context} item=${i} size=${values[i].payload.length}`)
+  }
+}
+
+async function extensionChildMain (caseName) {
+  if (!process.env.JSERIAL_OLD) throw new Error('JSERIAL_OLD required for extension child')
+  const Old = require(path.resolve(process.env.JSERIAL_OLD))
+  const New = require(CANDIDATE_PATH)
+  if (!['before-stream', 'after-stream', 'after-messages'].includes(caseName)) {
+    throw new Error(`unknown extension child case: ${caseName}`)
+  }
+  const values = PACK_EXT_SIZES.map((size, index) =>
+    new PackExt(Buffer.from(Array.from({ length: size }, (_, j) => (j + index * 17) & 0xff))))
+  if (caseName === 'before-stream') {
+    registerPackExtension(Old)
+    registerPackExtension(New)
+  }
+  const directions = [
+    ['old->new', Old, New],
+    ['new->old', New, Old],
+  ]
+  const pairs = directions.map(([label, Writer, Reader]) =>
+    makeBlockPair(Writer, Reader, `${caseName} direction=${label}`))
+  try {
+    if (caseName === 'after-stream') {
+      registerPackExtension(Old)
+      registerPackExtension(New)
+    }
+    if (caseName === 'after-messages') {
+      for (const pair of pairs) {
+        const before = { shapeKey: 'before', id: 1, nested: { flag: true } }
+        const got = await sendBlockValue(pair, before, `${pair.context} before-registration`)
+        const issue = compareValues(got, before)
+        if (issue) throw new Error(`${pair.context} before-registration: ${issue}`)
+      }
+      registerPackExtension(Old)
+      registerPackExtension(New)
+    }
+    for (const pair of pairs) {
+      await sendBlockPackValues(pair, values, `${pair.context} block`)
+      if (caseName === 'after-messages') {
+        const after = { shapeKey: 'before', id: 2, nested: { flag: false } }
+        const got = await sendBlockValue(pair, after, `${pair.context} after-registration`)
+        const issue = compareValues(got, after)
+        if (issue) throw new Error(`${pair.context} after-registration: ${issue}`)
+      }
+    }
+  } finally {
+    for (const pair of pairs) destroyBlockPair(pair)
+  }
+  for (const [label, Writer, Reader] of directions) {
+    const serializer = new Writer({ options: { copyBuffers: true } })
+    const reader = new Reader({ options: { copyBuffers: true } })
+    try {
+      for (let i = 0; i < values.length; i++) {
+        const frame = serializer.serialize(values[i])
+        if (frame instanceof Error) throw frame
+        const got = reader.deserialize(frame)
+        assertPackExt(got, values[i], `${caseName} ordinary direction=${label} item=${i} size=${values[i].payload.length}`)
+      }
+    } finally {
+      try { serializer.destroy && serializer.destroy() } catch {}
+      try { reader.destroy && reader.destroy() } catch {}
+    }
+  }
+  process.stdout.write(`PASS extension child ${caseName}\n`)
+}
+
+function testExtensionPackers () {
+  for (const caseName of ['before-stream', 'after-stream', 'after-messages']) {
+    const result = spawnSync(process.execPath, [__filename, '--extension-child', caseName], {
+      encoding: 'utf8',
+      env: { ...process.env, JSERIAL_OLD: process.env.JSERIAL_OLD || '' },
+      timeout: 30000,
+    })
+    checks++
+    if (result.status !== 0) {
+      const output = (result.stderr || result.stdout || '').trim().split('\n').slice(0, 3).join(' | ')
+      fail(`extension-packers case=${caseName}`, output || `child exited ${result.status}`)
+    }
+  }
+}
+
 function testMsgpackrNotLoaded () {
   const result = spawnSync(process.execPath, [__filename, '--no-msgpackr-child'], {
     encoding: 'utf8',
@@ -1692,6 +1839,7 @@ async function main () {
   await testBlockStreams(Old, Candidate)
   await testBlockPackrOptions(Old, Candidate)
   await testBlockCopyBuffersMulti(Old, Candidate)
+  testExtensionPackers()
   testMsgpackrNotLoaded()
   testNoCodegenChild()
   testNativeAccelerationStates()
@@ -1714,7 +1862,9 @@ if (require.main === module) {
         ? codegenChildMain
         : mode === '--native-child'
           ? nativeChildMain
-          : main
+          : mode === '--extension-child'
+            ? async () => extensionChildMain(process.argv[3])
+            : main
   Promise.resolve().then(run).catch((err) => {
     console.error(err && err.stack ? err.stack : String(err))
     process.exit(1)
