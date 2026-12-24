@@ -449,7 +449,6 @@ pub fn encode_tape_many(codec: &mut Codec) -> R<u32> {
         }
         return Ok(0);
     }
-    let block_start = block.len();
     let w_slice: &[u32] = w;
     let f_slice: &[f64] = f;
     let s_slice: &[u8] = s;
@@ -467,25 +466,31 @@ pub fn encode_tape_many(codec: &mut Codec) -> R<u32> {
         dict_enc,
         block,
     );
-    let result = (|| -> R<()> {
-        let mut i = 1usize;
-        for _ in 0..count {
-            i = enc.encode_subtree(i, 1)?;
-        }
-        if i != w_slice.len()
-            || enc.fi != f_slice.len()
-            || enc.si != s_slice.len()
-            || enc.bi != b_slice.len()
-        {
-            return Err(E_TAPE);
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => Ok(count as u32),
-        Err(e) => {
-            enc.mp.truncate(block_start);
-            Err(e)
+    let mut i = 1usize;
+    let mut failure = None;
+    for _ in 0..count {
+        let before = enc.mp.len();
+        match enc.encode_subtree(i, 1) {
+            Ok(next) => i = next,
+            Err(e) => {
+                enc.mp.truncate(before);
+                failure = Some(e);
+                break;
+            }
         }
     }
+    if failure.is_none()
+        && (i != w_slice.len()
+            || enc.fi != f_slice.len()
+            || enc.si != s_slice.len()
+            || enc.bi != b_slice.len())
+    {
+        failure = Some(E_TAPE);
+    }
+    if let Some(e) = failure {
+        // Later writes must re-emit record definitions for a clean stream.
+        *enc.seq_enc = SeqEnc::default();
+        return Err(e);
+    }
+    Ok(count as u32)
 }
