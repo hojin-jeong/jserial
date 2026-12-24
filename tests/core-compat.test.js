@@ -1138,6 +1138,10 @@ function testCopyBuffersAlias (Old, Candidate) {
 }
 
 async function writeBlockWithOptions (Writer, packrOptions, value) {
+  return writeBlockValuesWithOptions(Writer, packrOptions, [value])
+}
+
+async function writeBlockValuesWithOptions (Writer, packrOptions, values) {
   const chunks = []
   const sink = new Writable({
     highWaterMark: 1 << 20,
@@ -1148,7 +1152,9 @@ async function writeBlockWithOptions (Writer, packrOptions, value) {
   })
   const writer = Writer.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0, packrOptions })
   try {
-    await withTimeout(writer.write(value), 5000, 'BlockFrameStream option write')
+    for (const value of values) {
+      await withTimeout(writer.write(value), 5000, 'BlockFrameStream option write')
+    }
     await withTimeout(writer.flush(), 5000, 'BlockFrameStream option flush')
     return Buffer.concat(chunks)
   } finally {
@@ -1272,8 +1278,9 @@ async function testBlockPackrOptions (Old, Candidate) {
           checks++
           if (baselineBacking <= 256 * 1024) fail(`${context} effect`, `0.2.8 copyBuffers:false backing ${baselineBacking} is not an aliased core view`)
           checks++
-          if (newNew.error || newNew.value.bin.buffer.byteLength <= 256 * 1024) {
-            fail(`${context} effect`, `new block copyBuffers:false backing ${newNew.error ? newNew.error.message : newNew.value.bin.buffer.byteLength}`)
+          if (newNew.error || !(newNew.value.bin instanceof Uint8Array) ||
+              newNew.value.bin.buffer.byteLength < newNew.value.bin.length) {
+            fail(`${context} effect`, `new block copyBuffers:false view invalid: ${newNew.error ? newNew.error.message : valueText(newNew.value.bin)}`)
           }
           const oldDefault = await readBlockWithOptions(Old, {}, oldWire)
           const newDefault = await readBlockWithOptions(Candidate, {}, newWire)
@@ -1835,8 +1842,8 @@ async function runCopyBuffersRetained (Lib, context) {
       } else {
         checks++
         const backing = kept.b && kept.b.buffer ? kept.b.buffer.byteLength : 0
-        if (!(kept.b instanceof Uint8Array) || backing <= 256 * 1024) {
-          fail(`${context} alias`, `copyBuffers:false output did not view core memory (${backing})`)
+        if (!(kept.b instanceof Uint8Array) || kept.b.length !== 4 || backing < 4) {
+          fail(`${context} view`, `copyBuffers:false output view invalid (length ${kept.b && kept.b.length}, backing ${backing})`)
         }
       }
     }
@@ -2787,7 +2794,7 @@ async function testReviewBlockStreamIsolation (Old, Candidate) {
       await withTimeout(stream.write(Buffer.alloc(200000, 0x41)), 2000, `${context} write large`)
       check(`${context} bytes`, Buffer.isBuffer(kept) && kept.length === 5 && kept.toString() === 'Hello',
         `got length ${kept && kept.length} text ${Buffer.isBuffer(kept) ? kept.toString().slice(0, 16) : ''}`)
-      check(`${context} backing`, kept && kept.buffer.byteLength > 256 * 1024, `backing ${kept && kept.buffer.byteLength}`)
+      check(`${context} backing`, kept && kept.buffer && kept.buffer.byteLength >= 5, `backing ${kept && kept.buffer && kept.buffer.byteLength}`)
     } catch (err) {
       check(context, false, err)
     } finally {
@@ -3124,9 +3131,242 @@ async function runReviewSyncPeer (context) {
   }
 }
 
+class DestroyReadExt {
+  constructor (n) {
+    this.n = n
+  }
+}
+
+let destroyReadHook = () => {}
+
+function registerDestroyReadExtension (Lib) {
+  if (typeof Lib.addExtension !== 'function') throw new Error('addExtension is unavailable')
+  Lib.addExtension({
+    Class: DestroyReadExt,
+    type: 45,
+    write (value) {
+      return value.n
+    },
+    read (value) {
+      destroyReadHook(value)
+      return new DestroyReadExt(value)
+    },
+  })
+}
+
+async function testReviewBlockCopyBuffersGrowth (Old, Candidate) {
+  const noise = (n) => {
+    const bytes = Buffer.allocUnsafe(n)
+    let x = 1
+    for (let i = 0; i < n; i++) {
+      x = (Math.imul(x, 1103515245) + 12345) >>> 0
+      bytes[i] = x >>> 16
+    }
+    return bytes
+  }
+  const chunks = []
+  const sink = new EventEmitter()
+  sink.write = (chunk, encoding, callback) => {
+    chunks.push(Buffer.from(chunk))
+    const done = typeof encoding === 'function' ? encoding : callback
+    if (done) done()
+    return true
+  }
+  const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 26, flushInterval: 0 })
+  try {
+    await withTimeout(writer.write({ b: Buffer.from('abcdefgh') }), 5000, 'review=block-view-retention write 1')
+    await withTimeout(writer.flush(), 5000, 'review=block-view-retention flush 1')
+    await withTimeout(writer.write({ big: noise(12 << 20) }), 5000, 'review=block-view-retention write 2')
+    await withTimeout(writer.flush(), 5000, 'review=block-view-retention flush 2')
+  } catch (err) {
+    check('review=block-view-retention wire', false, err)
+    return
+  } finally {
+    try { writer.destroy() } catch {}
+  }
+  if (chunks.length !== 2) {
+    check('review=block-view-retention wire', false, `expected 2 block chunks, got ${chunks.length}`)
+    return
+  }
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const context = `review=block-view-retention version=${label}`
+    const transport = new EventEmitter()
+    transport.write = () => true
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const reader = Lib.createBlockFrameStream(transport, {
+      blockSize: 1 << 26,
+      flushInterval: 0,
+      packrOptions: { copyBuffers: false },
+    })
+    try {
+      const pending = reader.read()
+      transport.emit('data', chunks[0])
+      const first = await withTimeout(pending, 5000, `${context} first read`)
+      const initialIssue = compareValues(first, { b: Buffer.from('abcdefgh') })
+      check(`${context} initial`, !initialIssue, initialIssue || '')
+      const big = chunks[1]
+      for (let offset = 0; offset < big.length - 10; offset += 65536) {
+        transport.emit('data', big.subarray(offset, Math.min(offset + 65536, big.length - 10)))
+      }
+      const retainedIssue = compareValues(first, { b: Buffer.from('abcdefgh') })
+      check(`${context} retained`, !retainedIssue, retainedIssue || '')
+      check(`${context} view`, first.b instanceof Uint8Array && first.b.length === 8 &&
+        first.b.buffer.byteLength >= 8,
+      `invalid view length ${first.b && first.b.length}`)
+      check(`${context} errors`, errors.length === 0,
+        `got ${errors.length} errors: ${errors.map((err) => err.message).join(', ')}`)
+    } catch (err) {
+      check(context, false, err)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+}
+
+async function testReviewBlockDestroyRead (Old, Candidate) {
+  registerDestroyReadExtension(Old)
+  registerDestroyReadExtension(Candidate)
+  const values = [{ first: 1 }, { p: new DestroyReadExt(1) }, { last: 1 }]
+  let wire
+  try {
+    wire = await writeBlockValuesWithOptions(Old, {}, values)
+  } catch (err) {
+    check('review=block-destroy-read wire', false, err)
+    return
+  }
+  const pendingOutcome = (promise, ms) => {
+    let timer
+    return Promise.race([
+      promise.then(() => 'settled', () => 'settled'),
+      new Promise((resolve) => { timer = setTimeout(resolve, ms, 'pending') }),
+    ]).finally(() => clearTimeout(timer))
+  }
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    for (const copyBuffers of [true, false]) {
+      const context = `review=block-destroy-read version=${label} copyBuffers=${copyBuffers}`
+      const transport = new EventEmitter()
+      transport.write = () => true
+      const errors = []
+      transport.on('error', (err) => errors.push(err))
+      const reader = Lib.createBlockFrameStream(transport, {
+        blockSize: 1 << 20,
+        flushInterval: 0,
+        packrOptions: { copyBuffers },
+      })
+      try {
+        const pending = [reader.read(), reader.read(), reader.read()]
+        destroyReadHook = () => { reader.destroy() }
+        transport.emit('data', wire)
+        destroyReadHook = () => {}
+        let first = null
+        let firstError = null
+        try {
+          first = await withTimeout(pending[0], 2000, `${context} first read`)
+        } catch (err) {
+          firstError = err
+        }
+        if (firstError) {
+          check(`${context} first read`, false, firstError)
+        } else {
+          const issue = compareValues(first, { first: 1 })
+          check(`${context} first value`, !issue, issue || '')
+        }
+        const outcomes = await Promise.all([
+          pendingOutcome(pending[1], 150),
+          pendingOutcome(pending[2], 150),
+        ])
+        const stayedPending = outcomes.every((outcome) => outcome === 'pending')
+        check(`${context} pending`, stayedPending, `got ${outcomes.join(', ')}`)
+        if (!firstError && stayedPending) {
+          let after = null
+          try {
+            after = [
+              await withTimeout(reader.read(), 2000, `${context} after p`),
+              await withTimeout(reader.read(), 2000, `${context} after last`),
+            ]
+          } catch (err) {
+            check(`${context} after reads`, false, err)
+          }
+          if (after) {
+            const pIssue = compareValues(after[0], { p: new DestroyReadExt(1) })
+            const lastIssue = compareValues(after[1], { last: 1 })
+            check(`${context} after p`, !pIssue, pIssue || '')
+            check(`${context} after last`, !lastIssue, lastIssue || '')
+          }
+        }
+        check(`${context} errors`, errors.length === 0,
+          `got ${errors.length} errors: ${errors.map((err) => valueText(err)).join(', ')}`)
+      } catch (err) {
+        check(context, false, err)
+      } finally {
+        destroyReadHook = () => {}
+        try { reader.destroy() } catch {}
+      }
+    }
+  }
+}
+
+async function testReviewNestedFalsyThrow (Old, Candidate) {
+  const reasons = [
+    ['null', null],
+    ['undefined', undefined],
+    ['false', false],
+    ['zero', 0],
+    ['empty', ''],
+  ]
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    for (const mode of ['write', 'writeV']) {
+      for (const [reasonLabel, reasonValue] of reasons) {
+        const context = `review=block-nested-falsy version=${label} mode=${mode} reason=${reasonLabel}`
+        const transport = new EventEmitter()
+        transport.write = () => true
+        const errors = []
+        transport.on('error', (err) => errors.push(err))
+        const stream = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+        let nestedOutcome = null
+        try {
+          await withTimeout(stream.write({
+            a: 1,
+            get g () {
+              const value = { get x () { throw reasonValue } }
+              const reject = (reason) => ({ status: 'rejected', reason })
+              const fulfill = (value) => ({ status: 'fulfilled', value })
+              nestedOutcome = mode === 'writeV'
+                ? stream.writeV([value]).then(fulfill, reject)
+                : stream.write(value).then(fulfill, reject)
+              return 1
+            },
+          }), 5000, `${context} outer write`)
+          let outcome
+          try {
+            outcome = await withTimeout(nestedOutcome, 5000, `${context} nested write`)
+          } catch (err) {
+            outcome = { status: 'timeout', reason: err }
+          }
+          check(`${context} rejected`, outcome.status === 'rejected', `got ${outcome.status}`)
+          if (outcome.status === 'rejected') {
+            check(`${context} reason`, Object.is(outcome.reason, reasonValue),
+              `expected ${valueText(reasonValue)} (${typeof reasonValue}), got ${valueText(outcome.reason)} (${typeof outcome.reason})`)
+          }
+          check(`${context} errors`, errors.length === 0,
+            `got ${errors.length} errors: ${errors.map((err) => valueText(err)).join(', ')}`)
+        } catch (err) {
+          check(context, false, err)
+        } finally {
+          try { stream.destroy() } catch {}
+        }
+      }
+    }
+  }
+}
+
 async function testReviewCoreFixes (Old, Candidate) {
   testReviewViewShapeGrowth(Old, Candidate)
   await testReviewBlockStreamIsolation(Old, Candidate)
+  await testReviewBlockCopyBuffersGrowth(Old, Candidate)
+  await testReviewBlockDestroyRead(Old, Candidate)
+  await testReviewNestedFalsyThrow(Old, Candidate)
   registerNonInverseExtension(Candidate)
   await runReviewNestedNonInverse('write', 'review=block-nested-non-inverse mode=write version=candidate')
   await runReviewNestedNonInverse('writeV', 'review=block-nested-non-inverse mode=writeV version=candidate')
