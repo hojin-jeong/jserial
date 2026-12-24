@@ -518,14 +518,17 @@ pub extern "C" fn js_block_next() -> u32 {
     }
     let res = match c.block_next() {
         Ok(0) => 0,
-        Ok(_) => {
-            c.shapes.mark_over();
-            if c.shapes.over {
-                1 | FLAG_SHAPES_OVER
-            } else {
-                1
+        Ok(_) => match c.ensure_aux() {
+            Ok(()) => {
+                c.shapes.mark_over();
+                if c.shapes.over {
+                    1 | FLAG_SHAPES_OVER
+                } else {
+                    1
+                }
             }
-        }
+            Err(e) => 0x100 | e,
+        },
         Err(e) => {
             if e & 0x4000_0000 != 0 {
                 0x100 | (e & 0x00ff_ffff)
@@ -550,17 +553,23 @@ pub extern "C" fn js_block_next_batch() -> u32 {
     }
     let res = match c.block_next_batch() {
         Ok(0) => 0,
-        Ok(n) => {
-            c.shapes.mark_over();
-            let mut res = n & 0x3fff_ffff;
-            if c.shapes.over {
-                res |= 0x4000_0000;
+        Ok(n) => match c.ensure_aux() {
+            Ok(()) => {
+                c.shapes.mark_over();
+                let mut res = n & 0x3fff_ffff;
+                if c.shapes.over {
+                    res |= 0x4000_0000;
+                }
+                if c.block_error != 0 {
+                    res |= 0x8000_0000;
+                }
+                res
             }
-            if c.block_error != 0 {
-                res |= 0x8000_0000;
+            Err(e) => {
+                c.block_error = e;
+                0x8000_0000
             }
-            res
-        }
+        },
         Err(e) => {
             c.block_error = e;
             0x8000_0000
@@ -669,14 +678,17 @@ pub extern "C" fn js_frame_next(max_data: usize) -> u32 {
     let res = match c.frame_next(max_data) {
         Ok(frame::FRAME_NEED_MORE) => 0,
         Ok(frame::FRAME_TOO_LARGE) => 2,
-        Ok(_) => {
-            c.shapes.mark_over();
-            if c.shapes.over {
-                1 | FLAG_SHAPES_OVER
-            } else {
-                1
+        Ok(_) => match c.ensure_aux() {
+            Ok(()) => {
+                c.shapes.mark_over();
+                if c.shapes.over {
+                    1 | FLAG_SHAPES_OVER
+                } else {
+                    1
+                }
             }
-        }
+            Err(e) => 0x100 | e,
+        },
         Err(e) => {
             if e & 0x4000_0000 != 0 {
                 0x100 | (e & 0x00ff_ffff)
@@ -720,7 +732,7 @@ pub extern "C" fn js_decode(ptr: *const u8, len: usize) -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    let res = c.decode_frame(frame, DecodeMode::Normal);
+    let res = c.decode_frame(frame, DecodeMode::Normal).and_then(|()| c.ensure_aux());
     finish_sync(c, res)
 }
 
@@ -734,7 +746,7 @@ pub extern "C" fn js_decode_with_dict(ptr: *const u8, len: usize) -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    let res = c.decode_frame(frame, DecodeMode::Dict);
+    let res = c.decode_frame(frame, DecodeMode::Dict).and_then(|()| c.ensure_aux());
     finish_sync(c, res)
 }
 

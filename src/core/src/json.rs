@@ -408,6 +408,24 @@ pub fn push_json_string(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
 }
 
+pub fn json_key_array_len(keys: &[String]) -> usize {
+    let mut len = 2;
+    for (i, s) in keys.iter().enumerate() {
+        if i > 0 {
+            len += 1;
+        }
+        len += 2;
+        for ch in s.chars() {
+            len += match ch {
+                '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+                c if (c as u32) < 0x20 => 6,
+                c => c.len_utf8(),
+            };
+        }
+    }
+    len
+}
+
 fn push_json_number(out: &mut Vec<u8>, v: f64) {
     if !v.is_finite() {
         out.extend_from_slice(b"null");

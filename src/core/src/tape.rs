@@ -331,6 +331,19 @@ impl Codec {
         }
     }
 
+    /// Reserve `aux` for any shape-key JSON so JS shape lookups cannot grow
+    /// WASM memory after decode hands out binary views.
+    pub fn ensure_aux(&mut self) -> crate::error::R<()> {
+        let need = self.shapes.max_json_keys;
+        if self.aux.capacity() < need {
+            self.aux.clear();
+            if self.aux.try_reserve(need).is_err() {
+                return Err(crate::error::E_ALLOC);
+            }
+        }
+        Ok(())
+    }
+
     pub fn shape_limit_note(&mut self) -> u32 {
         self.shapes.mark_over();
         if self.shapes.over {
