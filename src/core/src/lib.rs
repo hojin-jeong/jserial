@@ -228,6 +228,18 @@ impl Codec {
         Ok(())
     }
 
+    /// Append already-packed msgpack bytes to the pending block.
+    pub fn seq_append_raw(&mut self, mp: &[u8]) -> R<usize> {
+        if mp.is_empty() {
+            return Ok(self.block.len());
+        }
+        if self.block.try_reserve(mp.len()).is_err() {
+            return Err(E_ALLOC);
+        }
+        self.block.extend_from_slice(mp);
+        Ok(self.block.len())
+    }
+
     /// Append incoming BlockFrameStream bytes.
     pub fn block_feed(&mut self, chunk: &[u8]) -> R<()> {
         if self.recv.try_reserve(chunk.len()).is_err() {
@@ -337,6 +349,68 @@ impl Codec {
                         continue;
                     }
                 }
+            }
+        }
+    }
+
+    /// Read the next raw decompressed block into `self.out` for a host-side
+    /// unpacker. Returns `BLOCK_VALUE` with one compressed-framed block in
+    /// `out`, `BLOCK_NEED_MORE` when more bytes are required, or an error.
+    pub fn block_next_raw(&mut self) -> R<u32> {
+        loop {
+            let avail = self.recv.len().saturating_sub(self.recv_pos);
+            if avail < 8 {
+                self.compact_recv();
+                return Ok(BLOCK_NEED_MORE);
+            }
+            let p = self.recv_pos;
+            let dec_len = u32::from_le_bytes([
+                self.recv[p],
+                self.recv[p + 1],
+                self.recv[p + 2],
+                self.recv[p + 3],
+            ]) as usize;
+            let comp_len = u32::from_le_bytes([
+                self.recv[p + 4],
+                self.recv[p + 5],
+                self.recv[p + 6],
+                self.recv[p + 7],
+            ]) as usize;
+            const MAX_BLOCK: usize = 64 * 1024 * 1024;
+            if dec_len > MAX_BLOCK || comp_len > MAX_BLOCK {
+                self.recv_pos = p + 8;
+                self.compact_recv();
+                continue;
+            }
+            let total = match 8usize.checked_add(comp_len) {
+                Some(t) => t,
+                None => {
+                    self.recv_pos = p + 8;
+                    self.compact_recv();
+                    continue;
+                }
+            };
+            if avail < total {
+                self.compact_recv();
+                return Ok(BLOCK_NEED_MORE);
+            }
+            if dec_len == 0 {
+                self.recv_pos = p + total;
+                self.compact_recv();
+                continue;
+            }
+            self.ensure_out_len(dec_len)?;
+            let compressed = &self.recv[p + 8..p + total];
+            let dec = lz4_flex::decompress_into(compressed, &mut self.out[..dec_len]);
+            self.recv_pos = p + total;
+            self.compact_recv();
+            match dec {
+                Ok(written) if written == dec_len => {
+                    self.out_start = 0;
+                    self.out_len = dec_len;
+                    return Ok(BLOCK_VALUE);
+                }
+                _ => continue,
             }
         }
     }

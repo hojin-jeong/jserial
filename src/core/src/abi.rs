@@ -400,6 +400,24 @@ pub extern "C" fn js_seq_flush() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn js_seq_append_raw(ptr: *const u8, len: usize) -> u32 {
+    if ptr.is_null() && len > 0 {
+        return E_EOF;
+    }
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    let c = codec();
+    c.json.clear();
+    match c.seq_append_raw(bytes) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn js_block_feed(ptr: *const u8, len: usize) -> u32 {
     if ptr.is_null() && len > 0 {
         return E_EOF;
@@ -433,6 +451,24 @@ pub extern "C" fn js_block_next() -> u32 {
                 1
             }
         }
+        Err(e) => {
+            if e & 0x4000_0000 != 0 {
+                0x100 | (e & 0x00ff_ffff)
+            } else {
+                0x100 | e
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_next_raw() -> u32 {
+    let c = codec();
+    c.json.clear();
+    c.out_len = 0;
+    match c.block_next_raw() {
+        Ok(0) => 0,
+        Ok(_) => 1,
         Err(e) => {
             if e & 0x4000_0000 != 0 {
                 0x100 | (e & 0x00ff_ffff)
