@@ -38,6 +38,19 @@ const BLOCK_BENCH = { warmupRounds: 1000, measureRounds: 801 }
 const BLOCK_TRIALS = 5
 const TABLE_BENCH = { targetBlockMs: 20, warmupRounds: 2, measureRounds: 9 }
 const TABLE_STREAM_BENCH = { warmupRounds: 20, measureRounds: 61 }
+// Kept-open stream cases warm their streams adaptively before the measured
+// rounds, so measure() runs only the recorded rounds for them. Each trial uses
+// fresh streams in an isolated child process so per-process JIT layout noise
+// does not bias the baseline/candidate ratio.
+const KEPT_TRIALS = 3
+const KEPT_BENCH = { warmupRounds: 0, measureRounds: 501 }
+const KEPT_WARMUP = {
+    windowRounds: 100,
+    minRounds: 200,
+    maxRounds: 1200,
+    tolerance: 0.05,
+    stableWindows: 2
+}
 
 const ROLES_EN = ['admin', 'editor', 'viewer']
 const CITIES_EN = ['Seoul', 'Busan', 'Daegu', 'Incheon']
@@ -262,10 +275,17 @@ function openStream(JsonSerializer, kind, capture, serializer = kind === 'frame'
     return { stream, frame, serializer }
 }
 
-async function captureWire(JsonSerializer, kind, msgs) {
+async function captureWire(JsonSerializer, kind, msgs, perBlock = false) {
     const { stream, frame, serializer } = openStream(JsonSerializer, kind, true)
-    await frame.writeV(msgs)
-    if (kind === 'block') await frame.flush()
+    if (perBlock) {
+        for (let i = 0; i < msgs.length; i++) {
+            await frame.write(msgs[i])
+            await frame.flush()
+        }
+    } else {
+        await frame.writeV(msgs)
+        if (kind === 'block') await frame.flush()
+    }
     if (serializer) serializer.destroy()
     else frame.destroy()
     return { chunks: stream.chunks, bytes: stream.bytes }
@@ -448,6 +468,170 @@ async function streamPair(ctx, kind, action) {
     }
 }
 
+function feedChunks(stream, chunks) {
+    for (let i = 0; i < chunks.length; i++) stream.emit('data', chunks[i])
+}
+
+function destroyStreamSide(side) {
+    if (side.serializer) side.serializer.destroy()
+    else side.frame.destroy()
+}
+
+function makeKeptWriteRun(kind, action, msgs) {
+    if (action === 'write') {
+        return async (frame) => {
+            for (let i = 0; i < msgs.length; i++) await frame.write(msgs[i])
+            if (kind === 'block') await frame.flush()
+        }
+    }
+    return async (frame) => {
+        await frame.writeV(msgs)
+        if (kind === 'block') await frame.flush()
+    }
+}
+
+function keptWriteTimer(side, writeRun) {
+    return makeTimer(() => ({
+        run: () => writeRun(side.frame),
+        done: () => { side.stream.bytes = 0 }
+    }), true)
+}
+
+function keptReadTimer(side, chunks, count, action) {
+    if (action === 'readV') {
+        return makeTimer(() => {
+            const read = side.frame.readV(count)
+            return {
+                run: async () => {
+                    feedChunks(side.stream, chunks)
+                    await read
+                }
+            }
+        }, true)
+    }
+    return makeTimer(() => ({
+        run: async () => {
+            feedChunks(side.stream, chunks)
+            for (let i = 0; i < count; i++) await side.frame.read()
+        }
+    }), true)
+}
+
+async function readKeptSide(side, chunks, count, action) {
+    if (action === 'readV') {
+        const read = side.frame.readV(count)
+        feedChunks(side.stream, chunks)
+        return read
+    }
+    feedChunks(side.stream, chunks)
+    const values = new Array(count)
+    for (let i = 0; i < count; i++) values[i] = await side.frame.read()
+    return values
+}
+
+async function validateKeptWriteSide(side, reader, writeRun, count, msgs) {
+    assert.equal(side.stream.chunks.length, 0, 'kept write sink retained chunks')
+    assert.equal(side.stream.bytes, 0, 'kept write sink retained bytes')
+    side.stream.capture = true
+    side.stream.chunks = []
+    side.stream.bytes = 0
+    await writeRun(side.frame)
+    const chunks = side.stream.chunks
+    side.stream.capture = false
+    side.stream.chunks = []
+    side.stream.bytes = 0
+    const read = reader.frame.readV(count)
+    feedChunks(reader.stream, chunks)
+    assert.deepStrictEqual(await read, msgs)
+}
+
+function windowIsStable(samples, end, window, tolerance) {
+    const previous = median(samples.slice(end - 2 * window, end - window))
+    const current = median(samples.slice(end - window, end))
+    return Math.abs(current - previous) <= previous * tolerance
+}
+
+async function warmKeptTimers(base, cand) {
+    const baseSamples = []
+    const candSamples = []
+    let stableWindows = 0
+    let rounds = 0
+    while (rounds < KEPT_WARMUP.maxRounds) {
+        if (rounds % 2 === 1) {
+            candSamples.push(await cand())
+            baseSamples.push(await base())
+        } else {
+            baseSamples.push(await base())
+            candSamples.push(await cand())
+        }
+        rounds++
+        if (rounds < KEPT_WARMUP.minRounds || rounds % KEPT_WARMUP.windowRounds !== 0) continue
+        const stable = windowIsStable(baseSamples, rounds, KEPT_WARMUP.windowRounds, KEPT_WARMUP.tolerance) &&
+            windowIsStable(candSamples, rounds, KEPT_WARMUP.windowRounds, KEPT_WARMUP.tolerance)
+        stableWindows = stable ? stableWindows + 1 : 0
+        if (stableWindows >= KEPT_WARMUP.stableWindows) break
+    }
+    return rounds
+}
+
+async function keptStreamPair(ctx, kind, action) {
+    const msgs = ctx.data.en.slice(0, STREAM_MESSAGE_COUNT)
+    const count = msgs.length
+    const sides = {
+        base: openStream(ctx.Base, kind, false),
+        cand: openStream(ctx.Cand, kind, false)
+    }
+    const extraSides = []
+    let timers
+    let validate
+
+    if (action === 'readV' || action === 'read' || action === 'readBlock') {
+        const wire = await captureWire(ctx.Base, kind, msgs, action === 'readBlock')
+        timers = {
+            base: keptReadTimer(sides.base, wire.chunks, count, action),
+            cand: keptReadTimer(sides.cand, wire.chunks, count, action)
+        }
+        validate = async () => {
+            for (const side of [sides.base, sides.cand]) {
+                assert.equal(side.stream.chunks.length, 0, 'kept read source retained chunks')
+                assert.equal(side.stream.bytes, 0, 'kept read source retained bytes')
+                assert.deepStrictEqual(await readKeptSide(side, wire.chunks, count, action), msgs)
+            }
+        }
+        await validate()
+    } else {
+        const writeRun = makeKeptWriteRun(kind, action, msgs)
+        const readers = {
+            base: openStream(ctx.Base, kind, false),
+            cand: openStream(ctx.Cand, kind, false)
+        }
+        extraSides.push(readers.base, readers.cand)
+        timers = {
+            base: keptWriteTimer(sides.base, writeRun),
+            cand: keptWriteTimer(sides.cand, writeRun)
+        }
+        validate = async () => {
+            await validateKeptWriteSide(sides.base, readers.base, writeRun, count, msgs)
+            await validateKeptWriteSide(sides.cand, readers.cand, writeRun, count, msgs)
+        }
+        // Two consecutive writes on the kept streams: the first defines block
+        // structures, the second reuses them.
+        await validate()
+        await validate()
+    }
+
+    const warmup = await warmKeptTimers(timers.base, timers.cand)
+    return {
+        base: timers.base,
+        cand: timers.cand,
+        warmup,
+        validate,
+        cleanup() {
+            for (const side of [...Object.values(sides), ...extraSides]) destroyStreamSide(side)
+        }
+    }
+}
+
 function buildMsgpackBytes(Msgpackr, value) {
     const packer = new Msgpackr.Packr(PACKER_OPTIONS)
     return Buffer.from(packer.pack(value))
@@ -467,7 +651,16 @@ const CHECK_CASES = [
     { id: 'frame-write', async: true, setup: (ctx) => streamPair(ctx, 'frame', 'write') },
     { id: 'frame-read', async: true, setup: (ctx) => streamPair(ctx, 'frame', 'readV') },
     { id: 'block-write', async: true, trials: BLOCK_TRIALS, bench: BLOCK_BENCH, setup: (ctx) => streamPair(ctx, 'block', 'write') },
-    { id: 'block-read', async: true, trials: BLOCK_TRIALS, bench: BLOCK_BENCH, setup: (ctx) => streamPair(ctx, 'block', 'readV') }
+    { id: 'block-read', async: true, trials: BLOCK_TRIALS, bench: BLOCK_BENCH, setup: (ctx) => streamPair(ctx, 'block', 'readV') },
+    { id: 'frame-kept-write', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'frame', 'write') },
+    { id: 'frame-kept-writeV', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'frame', 'writeV') },
+    { id: 'frame-kept-read', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'frame', 'read') },
+    { id: 'frame-kept-readV', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'frame', 'readV') },
+    { id: 'block-kept-write', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'write') },
+    { id: 'block-kept-writeV', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'writeV') },
+    { id: 'block-kept-read', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'read') },
+    { id: 'block-kept-readV', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'readV') },
+    { id: 'block-kept-read-per-block', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'readBlock') }
 ]
 
 const CASE_IDS = CHECK_CASES.map((entry) => entry.id)
@@ -519,9 +712,10 @@ async function runChildCheck(opts) {
             async: Boolean(caseDef.async),
             ...(caseDef.bench || (caseDef.async ? STREAM_BENCH : SYNC_BENCH))
         })
-        console.log(JSON.stringify(result))
+        if (pair.validate) await pair.validate()
+        console.log(JSON.stringify(pair.warmup === undefined ? result : { ...result, warmup: pair.warmup }))
     } finally {
-        if (pair.cleanup) pair.cleanup()
+        if (pair.cleanup) await pair.cleanup()
     }
 }
 
@@ -753,7 +947,9 @@ async function runCheckParent(opts) {
             const speed = 100 / ratio
             const passed = ratio <= MAX_TIME_RATIO
             if (!passed) failed = true
-            console.log(`[native=${mode}] ${caseId}: baseline ${baseMs.toFixed(4)} ms, candidate ${candMs.toFixed(4)} ms, ratio ${ratio.toFixed(3)}, speed ${speed.toFixed(1)}% of baseline, limit ${MAX_TIME_RATIO.toFixed(4)} -> ${passed ? 'PASS' : 'FAIL'}`)
+            const warmup = results.every((entry) => Number.isInteger(entry.warmup)) ? median(results.map((entry) => entry.warmup)) : null
+            const warmupText = warmup === null ? '' : `, warmup ${warmup} samples/side`
+            console.log(`[native=${mode}] ${caseId}: baseline ${baseMs.toFixed(4)} ms, candidate ${candMs.toFixed(4)} ms, ratio ${ratio.toFixed(3)}, speed ${speed.toFixed(1)}% of baseline, limit ${MAX_TIME_RATIO.toFixed(4)} -> ${passed ? 'PASS' : 'FAIL'}${warmupText}`)
         }
     }
     if (failed) process.exitCode = 1
