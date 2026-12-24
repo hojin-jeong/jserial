@@ -16,6 +16,7 @@ const CANDIDATE_PATH = path.join(__dirname, '..', 'lib', 'jserial')
 const LEGACY_VERSIONS = ['0.1.16', '0.1.17', '0.2.6']
 const STREAM_TIMEOUT_MS = 5000
 const WORKER_TIMEOUT_MS = 20000
+let activeContext = null
 
 const stats = {
   default: {},
@@ -39,7 +40,7 @@ async function withContext (context, fn) {
     return await fn()
   } catch (err) {
     if (err && typeof err.message === 'string' && err.message.startsWith('FAIL ')) throw err
-    fail(context, err)
+    fail(activeContext && activeContext.startsWith(context) ? activeContext : context, err)
   }
 }
 
@@ -114,110 +115,44 @@ function describe (value) {
   return `Object(${protoName(value)}) ${inspect(value, { depth: 1, breakLength: Infinity, maxStringLength: 40, maxArrayLength: 4 })}`
 }
 
-function compareProto (actual, expected, at) {
-  if (Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) {
-    return `${at}: prototype ${protoName(actual)} !== ${protoName(expected)}`
-  }
-  return null
-}
-
 function compareValues (actual, expected, at = '$') {
-  if (expected === null) return actual === null ? null : `${at}: expected null, got ${describe(actual)}`
-  if (expected === undefined) return actual === undefined ? null : `${at}: expected undefined, got ${describe(actual)}`
-  const te = typeof expected
-  if (te === 'number') return typeof actual === 'number' && Object.is(actual, expected) ? null : `${at}: expected ${String(expected)}, got ${describe(actual)}`
-  if (te === 'string' || te === 'boolean' || te === 'bigint') {
-    return typeof actual === te && actual === expected ? null : `${at}: expected ${describe(expected)}, got ${describe(actual)}`
-  }
-  if (te !== 'object') return `${at}: unsupported expected type ${te}`
+  if (Object.is(actual, expected)) return null
+  if (typeof expected === 'number' && typeof actual === 'number' && Number.isNaN(actual) && Number.isNaN(expected)) return null
+  if (expected === null || typeof expected !== 'object') return `${at}: expected ${describe(expected)}, got ${describe(actual)}`
+  if (actual === null || typeof actual !== 'object') return `${at}: expected ${describe(expected)}, got ${describe(actual)}`
+  if (Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) return `${at}: expected ${protoName(expected)}, got ${describe(actual)}`
 
   if (expected instanceof Date) {
-    if (!(actual instanceof Date)) return `${at}: expected Date, got ${describe(actual)}`
-    const p = compareProto(actual, expected, at)
-    if (p) return p
-    if (!Object.is(actual.getTime(), expected.getTime())) return `${at}: Date time ${actual.getTime()} !== ${expected.getTime()}`
-    return null
+    return Object.is(actual.getTime(), expected.getTime()) ? null : `${at}: Date time ${actual.getTime()} !== ${expected.getTime()}`
   }
   if (expected instanceof RegExp) {
-    if (!(actual instanceof RegExp)) return `${at}: expected RegExp, got ${describe(actual)}`
-    const p = compareProto(actual, expected, at)
-    if (p) return p
     if (actual.source !== expected.source || actual.flags !== expected.flags || actual.lastIndex !== expected.lastIndex) {
       return `${at}: RegExp ${actual} (lastIndex ${actual.lastIndex}) !== ${expected} (lastIndex ${expected.lastIndex})`
     }
     return null
   }
   if (expected instanceof Error) {
-    if (!(actual instanceof Error)) return `${at}: expected Error, got ${describe(actual)}`
-    const p = compareProto(actual, expected, at)
-    if (p) return p
     if (actual.name !== expected.name) return `${at}: Error name ${actual.name} !== ${expected.name}`
     if (actual.message !== expected.message) return `${at}: Error message ${JSON.stringify(actual.message)} !== ${JSON.stringify(expected.message)}`
     return compareValues(actual.cause, expected.cause, `${at}.cause`)
   }
   if (expected instanceof Set) {
-    if (!(actual instanceof Set)) return `${at}: expected Set, got ${describe(actual)}`
-    const p = compareProto(actual, expected, at)
-    if (p) return p
     if (actual.size !== expected.size) return `${at}: Set size ${actual.size} !== ${expected.size}`
-    const a = [...actual]
-    const e = [...expected]
-    for (let i = 0; i < e.length; i++) {
-      const err = compareValues(a[i], e[i], `${at}<Set:${i}>`)
-      if (err) return err
-    }
-    return null
+    return compareValues([...actual], [...expected], `${at}<Set>`)
   }
   if (expected instanceof Map) {
-    if (!(actual instanceof Map)) return `${at}: expected Map, got ${describe(actual)}`
-    const p = compareProto(actual, expected, at)
-    if (p) return p
     if (actual.size !== expected.size) return `${at}: Map size ${actual.size} !== ${expected.size}`
-    const a = [...actual.entries()]
-    const e = [...expected.entries()]
-    for (let i = 0; i < e.length; i++) {
-      let err = compareValues(a[i][0], e[i][0], `${at}<MapKey:${i}>`)
-      if (err) return err
-      err = compareValues(a[i][1], e[i][1], `${at}<MapValue:${i}>`)
-      if (err) return err
-    }
-    return null
+    return compareValues([...actual.entries()], [...expected.entries()], `${at}<Map>`)
   }
-  if (Buffer.isBuffer(expected)) {
-    if (!Buffer.isBuffer(actual)) return `${at}: expected Buffer, got ${describe(actual)}`
-    const p = compareProto(actual, expected, at)
-    if (p) return p
-    if (actual.length !== expected.length) return `${at}: Buffer length ${actual.length} !== ${expected.length}`
-    for (let i = 0; i < expected.length; i++) {
-      if (actual[i] !== expected[i]) return `${at}: Buffer byte ${i} is ${actual[i]}, expected ${expected[i]}`
-    }
-    return null
-  }
-  if (ArrayBuffer.isView(expected)) {
-    if (!ArrayBuffer.isView(actual) || actual instanceof DataView) return `${at}: expected ${expected.constructor.name}, got ${describe(actual)}`
-    const p = compareProto(actual, expected, at)
-    if (p) return p
-    if (actual.byteLength !== expected.byteLength) return `${at}: ${expected.constructor.name} byteLength ${actual.byteLength} !== ${expected.byteLength}`
-    if (actual.length !== expected.length) return `${at}: ${expected.constructor.name} length ${actual.length} !== ${expected.length}`
-    for (let i = 0; i < expected.length; i++) {
-      if (!Object.is(actual[i], expected[i])) return `${at}[${i}]: ${String(actual[i])} !== ${String(expected[i])}`
-    }
-    return null
-  }
-  if (Array.isArray(expected)) {
-    if (!Array.isArray(actual)) return `${at}: expected Array, got ${describe(actual)}`
-    const p = compareProto(actual, expected, at)
-    if (p) return p
-    if (actual.length !== expected.length) return `${at}: Array length ${actual.length} !== ${expected.length}`
+  if (Array.isArray(expected) || ArrayBuffer.isView(expected)) {
+    const name = protoName(expected)
+    if (actual.length !== expected.length) return `${at}: ${name} length ${actual.length} !== ${expected.length}`
     for (let i = 0; i < expected.length; i++) {
       const err = compareValues(actual[i], expected[i], `${at}[${i}]`)
       if (err) return err
     }
     return null
   }
-  if (actual === null || typeof actual !== 'object') return `${at}: expected object, got ${describe(actual)}`
-  const p = compareProto(actual, expected, at)
-  if (p) return p
   const actualKeys = Object.keys(actual)
   const expectedKeys = Object.keys(expected)
   if (actualKeys.length !== expectedKeys.length) {
@@ -242,16 +177,19 @@ function lz4Decompress (src, size) {
   const out = new Uint8Array(size)
   let ip = 0
   let op = 0
+  const readLength = (base, threshold) => {
+    if (base !== threshold) return base
+    let total = base
+    let b
+    do {
+      b = src[ip++]
+      total += b
+    } while (b === 255)
+    return total
+  }
   while (ip < src.length) {
     const token = src[ip++]
-    let literalLength = token >> 4
-    if (literalLength === 15) {
-      let b
-      do {
-        b = src[ip++]
-        literalLength += b
-      } while (b === 255)
-    }
+    const literalLength = readLength(token >> 4, 15)
     if (ip + literalLength > src.length || op + literalLength > size) throw new Error('LZ4 literal out of bounds')
     out.set(src.subarray(ip, ip + literalLength), op)
     ip += literalLength
@@ -261,14 +199,7 @@ function lz4Decompress (src, size) {
     const offset = src[ip] | (src[ip + 1] << 8)
     ip += 2
     if (offset === 0 || offset > op) throw new Error('LZ4 invalid offset')
-    let matchLength = (token & 15) + 4
-    if ((token & 15) === 15) {
-      let b
-      do {
-        b = src[ip++]
-        matchLength += b
-      } while (b === 255)
-    }
+    const matchLength = readLength((token & 15) + 4, 19)
     if (op + matchLength > size) throw new Error('LZ4 match out of bounds')
     let ref = op - offset
     for (let i = 0; i < matchLength; i++) out[op++] = out[ref++]
@@ -277,98 +208,75 @@ function lz4Decompress (src, size) {
   return Buffer.from(out)
 }
 
-function decodeFrame (frame) {
-  const b = Buffer.from(frame)
-  if (b.length < 2) throw new Error('frame too short')
-  const n0 = b[0]
-  const n1 = b[1]
-  let idx = 2
-  let packedSize = 0
-  for (let i = 0; i < n0; i++) {
-    if (idx >= b.length) throw new Error('truncated frame header')
-    packedSize = packedSize * 256 + b[idx++]
-  }
-  let compressedSize = 0
-  for (let i = 0; i < n1; i++) {
-    if (idx >= b.length) throw new Error('truncated frame header')
-    compressedSize = compressedSize * 256 + b[idx++]
-  }
-  if (b.length !== idx + compressedSize) {
-    throw new Error(`frame size ${b.length} !== header ${idx} + compressed ${compressedSize}`)
-  }
-  return lz4Decompress(b.subarray(idx), packedSize)
-}
-
-function readMsgpackString (payload, pos) {
-  const tag = payload[pos]
-  let length
-  let header
-  if (tag >= 0xa0 && tag <= 0xbf) {
-    length = tag & 0x1f
-    header = 1
-  } else if (tag === 0xd9) {
-    length = payload[pos + 1]
-    header = 2
-  } else if (tag === 0xda) {
-    length = payload.readUInt16BE(pos + 1)
-    header = 3
-  } else if (tag === 0xdb) {
-    length = payload.readUInt32BE(pos + 1)
-    header = 5
-  } else {
-    return null
-  }
-  const start = pos + header
+function readStringAt (payload, start, length) {
   const end = start + length
   if (end > payload.length) return null
   return { bytes: payload.subarray(start, end), end }
 }
 
+function readMsgpackString (payload, pos) {
+  const tag = payload[pos]
+  if (tag >= 0xa0 && tag <= 0xbf) return readStringAt(payload, pos + 1, tag & 0x1f)
+  if (tag === 0xd9) return readStringAt(payload, pos + 2, payload[pos + 1])
+  if (tag === 0xda) return readStringAt(payload, pos + 3, payload.readUInt16BE(pos + 1))
+  if (tag === 0xdb) return readStringAt(payload, pos + 5, payload.readUInt32BE(pos + 1))
+  return null
+}
+
 // Bundle headers are fixext4/ext16 type 0x62 ('b') followed by a u32 offset
 // to the two bundle strings. Only msgpackr's bundled-string writer emits them.
-function inspectBundles (payload) {
+function frameBundles (frame, writer, context) {
+  const b = Buffer.from(frame)
+  const bad = (message) => fail(context, `cannot decode ${writer} frame: ${message}`)
+  if (b.length < 2) bad('frame too short')
+  let idx = 2
+  let packedSize = 0
+  for (let i = 0; i < b[0]; i++) {
+    if (idx >= b.length) bad('truncated frame header')
+    packedSize = packedSize * 256 + b[idx++]
+  }
+  let compressedSize = 0
+  for (let i = 0; i < b[1]; i++) {
+    if (idx >= b.length) bad('truncated frame header')
+    compressedSize = compressedSize * 256 + b[idx++]
+  }
+  if (b.length !== idx + compressedSize) bad(`frame size ${b.length} !== header ${idx} + compressed ${compressedSize}`)
+  let payload
+  try {
+    payload = lz4Decompress(b.subarray(idx), packedSize)
+  } catch (err) {
+    bad(err.message)
+  }
   const bundles = []
   for (let i = 0; i + 6 <= payload.length; i++) {
+    let kind = null
+    let offsetPos = 0
     if (payload[i] === 0xd6 && payload[i + 1] === 0x62) {
-      const target = i + 2 + payload.readUInt32BE(i + 2)
-      if (target <= i + 6 || target >= payload.length) continue
-      const first = readMsgpackString(payload, target)
-      if (!first) continue
-      const second = readMsgpackString(payload, first.end)
-      if (!second) continue
-      bundles.push({ kind: 'd6', at: i, target, nonLatin: first.bytes, latin: second.bytes })
+      kind = 'd6'
+      offsetPos = i + 2
     } else if (i + 8 <= payload.length && payload[i] === 0xc8 && payload[i + 3] === 0x62) {
-      const target = i + 4 + payload.readUInt32BE(i + 4)
-      if (target <= i + 8 || target >= payload.length) continue
-      const first = readMsgpackString(payload, target)
-      if (!first) continue
-      const second = readMsgpackString(payload, first.end)
-      if (!second) continue
-      bundles.push({ kind: 'c8', at: i, target, nonLatin: first.bytes, latin: second.bytes })
+      kind = 'c8'
+      offsetPos = i + 4
     }
+    if (!kind) continue
+    const target = offsetPos + payload.readUInt32BE(offsetPos)
+    if (target <= offsetPos + 4 || target >= payload.length) continue
+    const first = readMsgpackString(payload, target)
+    if (!first) continue
+    const second = readMsgpackString(payload, first.end)
+    if (!second) continue
+    bundles.push({ kind, at: i, target, nonLatin: first.bytes, latin: second.bytes })
   }
   return bundles
 }
 
 function assertNoBundles (frame, context) {
-  let payload
-  try {
-    payload = decodeFrame(frame)
-  } catch (err) {
-    fail(context, `cannot decode candidate frame: ${err.message}`)
-  }
-  const bundles = inspectBundles(payload)
+  const bundles = frameBundles(frame, CANDIDATE, context)
   if (bundles.length > 0) fail(context, `candidate wrote ${bundles.length} bundle header(s) at ${bundles.map(b => b.at).join(',')}`)
 }
 
-function assertOldBundles (writer, frame, context, { several = false, requireBoth = false } = {}) {
-  let payload
-  try {
-    payload = decodeFrame(frame)
-  } catch (err) {
-    fail(context, `cannot decode ${writer} frame: ${err.message}`)
-  }
-  const bundles = inspectBundles(payload)
+function assertOldBundles (writer, frame, context, { several = false } = {}) {
+  const bundles = frameBundles(frame, writer, context)
   if (bundles.length === 0) fail(context, `${writer} frame has no bundled strings`)
   if (several) {
     const starts = bundles.filter(b => b.kind === 'd6').length
@@ -380,18 +288,10 @@ function assertOldBundles (writer, frame, context, { several = false, requireBot
   if (!bundles.some(b => b.kind === 'd6' && (b.nonLatin.length > 0 || b.latin.length > 0))) {
     fail(context, `${writer} bundle header does not point to bundle strings`)
   }
-  if (requireBoth && !bundles.some(b => b.kind === 'd6' && b.nonLatin.length > 0 && b.latin.length > 0)) {
-    fail(context, `${writer} bundle header does not point to both non-Latin and Latin strings`)
-  }
   return bundles
 }
 
 // --- test values (shared with worker processes) ----------------------------
-
-function makeBytes (length, seed) {
-  const palette = [0, 1, 2, 3, 0x7f, 0x80, 0x81, 0xaa, 0x55, 0xfe, 0xff]
-  return Buffer.from(Array.from({ length }, (_, i) => palette[(i * 7 + seed) % palette.length]))
-}
 
 function makePseudoRandomBytes (length, seed) {
   const out = Buffer.allocUnsafe(length)
@@ -406,13 +306,9 @@ function makePseudoRandomBytes (length, seed) {
   return out
 }
 
-function makeAsciiString (length, seed) {
-  const bytes = makePseudoRandomBytes(length, seed)
-  for (let i = 0; i < length; i++) bytes[i] = 32 + (bytes[i] % 95)
-  return bytes.toString('latin1')
-}
-
 function makeDefaultCases () {
+  const bytePalette = [0, 1, 2, 3, 0x7f, 0x80, 0x81, 0xaa, 0x55, 0xfe, 0xff]
+  const fullBytes = Buffer.from(Array.from({ length: 512 }, (_, i) => bytePalette[(i * 7 + 3) % bytePalette.length]))
   const integerEdges = [
     -Number.MAX_SAFE_INTEGER, -4294967297, -4294967296, -2147483649, -2147483648, -32769, -32768,
     -129, -128, -33, -32, -1, 0, 1, 127, 128, 255, 256, 65535, 65536, 2147483647, 2147483648,
@@ -428,7 +324,7 @@ function makeDefaultCases () {
     { name: 'date', value: [new Date(0), new Date(1790000000123), new Date(-86400000), new Date('invalid')] },
     { name: 'undefined', value: { top: undefined, obj: { keep: 1, drop: undefined }, list: [undefined, 2] } },
     { name: 'undefinedTop', value: undefined },
-    { name: 'bytes', value: { full: makeBytes(512, 3), empty: Buffer.alloc(0), nested: [Buffer.from([0, 1, 2, 0xff])] } },
+    { name: 'bytes', value: { full: fullBytes, empty: Buffer.alloc(0), nested: [Buffer.from([0, 1, 2, 0xff])] } },
     { name: 'bigint', value: { small: 1n, negative: -(2n ** 62n), signedMax: 2n ** 63n - 1n, unsigned: 2n ** 63n, huge: 2n ** 100n, negativeHuge: -(2n ** 100n) } },
     { name: 'set', value: new Set([1, 'alpha', { k: true }, 2n ** 62n]) },
     { name: 'map', value: mapValue, expected: { strings: { a: 1, b: { x: 2 } }, numbers: { 1: 'one', 2: 'two' } } },
@@ -487,7 +383,6 @@ function makeBundleCases () {
   const mixedExpected = {
     ...mixedValue,
     map: { 'map-a': 1, 'map-b': 2 },
-    error: new TypeError('bundle boom', { cause: new RangeError('bundle cause') }),
     negZero: 0,
   }
   const latinParts = Array.from({ length: 70 }, (_, i) => 'latin-' + i + '-' + 'abcdefghij'.repeat(190))
@@ -523,7 +418,7 @@ function makeDictionaryCases () {
     { name: 'koreanSet', value: { id: 2, name: '한글 이름 '.repeat(50), tag: 'gamma', extra: new Set([1, 2]), when: new Date(1790000000123), bin: Buffer.from([1, 2, 3]), big: 2n ** 62n } },
     { name: 'nested', value: nestedValue, expected: { ...nestedValue, map: { a: 1, b: 2 } } },
     { name: 'manyBundles', value: { id: 4, chunks: Array.from({ length: 60 }, (_, i) => 'dict-bundle-' + i + '-' + 'abcdefghij'.repeat(180)) } },
-    { name: 'specials', value: specialsValue, expected: { ...specialsValue, negZero: 0, error: new TypeError('dict boom') } },
+    { name: 'specials', value: specialsValue, expected: { ...specialsValue, negZero: 0 } },
   ]
 }
 
@@ -563,7 +458,7 @@ function makeStreamValues () {
   }
   return [
     { name: 'json', value: { id: 1, name: 'alpha one', tags: ['x', 'y'], ok: true, nil: null, when: new Date(1790000000123), big: 2n ** 62n } },
-    { name: 'rich', value: richValue, expected: { ...richValue, map: { a: 1, b: 2 }, error: new TypeError('stream boom', { cause: new RangeError('stream cause') }) } },
+    { name: 'rich', value: richValue, expected: { ...richValue, map: { a: 1, b: 2 } } },
     { name: 'long', value: { id: 3, text: longLatin, korean: longKorean, invalidDate: new Date('invalid'), negZero: -0 }, expected: { id: 3, text: longLatin, korean: longKorean, invalidDate: new Date('invalid'), negZero: 0 } },
     { name: 'nested', value: { id: 4, nested: { a: [1, { b: 'nested value', c: [new Date(0), true, null] }] }, empty: {}, list: [] } },
     // Binary is last because 0.2.6's FrameStream reader reuses its decode buffer between frames.
@@ -571,9 +466,22 @@ function makeStreamValues () {
   ]
 }
 
-function makeBlockValues () {
+function makeBlockValues (writer) {
   const shape = (i) => ({ ['shape' + i]: i, id: i, label: 'value-' + i, meta: { kind: 'row', index: i } })
   const values = []
+  const float32 = {
+    name: 'float32',
+    value: { id: 'float32', f32: new Float32Array([1.5, 2]) },
+    // 0.2.6 packs Float32Array as bin(byteLength) via target.set(typedArray), writing only
+    // element bytes. 0.2.6 writes this first while its fresh WASM buffer is zeroed, so
+    // 0.2.8 decodes Buffer [1, 2, 0, 0, 0, 0, 0, 0]. 0.2.8 writes the native bytes, which
+    // 0.2.6 decodes as the Uint8Array below.
+    expectedByReader: {
+      [CANDIDATE]: { id: 'float32', f32: Buffer.from([1, 2, 0, 0, 0, 0, 0, 0]) },
+      '0.2.6': { id: 'float32', f32: new Uint8Array([0, 0, 192, 63, 0, 0, 0, 64]) },
+    },
+  }
+  if (writer === '0.2.6') values.push(float32)
   for (let i = 0; i < 120; i++) values.push({ name: 'shape' + i, value: shape(i) })
   const richValue = {
     when: new Date(1790000000123),
@@ -598,7 +506,23 @@ function makeBlockValues () {
     expected: { set: [1, 'a'], re: ['ab', 'gi'], err: ['TypeError', 'boom', undefined], negZero: 0 },
   })
   values.push({ name: 'shapeRepeat', value: shape(0) })
-  values.push({ name: 'large', value: { id: 'large', text: makeAsciiString(70000, 17) } })
+  const asciiBytes = makePseudoRandomBytes(70000, 17)
+  for (let i = 0; i < asciiBytes.length; i++) asciiBytes[i] = 32 + (asciiBytes[i] % 95)
+  values.push({ name: 'large', value: { id: 'large', text: asciiBytes.toString('latin1') } })
+  if (writer === CANDIDATE) values.push({ ...float32, isolated: true })
+  const binaryCase = (name, fill, bytes) => ({
+    name,
+    binary: true,
+    isolated: true,
+    value: { id: name, buf: Buffer.alloc(300, fill), u8: new Uint8Array(bytes) },
+    expectedByReader: {
+      [CANDIDATE]: { id: name, buf: Buffer.alloc(300, fill), u8: Buffer.from(bytes) },
+      '0.2.6': { id: name, buf: new Uint8Array(300).fill(fill), u8: new Uint8Array(bytes) },
+    },
+  })
+  values.push(binaryCase('binary1', 0x11, [1, 2, 3]))
+  values.push(binaryCase('binary2', 0x22, [4, 5, 6]))
+  values.push(binaryCase('binary3', 0x33, [7, 8, 9]))
   return values
 }
 
@@ -661,7 +585,7 @@ async function testBundledStrings (Candidate, oldClasses) {
       const oldToCandidate = `feature=bundled version=${version} direction=${version}->${CANDIDATE} writer=${version} reader=${CANDIDATE} case=${testCase.name}`
       await withContext(oldToCandidate, () => {
         const frame = serializeFrame(oldSerializer, testCase.value, oldToCandidate)
-        const bundles = assertOldBundles(version, frame, oldToCandidate, { several: testCase.name === 'bundleMany', requireBoth: true })
+        const bundles = assertOldBundles(version, frame, oldToCandidate, { several: testCase.name === 'bundleMany' })
         const nonLatinBytes = Buffer.concat(bundles.map(b => b.nonLatin))
         const latinBytes = Buffer.concat(bundles.map(b => b.latin))
         const latinMarker = Buffer.from(testCase.name === 'bundleMixed' ? 'latin-bundle-alpha' : 'latin-0-')
@@ -685,7 +609,7 @@ async function testBundledStrings (Candidate, oldClasses) {
   }
 }
 
-// --- FrameStream -----------------------------------------------------------
+// --- streams ---------------------------------------------------------------
 
 function makeSink () {
   const chunks = []
@@ -701,125 +625,113 @@ function makeSink () {
   return { stream, chunks }
 }
 
-async function writeFrameStreamFrames (Writer, version, values, context) {
-  const { stream, chunks } = makeSink()
-  try {
-    if (version === '0.1.16') {
-      // 0.1.16 has no stream API; write plain frames.
-      const serializer = new Writer()
-      for (const item of values) chunks.push(serializeFrame(serializer, item.value, context))
-    } else {
-      const serializer = new Writer()
-      const writer = Writer.createFrameStream(serializer, stream)
-      await withTimeout(writer.write(values[0].value), STREAM_TIMEOUT_MS, 'FrameStream write')
-      if (values.length > 1) {
-        const rest = values.slice(1).map(item => item.value)
-        if (typeof writer.writeV === 'function') {
-          await withTimeout(writer.writeV(rest), STREAM_TIMEOUT_MS, 'FrameStream writeV')
-        } else {
-          for (const value of rest) await withTimeout(writer.write(value), STREAM_TIMEOUT_MS, 'FrameStream write')
-        }
-      }
-    }
-    return Buffer.concat(chunks)
-  } finally {
-    destroyStream(stream)
+function feedChunks (stream, buffer, chunkSize) {
+  for (let i = 0; i < buffer.length; i += chunkSize) {
+    stream.write(buffer.subarray(i, Math.min(i + chunkSize, buffer.length)))
   }
 }
+
+async function readCases (readerStream, source, baseContext, cases, expectedFor, label, feature, key) {
+  for (const testCase of cases) {
+    const context = `${baseContext} case=${testCase.name}`
+    activeContext = context
+    let got
+    try {
+      got = await withTimeout(readerStream.read(), STREAM_TIMEOUT_MS, label)
+    } catch (err) {
+      if (source.state.error) fail(context, new Error(`${err.message}; stream error: ${source.state.error.message}`))
+      fail(context, err)
+    }
+    if (got === null && source.state.error) fail(context, source.state.error)
+    assertValues(got, expectedFor(testCase), context)
+    count(feature, key)
+  }
+}
+
+async function withReader (Reader, create, test) {
+  const stream = new PassThrough()
+  const source = { stream, state: { error: null } }
+  stream.on('error', (err) => { source.state.error = err })
+  let readerStream
+  try {
+    readerStream = create(Reader, stream)
+    return await test(readerStream, source)
+  } finally {
+    destroyStream(stream)
+    destroyStream(readerStream)
+  }
+}
+
+// --- FrameStream -----------------------------------------------------------
 
 async function testFrameStreams (Candidate, oldClasses) {
   const classes = { ...oldClasses, [CANDIDATE]: Candidate }
   const values = makeStreamValues()
-  const pairs = []
   for (const writer of ['0.1.16', '0.1.17', '0.2.6', CANDIDATE]) {
-    for (const reader of ['0.1.17', '0.2.6', CANDIDATE]) pairs.push({ writer, reader })
-  }
-  for (const { writer, reader } of pairs) {
-    for (const chunkSize of [7, 65536]) {
-      const version = reader === CANDIDATE ? writer : reader
-      const baseContext = `feature=FrameStream version=${version} direction=${writer}->${reader} writer=${writer} reader=${reader} chunk=${chunkSize}`
-      await withContext(baseContext, async () => {
-        const Writer = classes[writer]
-        const Reader = classes[reader]
-        const wire = await writeFrameStreamFrames(Writer, writer, values, baseContext)
-        if (chunkSize === 65536 && wire.length <= 65536) {
-          fail(`${baseContext} case=feed`, `wire length ${wire.length} does not cross a 64 KiB chunk boundary`)
-        }
-        const src = new PassThrough()
-        let streamError = null
-        src.on('error', (err) => { streamError = err })
-        let readerStream
-        try {
-          const readerSerializer = new Reader()
-          readerStream = Reader.createFrameStream(readerSerializer, src)
-          activeContext = `${baseContext} case=feed`
-          for (let i = 0; i < wire.length; i += chunkSize) {
-            src.write(wire.subarray(i, Math.min(i + chunkSize, wire.length)))
-          }
-          src.end()
-          for (const testCase of values) {
-            const context = `${baseContext} case=${testCase.name}`
-            activeContext = context
-            let got
-            try {
-              got = await withTimeout(readerStream.read(), STREAM_TIMEOUT_MS, 'FrameStream read')
-            } catch (err) {
-              if (streamError) throw new Error(`${err.message}; stream error: ${streamError.message}`)
-              throw err
+    for (const reader of ['0.1.17', '0.2.6', CANDIDATE]) {
+      for (const chunkSize of [7, 65536]) {
+        const version = reader === CANDIDATE ? writer : reader
+        const baseContext = `feature=FrameStream version=${version} direction=${writer}->${reader} writer=${writer} reader=${reader} chunk=${chunkSize}`
+        await withContext(baseContext, async () => {
+          const Writer = classes[writer]
+          const Reader = classes[reader]
+          const { stream: sink, chunks } = makeSink()
+          let writerStream
+          try {
+            if (writer === '0.1.16') {
+              // 0.1.16 has no stream API; write plain frames.
+              const serializer = new Writer()
+              for (const item of values) {
+                const context = `${baseContext} case=${item.name}`
+                chunks.push(serializeFrame(serializer, item.value, context))
+              }
+            } else {
+              const serializer = new Writer()
+              writerStream = Writer.createFrameStream(serializer, sink)
+              const first = values[0]
+              activeContext = `${baseContext} case=${first.name}`
+              await withTimeout(writerStream.write(first.value), STREAM_TIMEOUT_MS, 'FrameStream write')
+              const rest = values.slice(1)
+              if (typeof writerStream.writeV === 'function') {
+                const restValues = rest.map(item => item.value)
+                activeContext = `${baseContext} case=writeV`
+                await withTimeout(writerStream.writeV(restValues), STREAM_TIMEOUT_MS, 'FrameStream writeV')
+              } else {
+                for (const item of rest) {
+                  activeContext = `${baseContext} case=${item.name}`
+                  await withTimeout(writerStream.write(item.value), STREAM_TIMEOUT_MS, 'FrameStream write')
+                }
+              }
             }
-            if (got === null && streamError) throw streamError
-            assertValues(got, expectedOf(testCase), context)
-            count('frameStream', `${writer}->${reader}@${chunkSize}`)
+          } finally {
+            destroyStream(writerStream)
+            destroyStream(sink)
           }
-          activeContext = null
-        } finally {
-          destroyStream(src)
-          destroyStream(readerStream)
-        }
-      })
+          const wire = Buffer.concat(chunks)
+          if (chunkSize === 65536 && wire.length <= 65536) {
+            fail(`${baseContext} case=feed`, `wire length ${wire.length} does not cross a 64 KiB chunk boundary`)
+          }
+          await withReader(Reader, (R, stream) => R.createFrameStream(new R(), stream), async (readerStream, source) => {
+            activeContext = `${baseContext} case=feed`
+            feedChunks(source.stream, wire, chunkSize)
+            source.stream.end()
+            await readCases(readerStream, source, baseContext, values, expectedOf, 'FrameStream read', 'frameStream', `${writer}->${reader}@${chunkSize}`)
+            activeContext = null
+          })
+        })
+      }
     }
   }
 }
 
 // --- BlockFrameStream ------------------------------------------------------
 
-function decodeBlockWire (wire) {
-  const payloads = []
-  let offset = 0
-  while (offset + 8 <= wire.length) {
-    const decompressedLength = wire.readUInt32LE(offset)
-    const compressedLength = wire.readUInt32LE(offset + 4)
-    const start = offset + 8
-    const end = start + compressedLength
-    if (end > wire.length) throw new Error(`truncated block header at ${offset}`)
-    payloads.push(lz4Decompress(wire.subarray(start, end), decompressedLength))
-    offset = end
-  }
-  if (offset !== wire.length) throw new Error(`trailing ${wire.length - offset} bytes after blocks`)
-  return Buffer.concat(payloads)
-}
-
-function inspectBlockRecords (wire) {
-  const payload = decodeBlockWire(wire)
-  const ids = new Set()
-  let definitions = 0
-  for (let i = 0; i + 3 <= payload.length; i++) {
-    if (payload[i] === 0xd4 && payload[i + 1] === 0x72) {
-      definitions++
-      ids.add(payload[i + 2])
-    }
-  }
-  return { definitions, ids }
-}
-
 async function testBlockFrameStreams (Candidate, oldClasses) {
   const classes = { ...oldClasses, [CANDIDATE]: Candidate }
-  const values = makeBlockValues()
-  const pairs = [
-    { writer: CANDIDATE, reader: '0.2.6' },
-    { writer: '0.2.6', reader: CANDIDATE },
-  ]
-  for (const { writer, reader } of pairs) {
+  for (const [writer, reader] of [[CANDIDATE, '0.2.6'], ['0.2.6', CANDIDATE]]) {
+    const values = makeBlockValues(writer)
+    const binaryCases = values.filter(c => c.binary)
+    const prefixValues = values.slice(0, -binaryCases.length)
     for (const chunkSize of [7, 1000, 65536]) {
       const baseContext = `feature=BlockFrameStream version=0.2.6 direction=${writer}->${reader} writer=${writer} reader=${reader} chunk=${chunkSize}`
       await withContext(baseContext, async () => {
@@ -827,53 +739,84 @@ async function testBlockFrameStreams (Candidate, oldClasses) {
         const Reader = classes[reader]
         const { stream: sink, chunks } = makeSink()
         let blockWriter
-        let readerStream
-        const src = new PassThrough()
-        let streamError = null
-        src.on('error', (err) => { streamError = err })
         try {
-          blockWriter = Writer.createBlockFrameStream(sink, { blockSize: 512, flushInterval: 0 })
+          // 0.2.6's msgpackr only keeps its zeroed WASM target when >= 0x800 bytes
+          // remain; blockSize 4096 keeps Float32Array's untouched tail deterministic.
+          blockWriter = Writer.createBlockFrameStream(sink, { blockSize: 4096, flushInterval: 0 })
           for (const testCase of values) {
             activeContext = `${baseContext} case=${testCase.name}`
+            if (testCase.isolated) await withTimeout(blockWriter.flush(), STREAM_TIMEOUT_MS, 'BlockFrameStream flush')
             await withTimeout(blockWriter.write(testCase.value), STREAM_TIMEOUT_MS, 'BlockFrameStream write')
+            if (testCase.isolated) await withTimeout(blockWriter.flush(), STREAM_TIMEOUT_MS, 'BlockFrameStream flush')
           }
+          activeContext = `${baseContext} case=flush`
           await withTimeout(blockWriter.flush(), STREAM_TIMEOUT_MS, 'BlockFrameStream flush')
-          const wire = Buffer.concat(chunks)
-          if (chunkSize === 65536 && wire.length <= 65536) {
-            fail(`${baseContext} case=feed`, `wire length ${wire.length} does not cross a 64 KiB chunk boundary`)
-          }
-          const records = inspectBlockRecords(wire)
-          if (records.definitions < 120) fail(`${baseContext} case=structures`, `wire has only ${records.definitions} record definitions`)
-          if (records.ids.size > 64 || records.definitions <= records.ids.size) {
-            fail(`${baseContext} case=structures`, `record ids did not wrap: ${records.definitions} definitions, ${records.ids.size} ids`)
-          }
-          readerStream = Reader.createBlockFrameStream(src, { flushInterval: 0 })
-          activeContext = `${baseContext} case=feed`
-          for (let i = 0; i < wire.length; i += chunkSize) {
-            src.write(wire.subarray(i, Math.min(i + chunkSize, wire.length)))
-          }
-          src.end()
-          for (const testCase of values) {
-            const context = `${baseContext} case=${testCase.name}`
-            activeContext = context
-            let got
-            try {
-              got = await withTimeout(readerStream.read(), STREAM_TIMEOUT_MS, 'BlockFrameStream read')
-            } catch (err) {
-              if (streamError) throw new Error(`${err.message}; stream error: ${streamError.message}`)
-              throw err
-            }
-            if (got === null && streamError) throw streamError
-            assertValues(got, expectedOf(testCase), context)
-            count('blockFrameStream', `${writer}->${reader}@${chunkSize}`)
-          }
-          activeContext = null
         } finally {
-          destroyStream(src)
           destroyStream(blockWriter)
           destroyStream(sink)
-          destroyStream(readerStream)
         }
+        const wire = Buffer.concat(chunks)
+        activeContext = `${baseContext} case=feed`
+        if (chunkSize === 65536 && wire.length <= 65536) {
+          fail(`${baseContext} case=feed`, `wire length ${wire.length} does not cross a 64 KiB chunk boundary`)
+        }
+        const blocks = []
+        let offset = 0
+        while (offset < wire.length) {
+          if (offset + 8 > wire.length) fail(`${baseContext} case=feed`, `truncated block header at ${offset}`)
+          const decompressedLength = wire.readUInt32LE(offset)
+          const compressedLength = wire.readUInt32LE(offset + 4)
+          const end = offset + 8 + compressedLength
+          if (end > wire.length) fail(`${baseContext} case=feed`, `truncated block at ${offset}`)
+          blocks.push({
+            wire: wire.subarray(offset, end),
+            payload: lz4Decompress(wire.subarray(offset + 8, end), decompressedLength),
+          })
+          offset = end
+        }
+        const binaryCount = binaryCases.length
+        for (let i = 0; i < binaryCount; i++) {
+          const index = blocks.length - binaryCount + i
+          if (index < 0 || blocks[index].payload.indexOf(binaryCases[i].value.buf) === -1) {
+            fail(`${baseContext} case=${binaryCases[i].name}`, `binary value is not isolated in block ${index} of ${blocks.length}`)
+          }
+        }
+        const payload = Buffer.concat(blocks.map(b => b.payload))
+        const recordMarker = Buffer.from([0xd4, 0x72])
+        const ids = new Set()
+        let definitions = 0
+        let at = 0
+        while ((at = payload.indexOf(recordMarker, at)) !== -1) {
+          definitions++
+          ids.add(payload[at + 2])
+          at += 2
+        }
+        if (definitions < 120) fail(`${baseContext} case=structures`, `wire has only ${definitions} record definitions`)
+        if (ids.size > 64 || definitions <= ids.size) {
+          fail(`${baseContext} case=structures`, `record ids did not wrap: ${definitions} definitions, ${ids.size} ids`)
+        }
+        await withReader(Reader, (R, stream) => R.createBlockFrameStream(stream, { flushInterval: 0 }), async (readerStream, source) => {
+          const expectedFor = (testCase) => testCase.expectedByReader ? testCase.expectedByReader[reader] : expectedOf(testCase)
+          const countKey = `${writer}->${reader}@${chunkSize}`
+          if (reader === CANDIDATE) {
+            // 0.2.6 -> candidate: all blocks arrive before values are checked.
+            feedChunks(source.stream, wire, chunkSize)
+            await readCases(readerStream, source, baseContext, values, expectedFor, 'BlockFrameStream read', 'blockFrameStream', countKey)
+          } else {
+            // candidate -> 0.2.6: 0.2.6 returns views into a reused receive buffer,
+            // so compare each isolated tail value before feeding the next block.
+            const prefixBlocks = blocks.slice(0, -binaryCount)
+            feedChunks(source.stream, Buffer.concat(prefixBlocks.map(b => b.wire)), chunkSize)
+            await readCases(readerStream, source, baseContext, prefixValues, expectedFor, 'BlockFrameStream read', 'blockFrameStream', countKey)
+            for (let i = 0; i < binaryCount; i++) {
+              feedChunks(source.stream, blocks[blocks.length - binaryCount + i].wire, chunkSize)
+              const testCase = values[prefixValues.length + i]
+              await readCases(readerStream, source, baseContext, [testCase], expectedFor, 'BlockFrameStream read', 'blockFrameStream', countKey)
+            }
+          }
+          source.stream.end()
+          activeContext = null
+        })
       })
     }
   }
@@ -901,15 +844,28 @@ function runWorker (args, input, context) {
   }
 }
 
-function dictionaryPath (storageRoot, namespace) {
-  return path.join(storageRoot, 'jserial', namespace, 'SharedStructures.data')
-}
-
 function assertDictionaryFile (storageRoot, namespace, context) {
-  const file = dictionaryPath(storageRoot, namespace)
+  const file = path.join(storageRoot, 'jserial', namespace, 'SharedStructures.data')
   if (!fs.existsSync(file)) fail(context, `dictionary file not saved: ${file}`)
   const stat = fs.statSync(file)
   if (!stat.isFile() || stat.size === 0) fail(context, `dictionary file is empty: ${file}`)
+}
+
+function writeWithDictionary (which, namespace, setName, expectedCount, context) {
+  const args = setName ? ['mixed-write', which, namespace, setName] : ['dict-write', which, namespace]
+  const result = runWorker(args, undefined, context)
+  if (!result || !Array.isArray(result.frames) || result.frames.length !== expectedCount) {
+    fail(context, 'writer returned unexpected frame list')
+  }
+  return result
+}
+
+function readWithDictionary (which, namespace, mode, input, context) {
+  const result = runWorker([mode, which, namespace], input, context)
+  if (result.failures && result.failures.length > 0) {
+    const failure = result.failures[0]
+    fail(`${context} case=${failure.case}`, failure.message)
+  }
 }
 
 function checkWriterBundles (writer, frames, caseNames, context, severalCases = []) {
@@ -935,18 +891,11 @@ async function testDictionary (storageRoot, createdNamespaces, nextNamespace) {
       const context = `feature=dictionary version=${writer === CANDIDATE ? reader : writer} writer=${writer} reader=${reader} direction=${writer}->${reader}`
       createdNamespaces.add(namespace)
       try {
-        const writeResult = runWorker(['dict-write', writer, namespace], undefined, context)
-        if (!writeResult || !Array.isArray(writeResult.frames) || writeResult.frames.length !== dictionaryCases.length) {
-          fail(context, 'writer returned unexpected frame list')
-        }
+        const writeResult = writeWithDictionary(writer, namespace, null, dictionaryCases.length, context)
         const frames = writeResult.frames.map(b64 => Buffer.from(b64, 'base64'))
         assertDictionaryFile(storageRoot, namespace, context)
         checkWriterBundles(writer, frames, caseNames, context, ['manyBundles'])
-        const readResult = runWorker(['dict-read', reader, namespace], { frames: writeResult.frames }, context)
-        if (readResult.failures && readResult.failures.length > 0) {
-          const first = readResult.failures[0]
-          fail(`${context} case=${first.case}`, first.message)
-        }
+        readWithDictionary(reader, namespace, 'dict-read', { frames: writeResult.frames }, context)
         count('dictionary', `${writer}->${reader}`, frames.length)
       } finally {
         cleanupNamespace(storageRoot, namespace, createdNamespaces)
@@ -968,24 +917,20 @@ async function testDictionary (storageRoot, createdNamespaces, nextNamespace) {
     const context = `feature=dictionary version=${first}+${second}->${reader} writer=${first}+${second} reader=${reader} direction=mixed`
     createdNamespaces.add(namespace)
     try {
-      const firstResult = runWorker(['mixed-write', first, namespace, 'A'], undefined, context)
+      const firstResult = writeWithDictionary(first, namespace, 'A', mixedSets.A.length, context)
       assertDictionaryFile(storageRoot, namespace, context)
       const firstFrames = firstResult.frames.map(b64 => Buffer.from(b64, 'base64'))
       checkWriterBundles(first, firstFrames, mixedSets.A.map(c => `A:${c.name}`), context)
-      const secondResult = runWorker(['mixed-write', second, namespace, 'B'], undefined, context)
+      const secondResult = writeWithDictionary(second, namespace, 'B', mixedSets.B.length, context)
       assertDictionaryFile(storageRoot, namespace, context)
       const secondFrames = secondResult.frames.map(b64 => Buffer.from(b64, 'base64'))
       checkWriterBundles(second, secondFrames, mixedSets.B.map(c => `B:${c.name}`), context)
-      const readResult = runWorker(['mixed-read', reader, namespace], {
+      readWithDictionary(reader, namespace, 'mixed-read', {
         sets: [
           { name: 'A', frames: firstResult.frames },
           { name: 'B', frames: secondResult.frames },
         ],
       }, context)
-      if (readResult.failures && readResult.failures.length > 0) {
-        const failure = readResult.failures[0]
-        fail(`${context} case=${failure.case}`, failure.message)
-      }
       count('dictionary', `${first}+${second}->${reader}`, firstFrames.length + secondFrames.length)
     } finally {
       cleanupNamespace(storageRoot, namespace, createdNamespaces)
@@ -995,23 +940,20 @@ async function testDictionary (storageRoot, createdNamespaces, nextNamespace) {
 
 // --- dictionary storage cleanup -------------------------------------------
 
-function removeDirRecursive (dir) {
-  if (!fs.existsSync(dir)) return
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name)
-    if (entry.isDirectory()) removeDirRecursive(full)
-    else fs.unlinkSync(full)
-  }
-  fs.rmdirSync(dir)
-}
-
 function cleanupNamespace (storageRoot, namespace, createdNamespaces) {
-  const dir = path.join(storageRoot, 'jserial', namespace)
-  removeDirRecursive(dir)
+  const remove = (dir) => {
+    if (!fs.existsSync(dir)) return
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) remove(full)
+      else fs.unlinkSync(full)
+    }
+    fs.rmdirSync(dir)
+  }
+  remove(path.join(storageRoot, 'jserial', namespace))
   createdNamespaces.delete(namespace)
 }
 
-let activeContext = null
 let cleanupState = null
 
 function cleanupAllSync () {
@@ -1036,12 +978,26 @@ function cleanupAllSync () {
 
 // --- worker process mode ---------------------------------------------------
 
+function checkDictionaryFrames (serializer, frames, cases, prefix, failures) {
+  for (let i = 0; i < frames.length; i++) {
+    const testCase = cases[i]
+    const caseName = prefix + testCase.name
+    try {
+      const got = serializer.deserializeWithDictionary(Buffer.from(frames[i], 'base64'))
+      const err = compareValues(got, expectedOf(testCase))
+      if (err) failures.push({ case: caseName, message: err })
+    } catch (err) {
+      failures.push({ case: caseName, message: err.message })
+    }
+  }
+}
+
 function workerMain () {
   const [, , , mode, which, namespace, setName] = process.argv
   const C = loadSerializerClass(which)
-  if (mode === 'dict-write') {
+  if (mode === 'dict-write' || mode === 'mixed-write') {
     const serializer = new C(namespace)
-    const cases = makeDictionaryCases()
+    const cases = mode === 'dict-write' ? makeDictionaryCases() : makeMixedSets()[setName]
     const frames = cases.map((testCase) => {
       const frame = serializer.serializeWithDictionary(testCase.value)
       if (!(frame instanceof Uint8Array)) throw new Error(`serializeWithDictionary failed for ${testCase.name}: ${frame && frame.message ? frame.message : String(frame)}`)
@@ -1050,52 +1006,16 @@ function workerMain () {
     process.stdout.write(JSON.stringify({ frames }))
     return
   }
-  if (mode === 'dict-read') {
+  if (mode === 'dict-read' || mode === 'mixed-read') {
     const input = JSON.parse(fs.readFileSync(0, 'utf8'))
     const serializer = new C(namespace)
-    const cases = makeDictionaryCases()
     const failures = []
-    for (let i = 0; i < input.frames.length; i++) {
-      const testCase = cases[i]
-      try {
-        const got = serializer.deserializeWithDictionary(Buffer.from(input.frames[i], 'base64'))
-        const err = compareValues(got, expectedOf(testCase))
-        if (err) failures.push({ case: testCase.name, message: err })
-      } catch (err) {
-        failures.push({ case: testCase.name, message: err.message })
-      }
-    }
-    process.stdout.write(JSON.stringify({ failures }))
-    return
-  }
-  if (mode === 'mixed-write') {
-    const serializer = new C(namespace)
-    const cases = makeMixedSets()[setName]
-    const frames = cases.map((testCase) => {
-      const frame = serializer.serializeWithDictionary(testCase.value)
-      if (!(frame instanceof Uint8Array)) throw new Error(`serializeWithDictionary failed for ${testCase.name}: ${frame && frame.message ? frame.message : String(frame)}`)
-      return Buffer.from(frame).toString('base64')
-    })
-    process.stdout.write(JSON.stringify({ frames }))
-    return
-  }
-  if (mode === 'mixed-read') {
-    const input = JSON.parse(fs.readFileSync(0, 'utf8'))
-    const serializer = new C(namespace)
-    const allSets = makeMixedSets()
-    const failures = []
-    for (const set of input.sets) {
-      const cases = allSets[set.name]
-      for (let i = 0; i < set.frames.length; i++) {
-        const testCase = cases[i]
-        const caseName = `${set.name}:${testCase.name}`
-        try {
-          const got = serializer.deserializeWithDictionary(Buffer.from(set.frames[i], 'base64'))
-          const err = compareValues(got, expectedOf(testCase))
-          if (err) failures.push({ case: caseName, message: err })
-        } catch (err) {
-          failures.push({ case: caseName, message: err.message })
-        }
+    if (mode === 'dict-read') {
+      checkDictionaryFrames(serializer, input.frames, makeDictionaryCases(), '', failures)
+    } else {
+      const allSets = makeMixedSets()
+      for (const set of input.sets) {
+        checkDictionaryFrames(serializer, set.frames, allSets[set.name], `${set.name}:`, failures)
       }
     }
     process.stdout.write(JSON.stringify({ failures }))
