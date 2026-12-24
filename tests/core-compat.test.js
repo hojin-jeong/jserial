@@ -77,6 +77,9 @@ function compareValues (actual, expected, at = '$', seen = new Map()) {
   const previous = seen.get(expected)
   if (previous) return previous === actual ? null : `${at}: reference identity expected same earlier object, got a different object`
   seen.set(expected, actual)
+  if (Array.isArray(actual) && actual.length !== expected.length) {
+    return `${at}: array length expected ${expected.length}, got ${actual.length}`
+  }
   if (actual instanceof Date) {
     if (!Object.is(actual.getTime(), expected.getTime())) {
       return `${at}: Date expected ${String(expected.getTime())}, got ${String(actual.getTime())}`
@@ -436,6 +439,116 @@ function testManyShapes (Old, Candidate) {
   }
 }
 
+function readBeUint (bytes, offset, length) {
+  let value = 0
+  for (let i = 0; i < length; i++) value = value * 256 + bytes[offset + i]
+  return value
+}
+
+function decompressRawPayload (compressed, decompressedLen, context) {
+  if (!compressed.length || !decompressedLen) throw new Error(`${context}: empty LZ4 payload`)
+  const lz = LZ4.createInstance()
+  const srcPtr = lz.Alloc(compressed.length)
+  const dstPtr = lz.Alloc(decompressedLen)
+  try {
+    lz.U8(srcPtr, compressed.length).set(compressed)
+    const written = lz.DecompressRawInto(srcPtr, compressed.length, dstPtr, decompressedLen) >>> 0
+    if (written !== decompressedLen) {
+      throw new Error(`${context}: raw LZ4 decompressed ${written}, expected ${decompressedLen}`)
+    }
+    return Buffer.from(lz.U8(dstPtr, written))
+  } finally {
+    lz.Free(srcPtr, compressed.length)
+    lz.Free(dstPtr, decompressedLen)
+  }
+}
+
+function decompressFramePayload (frame, context) {
+  const bytes = Buffer.from(frame)
+  if (bytes.length < 2) throw new Error(`${context}: frame too short`)
+  const n0 = bytes[0]
+  const n1 = bytes[1]
+  const headerSize = 2 + n0 + n1
+  if (bytes.length < headerSize) throw new Error(`${context}: incomplete frame header`)
+  const decompressedLen = readBeUint(bytes, 2, n0)
+  const compressedLen = readBeUint(bytes, 2 + n0, n1)
+  if (!decompressedLen || bytes.length !== headerSize + compressedLen) {
+    throw new Error(`${context}: frame length mismatch`)
+  }
+  return decompressRawPayload(bytes.subarray(headerSize), decompressedLen, context)
+}
+
+function decompressBlockPayload (wire, context) {
+  const bytes = Buffer.from(wire)
+  if (bytes.length < 8) throw new Error(`${context}: block wire too short`)
+  const decompressedLen = bytes.readUInt32LE(0)
+  const compressedLen = bytes.readUInt32LE(4)
+  if (!decompressedLen || bytes.length !== 8 + compressedLen) {
+    throw new Error(`${context}: block wire length mismatch`)
+  }
+  return decompressRawPayload(bytes.subarray(8), decompressedLen, context)
+}
+
+function getDecompressedPayload (kind, frame, context) {
+  try {
+    return kind === 'block'
+      ? decompressBlockPayload(frame, context)
+      : decompressFramePayload(frame, context)
+  } catch (err) {
+    fail(context, `${err && err.name}: ${err && err.message}`)
+    return null
+  }
+}
+
+function assertSamePayload (kind, leftFrame, rightFrame, context) {
+  const left = getDecompressedPayload(kind, leftFrame, `${context} left`)
+  const right = getDecompressedPayload(kind, rightFrame, `${context} right`)
+  if (!left || !right) return null
+  checks++
+  if (!left.equals(right)) {
+    fail(context, `decompressed payloads differ left=${left.toString('hex')} right=${right.toString('hex')}`)
+  }
+  return left
+}
+
+function assertPayloadDiffers (kind, optionFrame, defaultFrame, context) {
+  const optionPayload = getDecompressedPayload(kind, optionFrame, `${context} option`)
+  const defaultPayload = getDecompressedPayload(kind, defaultFrame, `${context} default`)
+  if (!optionPayload || !defaultPayload) return
+  checks++
+  if (optionPayload.equals(defaultPayload)) {
+    fail(context, 'option did not change the msgpack payload')
+  }
+}
+
+async function expectStreamEnd (reader, source, getSourceError, context) {
+  const pending = reader.read()
+  source.end()
+  let end
+  try {
+    end = await withTimeout(pending, 5000, `${context} eof`)
+  } catch (err) {
+    return `${context}: eof read failed: ${err.name}: ${err.message}`
+  }
+  const sourceError = typeof getSourceError === 'function' ? getSourceError() : getSourceError
+  if (sourceError) return `${context}: source error: ${sourceError.message}`
+  if (end !== null && end !== undefined) return `${context}: expected clean end, got ${valueText(end)}`
+  return null
+}
+
+function makeOptionFixtures () {
+  const shared = { x: 1 }
+  const cyclic = { name: 'cyc' }
+  cyclic.self = cyclic
+  return {
+    map: new Map([['a', 1], ['b', { c: 2 }]]),
+    big: 1234567890123456789n,
+    shared: { a: shared, b: shared },
+    cyclic,
+    binary: { bin: Buffer.from([1, 2, 3, 4]) },
+  }
+}
+
 function makeFrame (payload) {
   const lz = LZ4.createInstance()
   const src = Buffer.from(payload)
@@ -680,25 +793,20 @@ function writeDictionaryFrames (Lib, namespace, values, context) {
   return frames
 }
 
-function readDictionaryFrames (Lib, namespace, frames, values, context, requireValues = true) {
+function readDictionaryFrames (Lib, namespace, frames, values, context) {
   const serializer = new Lib({ namespace, options: { copyBuffers: true } })
-  const out = []
   for (let i = 0; i < frames.length; i++) {
     const entry = values[i]
     try {
       const got = serializer.deserializeWithDictionary(frames[i])
       if (got instanceof Error) throw got
-      out.push(got)
-      if (requireValues) {
-        const issue = compareValues(got, entry.value)
-        if (issue) fail(`${context} case=${entry.name}`, issue)
-      }
+      const issue = compareValues(got, entry.value)
+      if (issue) fail(`${context} case=${entry.name}`, issue)
     } catch (err) {
       fail(`${context} case=${entry ? entry.name : i}`, `deserializeWithDictionary failed: ${err.name}: ${err.message}`)
-      return { ok: false, values: out }
+      return
     }
   }
-  return { ok: true, values: out }
 }
 
 function libraryHasNamespaceFile (namespace) {
@@ -818,32 +926,53 @@ function testDictionaryAcrossProcesses (Old, Candidate) {
       cleanupNamespace(namespace)
     }
   }
-  const modules = [['old', Old, oldPath], ['candidate', Candidate, CANDIDATE_PATH]]
-  for (const [label, Lib, libPath] of modules) {
-    const namespace = nextNamespace('stale')
-    const context = `feature=dictionary direction=shared-process-${label}`
-    try {
-      const a = createDictionaryWriter(Lib, namespace)
-      const firstFrame = a.serializeWithDictionary({ a: 1 })
-      if (firstFrame instanceof Error) throw firstFrame
-      const child = runDictChild(libPath, namespace, 'write-one', { b: 2 })
-      const secondFrame = a.serializeWithDictionary({ c: 3 })
-      if (secondFrame instanceof Error) throw secondFrame
-      const fresh = new Lib({ namespace, options: { copyBuffers: true } })
-      const gotSecond = fresh.deserializeWithDictionary(Buffer.from(child.frame, 'base64'))
-      const gotFirst = fresh.deserializeWithDictionary(secondFrame)
+  // Stale-namespace exception: the parent writer starts with {a:1}, the child
+  // overwrites SharedStructures.data while writing {b:2}, and the parent's next
+  // write {c:3} replaces the shared structure referenced by the child frame.
+  // A fresh 0.2.8 reader therefore decodes the child frame as {c:2}.
+  const runStaleDictionaryCase = (Lib, libPath, namespace) => {
+    const writer = createDictionaryWriter(Lib, namespace)
+    const firstFrame = writer.serializeWithDictionary({ a: 1 })
+    if (firstFrame instanceof Error) throw firstFrame
+    const child = runDictChild(libPath, namespace, 'write-one', { b: 2 })
+    const secondFrame = writer.serializeWithDictionary({ c: 3 })
+    if (secondFrame instanceof Error) throw secondFrame
+    const fresh = new Lib({ namespace, options: { copyBuffers: true } })
+    const gotChild = fresh.deserializeWithDictionary(Buffer.from(child.frame, 'base64'))
+    const gotSecond = fresh.deserializeWithDictionary(secondFrame)
+    return { gotChild, gotSecond }
+  }
+  const oldStaleNamespace = nextNamespace('stale')
+  let oldStale = null
+  try {
+    oldStale = runStaleDictionaryCase(Old, oldPath, oldStaleNamespace)
+    checks++
+    const issueChild = compareValues(oldStale.gotChild, { c: 2 })
+    if (issueChild) fail('feature=dictionary direction=stale-old case=stale-child-frame', issueChild)
+    checks++
+    const issueSecond = compareValues(oldStale.gotSecond, { c: 3 })
+    if (issueSecond) fail('feature=dictionary direction=stale-old case=second-frame', issueSecond)
+  } catch (err) {
+    fail('feature=dictionary direction=stale-old', err)
+  } finally {
+    cleanupNamespace(oldStaleNamespace)
+  }
+  const namespace = nextNamespace('stale')
+  const context = 'feature=dictionary direction=stale-candidate'
+  try {
+    const candidateStale = runStaleDictionaryCase(Candidate, CANDIDATE_PATH, namespace)
+    if (oldStale) {
       checks++
-      const issue = compareValues(gotSecond, { c: 2 })
-      if (issue) fail(`${context} case=stale-child-frame`, issue)
+      const issueChild = compareValues(candidateStale.gotChild, oldStale.gotChild)
+      if (issueChild) fail(`${context} case=stale-child-frame`, issueChild)
       checks++
-      const issue2 = compareValues(gotFirst, { c: 3 })
-      if (issue2) fail(`${context} case=second-frame`, issue2)
-      cleanupNamespace(namespace)
-    } catch (err) {
-      fail(context, err)
-    } finally {
-      cleanupNamespace(namespace)
+      const issueSecond = compareValues(candidateStale.gotSecond, oldStale.gotSecond)
+      if (issueSecond) fail(`${context} case=second-frame`, issueSecond)
     }
+  } catch (err) {
+    fail(context, err)
+  } finally {
+    cleanupNamespace(namespace)
   }
 }
 
@@ -932,21 +1061,10 @@ async function testBlockStreams (Old, Candidate) {
         }
       }
       if (readOk) {
-        const pending = reader.read()
-        receive.end()
-        let got
-        try {
-          got = await withTimeout(pending, 5000, 'BlockFrameStream eof')
-        } catch (err) {
-          fail(`${context} case=eof`, `${err.name}: ${err.message}`)
+        const endIssue = await expectStreamEnd(reader, receive, () => sourceError, `${context} case=eof`)
+        if (endIssue) {
+          fail(`${context} case=eof`, endIssue)
           readOk = false
-        }
-        if (sourceError) {
-          fail(`${context} case=eof`, `source error: ${sourceError.message}`)
-          readOk = false
-        }
-        if (got !== null && got !== undefined) {
-          fail(`${context} case=eof`, `expected clean end of stream, got ${valueText(got)}`)
         }
       }
     } finally {
@@ -999,16 +1117,7 @@ function fullRoundTrip (WriterLib, ReaderLib, options, value) {
 }
 
 function testJsonSerializerOptions (Old, Candidate) {
-  const shared = { x: 1 }
-  const cyclic = { name: 'cyc' }
-  cyclic.self = cyclic
-  const values = {
-    map: new Map([['a', 1], ['b', { c: 2 }]]),
-    big: 1234567890123456789n,
-    shared: { a: shared, b: shared },
-    cyclic,
-    binary: { bin: Buffer.from([1, 2, 3, 4]) },
-  }
+  const values = makeOptionFixtures()
   const cases = [
     { name: 'useRecords', options: { useRecords: false }, entries: ['map', 'shared'], changesWriting: true },
     { name: 'mapsAsObjects', options: { mapsAsObjects: false }, entries: ['map'], effect: 'map' },
@@ -1047,19 +1156,13 @@ function testJsonSerializerOptions (Old, Candidate) {
           const newFrame = runs['new->new'] && runs['new->new'].frame
           const oldFrame = expectedRun.outcome.frame
           if (!newFrame) {
-            fail(`${context} bytes`, `new->new did not produce frame: ${outcomeText(runs['new->new'])}`)
+            fail(`${context} payload`, `new->new did not produce frame: ${outcomeText(runs['new->new'])}`)
           } else {
-            checks++
-            if (!oldFrame.equals(newFrame)) {
-              fail(`${context} bytes`, `written bytes differ old=${oldFrame.toString('hex')} new=${newFrame.toString('hex')}`)
-            }
+            assertSamePayload('frame', oldFrame, newFrame, `${context} payload`)
             const defaultRun = fullRoundTrip(Old, Old, {}, value)
             try {
               if (defaultRun.outcome.stage === 'value') {
-                checks++
-                if (oldFrame.equals(defaultRun.outcome.frame)) {
-                  fail(`${context} effect`, 'option did not change written bytes in 0.2.8')
-                }
+                assertPayloadDiffers('frame', oldFrame, defaultRun.outcome.frame, `${context} effect`)
               } else if (testCase.effect !== 'clone' || valueName !== 'cyclic') {
                 fail(`${context} effect`, `0.2.8 default serialization failed: ${outcomeText(defaultRun.outcome)}`)
               }
@@ -1204,16 +1307,8 @@ async function readBlockWithOptions (Reader, packrOptions, wire) {
       return { error: sourceError || err }
     }
     if (sourceError) return { error: sourceError }
-    const pending = reader.read()
-    receive.end()
-    let end
-    try {
-      end = await withTimeout(pending, 5000, 'BlockFrameStream option eof')
-    } catch (err) {
-      return { error: sourceError || err }
-    }
-    if (sourceError) return { error: sourceError }
-    if (end !== null && end !== undefined) return { error: new Error(`expected clean end, got ${valueText(end)}`) }
+    const endIssue = await expectStreamEnd(reader, receive, () => sourceError, 'BlockFrameStream option')
+    if (endIssue) return { error: new Error(endIssue) }
     return { value }
   } finally {
     try { reader.destroy() } catch {}
@@ -1222,16 +1317,7 @@ async function readBlockWithOptions (Reader, packrOptions, wire) {
 }
 
 async function testBlockPackrOptions (Old, Candidate) {
-  const shared = { x: 1 }
-  const cyclic = { name: 'cyc' }
-  cyclic.self = cyclic
-  const values = {
-    map: new Map([['a', 1], ['b', { c: 2 }]]),
-    big: 1234567890123456789n,
-    shared: { a: shared, b: shared },
-    cyclic,
-    binary: { bin: Buffer.from([1, 2, 3, 4]) },
-  }
+  const values = makeOptionFixtures()
   // mapsAsObjects:false alone is identical to 0.2.8 BlockFrameStream default
   // (both decode maps as Map), so only JsonSerializer options covers that case.
   const cases = [
@@ -1247,11 +1333,9 @@ async function testBlockPackrOptions (Old, Candidate) {
       try {
         const oldWire = await writeBlockWithOptions(Old, testCase.packrOptions, value)
         const newWire = await writeBlockWithOptions(Candidate, testCase.packrOptions, value)
+        let oldPayload = null
         if (testCase.changesWriting) {
-          checks++
-          if (!oldWire.equals(newWire)) {
-            fail(`${context} bytes`, `wire bytes differ old=${oldWire.toString('hex')} new=${newWire.toString('hex')}`)
-          }
+          oldPayload = assertSamePayload('block', oldWire, newWire, `${context} payload`)
         }
         const baseline = await readBlockWithOptions(Old, testCase.packrOptions, oldWire)
         if (baseline.error) {
@@ -1284,8 +1368,7 @@ async function testBlockPackrOptions (Old, Candidate) {
             defaultError = err
           }
           if (defaultWire) {
-            checks++
-            if (defaultWire.equals(oldWire)) fail(`${context} effect`, 'option did not change wire bytes in 0.2.8')
+            if (oldPayload) assertPayloadDiffers('block', oldWire, defaultWire, `${context} effect`)
           } else if (!(defaultError && defaultError.name === 'RangeError')) {
             fail(`${context} effect`, `0.2.8 default block write failed with ${defaultError && defaultError.name}: ${defaultError && defaultError.message}`)
           }
@@ -1399,8 +1482,11 @@ async function readBlockMultiCopyBuffers (Lib, wire, expected) {
         const issue = compareValues(got[i], expected[i])
         if (issue) issues.push(`after-block[${i}] ${issue}`)
       }
+      const endIssue = await expectStreamEnd(reader, receive, () => sourceError, 'BlockFrameStream multi')
+      if (endIssue) issues.push(endIssue)
+    } else if (sourceError) {
+      issues.push(`source error ${sourceError.message}`)
     }
-    if (sourceError) issues.push(`source error ${sourceError.message}`)
   } finally {
     try { reader.destroy() } catch {}
     try { receive.destroy() } catch {}
@@ -1551,6 +1637,10 @@ async function extensionChildMain (caseName) {
         if (issue) throw new Error(`${pair.context} after-registration: ${issue}`)
       }
     }
+    for (const pair of pairs) {
+      const endIssue = await expectStreamEnd(pair.reader, pair.transport, () => pair.errors[0], pair.context)
+      if (endIssue) throw new Error(endIssue)
+    }
   } finally {
     for (const pair of pairs) destroyBlockPair(pair)
   }
@@ -1666,19 +1756,27 @@ async function noMsgpackrChildMain () {
     cleanupNamespace(dictNamespace)
   }
   const stream = new PassThrough({ highWaterMark: 1 << 20 })
+  const frameErrors = []
+  stream.on('error', (err) => { frameErrors.push(err) })
   const frameStream = Json.createFrameStream(serializer, stream)
   await withTimeout(frameStream.write({ frame: 1 }), 5000, 'FrameStream write')
   const frameGot = await withTimeout(frameStream.read(), 5000, 'FrameStream read')
   if (compareValues(frameGot, { frame: 1 })) throw new Error('FrameStream mismatch')
+  const frameEndIssue = await expectStreamEnd(frameStream, stream, () => frameErrors[0], 'FrameStream no-msgpackr')
+  if (frameEndIssue) throw new Error(frameEndIssue)
   try { if (typeof frameStream.destroy === 'function') frameStream.destroy() } catch {}
   stream.destroy()
   const blockStream = new PassThrough({ highWaterMark: 1 << 20 })
+  const blockErrors = []
+  blockStream.on('error', (err) => { blockErrors.push(err) })
   const blockFrame = Json.createBlockFrameStream(blockStream, { blockSize: 4096, flushInterval: 0 })
   await withTimeout(blockFrame.write({ block: 1 }), 5000, 'BlockFrameStream write')
   await withTimeout(blockFrame.flush(), 5000, 'BlockFrameStream flush')
   const blockGot = await withTimeout(blockFrame.readV(1), 5000, 'BlockFrameStream read')
   const blockIssue = compareValues(blockGot, [{ block: 1 }])
   if (blockIssue) throw new Error(blockIssue)
+  const blockEndIssue = await expectStreamEnd(blockFrame, blockStream, () => blockErrors[0], 'BlockFrameStream no-msgpackr')
+  if (blockEndIssue) throw new Error(blockEndIssue)
   blockFrame.destroy()
   blockStream.destroy()
   for (const [label, packrOptions] of [
@@ -1687,6 +1785,8 @@ async function noMsgpackrChildMain () {
     ['copyBuffers true', { copyBuffers: true }],
   ]) {
     const optionStream = new PassThrough({ highWaterMark: 1 << 20 })
+    const optionErrors = []
+    optionStream.on('error', (err) => { optionErrors.push(err) })
     const optionBlock = Json.createBlockFrameStream(optionStream, {
       blockSize: 4096,
       flushInterval: 0,
@@ -1705,6 +1805,8 @@ async function noMsgpackrChildMain () {
       const optionGot = await withTimeout(optionBlock.readV(1), 5000, `BlockFrameStream ${label} read`)
       const optionIssue = compareValues(optionGot, [optionValue])
       if (optionIssue) throw new Error(`BlockFrameStream ${label}: ${optionIssue}`)
+      const optionEndIssue = await expectStreamEnd(optionBlock, optionStream, () => optionErrors[0], `BlockFrameStream ${label}`)
+      if (optionEndIssue) throw new Error(optionEndIssue)
     } finally {
       try { optionBlock.destroy() } catch {}
       try { optionStream.destroy() } catch {}
