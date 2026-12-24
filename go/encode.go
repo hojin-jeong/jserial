@@ -339,6 +339,11 @@ func (b *tapeBuilder) value(v reflect.Value) error {
 			entries = append(entries, entry{key: sanitizeUTF8(k.String()), val: v.MapIndex(k)})
 		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+		for i := 1; i < n; i++ {
+			if entries[i].key == entries[i-1].key {
+				return fmt.Errorf("jserial: duplicate map key %q after UTF-8 normalization", entries[i].key)
+			}
+		}
 		names := make([]string, n)
 		for i := range entries {
 			names[i] = entries[i].key

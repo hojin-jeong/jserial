@@ -267,6 +267,19 @@ func TestSharedBackingSlices(t *testing.T) {
 	}
 }
 
+func TestMapKeyNormalizationCollision(t *testing.T) {
+	c := newCodec(t)
+
+	if _, err := c.Encode(map[string]int{"\xff": 1, "\xfe": 2}); err == nil {
+		t.Fatal("Encode accepted map keys that collide after UTF-8 normalization")
+	} else if !strings.Contains(err.Error(), "duplicate map key") {
+		t.Fatalf("error = %v, want duplicate map key", err)
+	}
+
+	got := roundTrip(t, c, map[string]int{"\xff": 1})
+	assertValue(t, got, map[string]any{"\uFFFD": float64(1)})
+}
+
 func TestOutOfRangeTime(t *testing.T) {
 	c := newCodec(t)
 	far := time.Date(300000, 1, 1, 0, 0, 0, 0, time.UTC)
