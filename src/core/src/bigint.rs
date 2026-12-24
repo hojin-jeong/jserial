@@ -196,7 +196,15 @@ pub fn from_decimal(s: &str) -> Option<Vec<u8>> {
         let mag = limbs_to_bytes(&limbs);
         Some(twos_negate(&mag))
     } else {
-        Some(limbs_to_bytes(&limbs))
+        let mag = limbs_to_bytes(&limbs);
+        if mag.first().map_or(false, |b| b & 0x80 != 0) {
+            let mut out = Vec::with_capacity(mag.len() + 1);
+            out.push(0);
+            out.extend_from_slice(&mag);
+            Some(out)
+        } else {
+            Some(mag)
+        }
     }
 }
 
