@@ -25,7 +25,7 @@ pub use error::*;
 pub use tape::{Codec, DictState};
 
 use crate::tape::{
-    payload, SlotKeys, ARR, EXT, MAP, OBJ, SET, STR, TYPED, T_MASK,
+    payload, SlotKeys, ARR, BIN_REF, EXT, MAP, OBJ, SET, STR, TYPED, T_MASK,
 };
 use crate::util::{hdr, put_str, str_end};
 
@@ -294,7 +294,7 @@ impl Codec {
     /// payload. Follows `load_block`'s 64 MiB limit and header skip rules;
     /// returns 0 when a complete block is already buffered. Allocates nothing.
     pub fn block_need(&self) -> usize {
-        if !self.block_mp.is_empty() {
+        if self.block_len != 0 {
             return 0;
         }
         let mut p = self.recv_pos;
@@ -350,8 +350,8 @@ impl Codec {
     /// Decompress the next complete block from `recv` into `block_mp`.
     /// Returns `false` when more input bytes are required.
     fn load_block(&mut self) -> R<bool> {
-        if !self.block_mp.is_empty() {
-            self.block_mp.clear();
+        if self.block_len != 0 {
+            self.block_len = 0;
             self.block_pos = 0;
         }
         loop {
@@ -395,21 +395,26 @@ impl Codec {
                 self.compact_recv();
                 continue;
             }
-            if self.block_mp.try_reserve(dec_len).is_err() {
-                return Err(E_ALLOC);
+            let have = self.block_mp.len();
+            if have < dec_len {
+                if self.block_mp.try_reserve(dec_len - have).is_err() {
+                    return Err(E_ALLOC);
+                }
+                self.block_mp.resize(dec_len, 0);
             }
-            self.block_mp.resize(dec_len, 0);
             let compressed = &self.recv[p + 8..p + total];
-            let dec = crate::lz4::decompress_into_checked(compressed, &mut self.block_mp);
+            let dec =
+                crate::lz4::decompress_into_checked(compressed, &mut self.block_mp[..dec_len]);
             self.recv_pos = p + total;
             self.compact_recv();
             match dec {
                 Ok(written) if written == dec_len => {
                     self.block_pos = 0;
+                    self.block_len = dec_len;
                     return Ok(true);
                 }
                 _ => {
-                    self.block_mp.clear();
+                    self.block_len = 0;
                     continue;
                 }
             }
@@ -421,10 +426,11 @@ impl Codec {
     /// `BLOCK_NEED_MORE` when more bytes are required, or an error status.
     pub fn block_next(&mut self) -> R<u32> {
         loop {
-            if self.block_pos < self.block_mp.len() {
+            if self.block_pos < self.block_len {
                 let start = self.block_pos;
+                let len = self.block_len;
                 let mp = std::mem::take(&mut self.block_mp);
-                let res = decode_one_from_mp(self, &mp, start, DecodeMode::Sequential);
+                let res = decode_one_from_mp(self, &mp[..len], start, DecodeMode::Sequential);
                 self.block_mp = mp;
                 match res {
                     Ok(p) => {
@@ -432,7 +438,7 @@ impl Codec {
                         return Ok(BLOCK_VALUE);
                     }
                     Err(e) => {
-                        self.block_mp.clear();
+                        self.block_len = 0;
                         self.block_pos = 0;
                         return Err(e);
                     }
@@ -450,16 +456,17 @@ impl Codec {
     /// complete values, with its error recorded in `block_error`.
     pub fn block_next_batch(&mut self) -> R<u32> {
         loop {
-            if self.block_pos < self.block_mp.len() {
+            if self.block_pos < self.block_len {
                 let start = self.block_pos;
+                let len = self.block_len;
                 let mp = std::mem::take(&mut self.block_mp);
-                let res = crate::decode::decode_block_values(self, &mp, start);
+                let res = crate::decode::decode_block_values(self, &mp[..len], start);
                 self.block_mp = mp;
                 match res {
                     Ok((end, count, tail_error)) => {
                         self.block_error = tail_error;
                         if tail_error != 0 {
-                            self.block_mp.clear();
+                            self.block_len = 0;
                             self.block_pos = 0;
                         } else {
                             self.block_pos = end;
@@ -468,7 +475,7 @@ impl Codec {
                     }
                     Err(e) => {
                         self.block_error = e;
-                        self.block_mp.clear();
+                        self.block_len = 0;
                         self.block_pos = 0;
                         return Err(e);
                     }
@@ -523,7 +530,7 @@ impl Codec {
                     pending = pending.checked_add(children).ok_or(E_TAPE)?;
                 }
                 EXT => pending = pending.checked_add(1).ok_or(E_TAPE)?,
-                TYPED => i += 1,
+                TYPED => i += if n == BIN_REF { 2 } else { 1 },
                 _ => {}
             }
         }

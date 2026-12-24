@@ -7,7 +7,9 @@
 //! * preorder: containers are followed by their children; `MAP` is followed
 //!   by `2 * payload` nodes (key, value); `EXT` by exactly one payload node.
 //! * `TYPED` (payload = type code) is followed by one raw u32 byte-length word
-//!   (not a tagged node), then the bytes from `b`.
+//!   (not a tagged node), then the bytes from `b`. JS-host `BIN_REF` (code
+//!   0x200) instead has two raw u32 words (byte length, address in the unpacked
+//!   msgpack buffer) and consumes no bytes from `b`.
 
 use crate::shape::ShapeCache;
 use crate::util::hdr;
@@ -32,6 +34,11 @@ pub const MAP: u32 = 14;
 pub const EXT: u32 = 15;
 
 pub const MAX_PAYLOAD: usize = 0x0fff_ffff;
+
+/// TYPED code for a binary left in the unpacked msgpack buffer (JS host only).
+pub const BIN_REF: usize = 0x200;
+/// Shortest binary emitted as `BIN_REF`.
+pub const BIN_REF_MIN: usize = 256;
 
 #[inline]
 pub fn word(tag: u32, payload: usize) -> u32 {
@@ -180,6 +187,9 @@ pub struct Codec {
     pub b: Vec<u8>,
     /// True when the host reports every string in `s` is ASCII.
     pub ascii: bool,
+    /// True when the host can read binary bytes from the unpacked msgpack
+    /// buffer (the JS host; set once by `js_sync_addr`).
+    pub bin_refs: bool,
 
     // Shapes
     pub shapes: ShapeCache,
@@ -205,8 +215,9 @@ pub struct Codec {
     pub dict_changed: bool,
     /// Pending sequential msgpack bytes for BlockFrameStream.
     pub block: Vec<u8>,
-    /// Decompressed block currently being decoded.
+    /// Decompressed block buffer; `block_len` is the valid prefix.
     pub block_mp: Vec<u8>,
+    pub block_len: usize,
     pub block_pos: usize,
     /// Error from the tail of a partially decoded block (0 when clean).
     pub block_error: u32,
@@ -235,6 +246,7 @@ impl Default for Codec {
             s: Vec::new(),
             b: Vec::new(),
             ascii: true,
+            bin_refs: false,
             shapes: ShapeCache::default(),
             mp: Vec::new(),
             out: Vec::new(),
@@ -250,6 +262,7 @@ impl Default for Codec {
             dict_changed: false,
             block: Vec::new(),
             block_mp: Vec::new(),
+            block_len: 0,
             block_pos: 0,
             block_error: 0,
             block_shapes: Vec::new(),
@@ -296,6 +309,7 @@ impl Codec {
         self.dict_changed = false;
         reset_vec(&mut self.block, KEEP);
         reset_vec(&mut self.block_mp, KEEP);
+        self.block_len = 0;
         self.block_pos = 0;
         self.block_error = 0;
         self.block_shapes.clear();

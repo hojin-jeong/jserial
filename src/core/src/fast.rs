@@ -1,8 +1,9 @@
 //! Fast msgpack -> tape decode loop for the common value stream.
 //!
 //! The loop writes straight into pre-reserved tape lanes. Bounds:
-//! * every consumed value takes at least one input byte and emits at most one
-//!   word, so `w` reserves `end + 1` words;
+//! * every consumed value emits at most one word per input byte (a `BIN_REF`
+//!   emits three words for at least 258 input bytes), so `w` reserves
+//!   `end + 1` words;
 //! * an `F64` lane entry requires a token of at least five input bytes
 //!   (`0xca`, `0xcb`, `0xce`, or `0xd2` outside the 28-bit range), so `f`
 //!   reserves `end / 5 + 2` entries;
@@ -171,6 +172,7 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
         seq_dec,
         dict,
         dict_dec,
+        bin_refs,
         ..
     } = codec;
     if w.try_reserve(end + 1).is_err()
@@ -210,6 +212,7 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
             dict_dec,
             &mut counters,
             false,
+            *bin_refs,
         )
     };
     unsafe {
@@ -242,6 +245,7 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
         seq_dec,
         dict,
         dict_dec,
+        bin_refs,
         ..
     } = codec;
     let w_base = w.len();
@@ -275,6 +279,7 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
             dict_dec,
             &mut counters,
             true,
+            *bin_refs,
         )
     };
     match res {
@@ -636,6 +641,7 @@ unsafe fn fast_loop(
     dict_dec: &mut DictDecFrame,
     c: &mut Counters,
     multi: bool,
+    bin_refs: bool,
 ) -> R<FastOutcome> {
     let src = mp.as_ptr();
     let end = mp.len();
@@ -954,11 +960,20 @@ unsafe fn fast_loop(
                             return Err(E_TAPE);
                         }
                         need!(len);
-                        // Safety: `need!` above guarantees `p + len <= end`.
-                        let data = std::slice::from_raw_parts(src.add(p), len);
-                        append_b!(data, token_start);
-                        p += len;
-                        emit!(word(BIN, len));
+                        if len >= BIN_REF_MIN && bin_refs {
+                            emit!(word(TYPED, BIN_REF));
+                            emit!(len as u32);
+                            // Safety: wasm32 offset of the payload inside `mp`,
+                            // which outlives the tape for the JS reader.
+                            emit!(src.add(p) as usize as u32);
+                            p += len;
+                        } else {
+                            // Safety: `need!` above guarantees `p + len <= end`.
+                            let data = std::slice::from_raw_parts(src.add(p), len);
+                            append_b!(data, token_start);
+                            p += len;
+                            emit!(word(BIN, len));
+                        }
                     }
                     0xcc => {
                         need!(1);

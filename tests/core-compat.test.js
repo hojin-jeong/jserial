@@ -3630,6 +3630,246 @@ async function testBigIntBoundaryBlockStreams (Old, Candidate) {
   }
 }
 
+function binaryReferenceBytes (n, seed) {
+  const bytes = Buffer.allocUnsafe(n)
+  for (let i = 0; i < n; i++) bytes[i] = (i * 37 + seed) & 0xff
+  return bytes
+}
+
+function binaryReferenceDeserializeCases (n) {
+  return [
+    ['scalar', binaryReferenceBytes(n, 1)],
+    ['object', { id: n, bin: binaryReferenceBytes(n, 2) }],
+    ['map', new Map([[1, binaryReferenceBytes(n, 3)], ['k', binaryReferenceBytes(n + 1, 4)]])],
+    ['fallback', [new Date(1234567890123), binaryReferenceBytes(n, 5)]],
+  ]
+}
+
+function testBinaryReferences (Old, Candidate) {
+  for (const copyBuffers of [true, false]) {
+    const oldWriter = new Old({ options: { copyBuffers } })
+    const oldReader = new Old({ options: { copyBuffers } })
+    const newWriter = new Candidate({ options: { copyBuffers } })
+    const newReader = new Candidate({ options: { copyBuffers } })
+    try {
+      for (const n of [255, 256, 257]) {
+        for (const [shape, payload] of binaryReferenceDeserializeCases(n)) {
+          const base = `binary-ref deserialize copyBuffers=${copyBuffers} size=${n} shape=${shape}`
+          const baselineReader = new Old({ options: { copyBuffers } })
+          try {
+            const expected = runPair(oldWriter, baselineReader, payload)
+            checks++
+            if (expected.stage !== 'value') {
+              fail(`${base} baseline`, expected.error ? `${expected.error.name}: ${expected.error.message}` : `stage ${expected.stage}`)
+              continue
+            }
+            for (const [direction, from, to] of [
+              ['old->old', oldWriter, oldReader],
+              ['old->new', oldWriter, newReader],
+              ['new->old', newWriter, oldReader],
+              ['new->new', newWriter, newReader],
+            ]) {
+              const actual = runPair(from, to, payload)
+              checks++
+              if (actual.stage !== 'value') {
+                fail(`${base} direction=${direction}`, actual.error ? `${actual.error.name}: ${actual.error.message}` : `stage ${actual.stage}`)
+                continue
+              }
+              const issue = compareValues(actual.value, expected.value)
+              if (issue) fail(`${base} direction=${direction}`, issue)
+            }
+          } finally {
+            try { baselineReader.destroy() } catch {}
+          }
+        }
+      }
+    } finally {
+      for (const instance of [oldWriter, oldReader, newWriter, newReader]) {
+        try { instance.destroy() } catch {}
+      }
+    }
+  }
+}
+
+function binaryReferenceBlocks (n) {
+  return [
+    [{ pre: n }],
+    [{ [`shape_${n}`]: binaryReferenceBytes(n, 1) }],
+    [new Map([[1, binaryReferenceBytes(n, 2)], ['k', binaryReferenceBytes(n + 1, 3)]])],
+    [[new Date(1234567890123), binaryReferenceBytes(n, 4)]],
+  ]
+}
+
+async function writeBlockSequenceWithOptions (Writer, packrOptions, blocks) {
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  sink.on('error', () => {})
+  const writer = Writer.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0, packrOptions })
+  try {
+    for (const block of blocks) {
+      for (const value of block) {
+        await withTimeout(writer.write(value), 5000, 'block binary-ref write')
+      }
+      await withTimeout(writer.flush(), 5000, 'block binary-ref flush')
+    }
+    return chunks
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function readBlockSequenceWithOptions (Reader, packrOptions, chunks, expectedBlocks, context) {
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  let sourceError = null
+  receive.on('error', (err) => { sourceError = err })
+  const reader = Reader.createBlockFrameStream(receive, { blockSize: 1 << 20, flushInterval: 0, packrOptions })
+  try {
+    for (let b = 0; b < chunks.length; b++) {
+      const wire = chunks[b]
+      for (let offset = 0; offset < wire.length; offset += 37) {
+        receive.write(wire.subarray(offset, Math.min(offset + 37, wire.length)))
+      }
+      if (sourceError) return { error: sourceError }
+      for (const expected of expectedBlocks[b]) {
+        let value
+        try {
+          value = await withTimeout(reader.read(), 5000, `${context} read`)
+        } catch (err) {
+          return { error: sourceError || err }
+        }
+        if (sourceError) return { error: sourceError }
+        const issue = compareValues(value, expected)
+        if (issue) return { error: new Error(issue) }
+      }
+    }
+    const endIssue = await expectStreamEnd(reader, receive, () => sourceError, `${context} eof`)
+    if (endIssue) return { error: new Error(endIssue) }
+    return { error: null }
+  } finally {
+    try { reader.destroy() } catch {}
+    try { receive.destroy() } catch {}
+  }
+}
+
+async function testBinaryReferenceBlockStreams (Old, Candidate) {
+  for (const copyBuffers of [true, false]) {
+    const packrOptions = { copyBuffers }
+    for (const n of [255, 256, 257]) {
+      const blocks = binaryReferenceBlocks(n)
+      const wires = {}
+      for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+        const context = `binary-ref block writer=${label} copyBuffers=${copyBuffers} size=${n}`
+        try {
+          wires[label] = await writeBlockSequenceWithOptions(Lib, packrOptions, blocks)
+          checks++
+          if (wires[label].length !== blocks.length) {
+            fail(context, `expected ${blocks.length} blocks, got ${wires[label].length}`)
+          }
+        } catch (err) {
+          fail(context, `${err && err.name}: ${err && err.message}`)
+        }
+      }
+      for (const [writerLabel, chunks] of Object.entries(wires)) {
+        if (chunks.length !== blocks.length) continue
+        for (const [readerLabel, Lib] of [['old', Old], ['candidate', Candidate]]) {
+          const context = `binary-ref block writer=${writerLabel} reader=${readerLabel} copyBuffers=${copyBuffers} size=${n}`
+          const result = await readBlockSequenceWithOptions(Lib, packrOptions, chunks, blocks, context)
+          checks++
+          if (result.error) fail(context, `${result.error.name}: ${result.error.message}`)
+        }
+      }
+    }
+  }
+}
+
+async function testBinaryViewLifetime (Candidate) {
+  const size = 512
+  const makeValue = (fill) => ({ id: 1, b: Buffer.alloc(size, fill) })
+  const capture = []
+  const sink = new EventEmitter()
+  sink.write = (chunk, encoding, cb) => {
+    capture.push(Buffer.from(chunk))
+    if (typeof encoding === 'function') encoding()
+    else if (cb) cb()
+    return true
+  }
+  const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    await withTimeout(writer.write(makeValue(7)), 5000, 'view lifetime write 1')
+    await withTimeout(writer.flush(), 5000, 'view lifetime flush 1')
+    await withTimeout(writer.write(makeValue(9)), 5000, 'view lifetime write 2')
+    await withTimeout(writer.flush(), 5000, 'view lifetime flush 2')
+  } finally {
+    try { writer.destroy() } catch {}
+  }
+  if (capture.length !== 2) {
+    check('binary view lifetime wire', false, `expected 2 blocks, got ${capture.length}`)
+    return
+  }
+  const plain = Array.from({ length: 8 }, (_, i) => ({ k: i, s: 'view lifetime ' + i }))
+  const intact = (view, fill) => view.length === size && view.every((x) => x === fill)
+  for (const copyBuffers of [true, false]) {
+    const context = `binary view lifetime copyBuffers=${copyBuffers}`
+    const transport = new EventEmitter()
+    transport.write = (chunk, encoding, cb) => {
+      if (typeof encoding === 'function') encoding()
+      else if (cb) cb()
+      return true
+    }
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const reader = Candidate.createBlockFrameStream(transport, {
+      blockSize: 1 << 20,
+      flushInterval: 0,
+      packrOptions: { copyBuffers },
+    })
+    try {
+      transport.emit('data', capture[0])
+      const first = await withTimeout(reader.read(), 5000, `${context} read 1`)
+      checks++
+      const firstIssue = compareValues(first, makeValue(7))
+      if (firstIssue) fail(`${context} first`, firstIssue)
+      const view = first.b
+      checks++
+      if (!intact(view, 7)) fail(`${context} initial`, 'decoded binary is not intact')
+      await withTimeout(reader.write(plain), 5000, `${context} stream write`)
+      await withTimeout(reader.flush(), 5000, `${context} stream flush`)
+      checks++
+      if (!intact(view, 7)) fail(`${context} write`, 'view changed after stream write')
+      const bad = Buffer.from(capture[1])
+      bad.fill(0xff, 8)
+      transport.emit('data', bad)
+      checks++
+      if (!intact(view, 7)) fail(`${context} damaged`, 'view changed after damaged block')
+      transport.emit('data', capture[1])
+      const second = await withTimeout(reader.read(), 5000, `${context} read 2`)
+      checks++
+      const secondIssue = compareValues(second, makeValue(9))
+      if (secondIssue) fail(`${context} second`, secondIssue)
+      checks++
+      if (copyBuffers) {
+        if (view.buffer.byteLength !== view.byteLength) {
+          fail(`${context} backing`, `expected exact backing, got ${view.buffer.byteLength}`)
+        }
+        if (!intact(view, 7)) fail(`${context} next`, 'copied binary changed after next block decode')
+      } else if (intact(view, 7)) {
+        fail(`${context} next`, 'shared view survived the next block decode')
+      }
+      checks++
+      if (errors.length > 0) fail(`${context} errors`, errors.map((e) => e.message).join('; '))
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+}
+
 function makeBlockFragmentNoise (len) {
   const bytes = Buffer.allocUnsafe(len)
   let x = 1
@@ -4061,6 +4301,9 @@ async function main () {
   await testReviewCoreFixes(Old, Candidate)
   testBigIntBoundaries(Old, Candidate)
   await testBigIntBoundaryBlockStreams(Old, Candidate)
+  testBinaryReferences(Old, Candidate)
+  await testBinaryReferenceBlockStreams(Old, Candidate)
+  await testBinaryViewLifetime(Candidate)
   await testBlockCopyBuffersFragments(Old, Candidate)
   testOneByteIntegerDeserialize(Old, Candidate)
   await testOneByteIntegerFrameStreams(Old, Candidate)

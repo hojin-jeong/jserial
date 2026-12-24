@@ -70,6 +70,7 @@ struct Decoder<'a> {
     dict: &'a mut DictState,
     dict_dec: &'a mut DictDecFrame,
     ext_kinds: &'a [u8; 256],
+    bin_refs: bool,
     mode: DecodeMode,
     slots: [Option<u32>; 64],
     bundle: Option<Bundle>,
@@ -736,6 +737,11 @@ impl<'a> Decoder<'a> {
                         return Err(E_TAPE);
                     }
                     let raw = self.take(len)?;
+                    if len >= BIN_REF_MIN && self.bin_refs {
+                        self.push_word(word(TYPED, BIN_REF))?;
+                        self.push_word(len as u32)?;
+                        return self.push_word(raw.as_ptr() as usize as u32);
+                    }
                     self.append_b(raw)?;
                     return self.push_word(word(BIN, len));
                 }
@@ -932,6 +938,7 @@ fn decode_root_slow(
         dict,
         dict_dec,
         ext_kinds,
+        bin_refs,
         ..
     } = codec;
     let mut dec = Decoder {
@@ -946,6 +953,7 @@ fn decode_root_slow(
         dict,
         dict_dec,
         ext_kinds,
+        bin_refs: *bin_refs,
         mode,
         slots,
         bundle: None,

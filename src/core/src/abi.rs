@@ -26,8 +26,11 @@
 //!   leading zero, and larger values use minimal bytes; consumes bytes from
 //!   `bytes` (at least one byte)
 //! * 12 SET: payload is element count; followed by that many value nodes
-//! * 13 TYPED: payload is msgpackr typed-array code (0..10,16,17); followed by
-//!   one raw, untagged `u32` byte-length word; consumes bytes from `bytes`
+//! * 13 TYPED: payload is msgpackr typed-array code (0..10,16,17) or an
+//!   extension code (0x100 | type); followed by one raw, untagged `u32`
+//!   byte-length word; consumes bytes from `bytes`. JS-host code 0x200 is a
+//!   binary left in the unpacked msgpack buffer: two raw `u32` words follow
+//!   (byte length, linear-memory address) and it consumes no lane bytes.
 //! * 14 MAP: payload is pair count; followed by `2 * count` nodes key,value
 //! * 15 EXT: payload is extension type; followed by exactly one value node
 //!   (Set/Error/RegExp/custom extension payload; write extensions encode as
@@ -64,6 +67,8 @@
 //!   `js_frame_next`, `js_frame_next_raw`, `js_block_next`,
 //!   `js_block_next_batch`) update it before returning, so the host can read
 //!   lengths without a second `js_sync` call. `js_sync(out_ptr)` still works.
+//!   Asking for it also marks the JS host, which enables `TYPED` 0x200 binary
+//!   references in decoded tape.
 //! * `js_shapes_clear()` drops the shape cache (live sequential/dictionary
 //!   structures keep their key copies and re-intern cached ids lazily).
 //! * `js_shapes_over() -> 0|1`, `js_subtype() -> u32`.
@@ -314,6 +319,7 @@ fn sync_static(c: &Codec) {
 
 #[no_mangle]
 pub extern "C" fn js_sync_addr() -> *const u32 {
+    codec().bin_refs = true;
     unsafe {
         JS_SYNC = true;
         std::ptr::addr_of!(SYNC_OUT) as *const u32
