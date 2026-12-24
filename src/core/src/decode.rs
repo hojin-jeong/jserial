@@ -362,6 +362,35 @@ impl<'a> Decoder<'a> {
         }
         match t {
             0..=0x3f => Ok((t as i64).to_string()),
+            0x40..=0x7f => {
+                let idx = (t & 0x3f) as usize;
+                let undefined = match self.mode {
+                    DecodeMode::Normal => self.slots.get(idx).and_then(|s| *s).is_none(),
+                    DecodeMode::Sequential => {
+                        idx >= 32 || self.seq_dec.slots[idx].is_none()
+                    }
+                    DecodeMode::Dict => {
+                        if idx < 32 {
+                            if self.dict_dec.shared_override.contains_key(&idx)
+                                || self.dict.shared.get(idx).is_some()
+                            {
+                                false
+                            } else if self.dict.loaded {
+                                true
+                            } else {
+                                return Err(E_NEED_SHARED);
+                            }
+                        } else {
+                            self.dict_dec.own[idx - 32].is_none()
+                        }
+                    }
+                };
+                if undefined {
+                    Ok((t as i64).to_string())
+                } else {
+                    Err(E_KEY)
+                }
+            }
             0xe0..=0xff => Ok((t as i8 as i64).to_string()),
             0xc0 => Ok("null".to_string()),
             0xc2 => Ok("false".to_string()),
@@ -524,24 +553,36 @@ impl<'a> Decoder<'a> {
     fn reference_record(&mut self, token: u8, stack: &mut Vec<Frame>) -> R<()> {
         let idx = (token & 0x3f) as usize;
         let shape_id = match self.mode {
-            DecodeMode::Normal => *self.slots.get(idx).and_then(|s| s.as_ref()).ok_or(E_REC)?,
+            DecodeMode::Normal => match self.slots.get(idx).and_then(|s| *s) {
+                Some(id) => id,
+                None => return self.push_word(word(INT, token as usize)),
+            },
             DecodeMode::Sequential => {
                 if idx >= 32 {
-                    return Err(E_REC);
+                    return self.push_word(word(INT, token as usize));
                 }
-                let slot = self.seq_dec.slots[idx].as_mut().ok_or(E_REC)?;
+                let slot = match self.seq_dec.slots[idx].as_mut() {
+                    Some(slot) => slot,
+                    None => return self.push_word(word(INT, token as usize)),
+                };
                 resolve_slot(self.shapes, slot)?
             }
             DecodeMode::Dict => {
                 if idx < 32 {
                     if let Some(&id) = self.dict_dec.shared_override.get(&idx) {
                         id
-                    } else {
-                        let slot = self.dict.shared.get_mut(idx).ok_or(E_NEED_SHARED)?;
+                    } else if let Some(slot) = self.dict.shared.get_mut(idx) {
                         resolve_slot(self.shapes, slot)?
+                    } else if self.dict.loaded {
+                        return self.push_word(word(INT, token as usize));
+                    } else {
+                        return Err(E_NEED_SHARED);
                     }
                 } else {
-                    self.dict_dec.own[idx - 32].ok_or(E_REC)?
+                    match self.dict_dec.own[idx - 32] {
+                        Some(id) => id,
+                        None => return self.push_word(word(INT, token as usize)),
+                    }
                 }
             }
         };

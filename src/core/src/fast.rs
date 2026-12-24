@@ -495,30 +495,39 @@ fn resolve_record_fast(
     dict: &mut DictState,
     dict_dec: &mut DictDecFrame,
     slots: &mut SlotTable,
-) -> R<(u32, u32)> {
+) -> R<Option<(u32, u32)>> {
     let idx = (token & 0x3f) as usize;
     if let Some((shape_id, count)) = slots.get(idx) {
-        return Ok((shape_id, count));
+        return Ok(Some((shape_id, count)));
     }
     let shape_id = match mode {
-        DecodeMode::Normal => return Err(E_REC),
+        DecodeMode::Normal => return Ok(None),
         DecodeMode::Sequential => {
             if idx >= 32 {
-                return Err(E_REC);
+                return Ok(None);
             }
-            let slot = seq_dec.slots[idx].as_mut().ok_or(E_REC)?;
+            let slot = match seq_dec.slots[idx].as_mut() {
+                Some(slot) => slot,
+                None => return Ok(None),
+            };
             resolve_slot(shapes, slot)?
         }
         DecodeMode::Dict => {
             if idx < 32 {
                 if let Some(&id) = dict_dec.shared_override.get(&idx) {
                     id
-                } else {
-                    let slot = dict.shared.get_mut(idx).ok_or(E_NEED_SHARED)?;
+                } else if let Some(slot) = dict.shared.get_mut(idx) {
                     resolve_slot(shapes, slot)?
+                } else if dict.loaded {
+                    return Ok(None);
+                } else {
+                    return Err(E_NEED_SHARED);
                 }
             } else {
-                dict_dec.own[idx - 32].ok_or(E_REC)?
+                match dict_dec.own[idx - 32] {
+                    Some(id) => id,
+                    None => return Ok(None),
+                }
             }
         }
     };
@@ -527,7 +536,7 @@ fn resolve_record_fast(
         return Err(E_TAPE);
     }
     slots.set(idx, shape_id, count as u32);
-    Ok((shape_id, count as u32))
+    Ok(Some((shape_id, count as u32)))
 }
 
 /// Safety: lane pointers are writable for the reservations made in
@@ -650,7 +659,7 @@ unsafe fn fast_loop(
             continue;
         }
         if t < 0x80 {
-            let (shape_id, count) = resolve_record_fast(
+            let (shape_id, count) = match resolve_record_fast(
                 t,
                 mode,
                 shapes,
@@ -658,7 +667,14 @@ unsafe fn fast_loop(
                 dict,
                 dict_dec,
                 &mut slots,
-            )?;
+            )? {
+                Some(v) => v,
+                None => {
+                    emit!(((t as u32) << 4) | INT);
+                    left -= 1;
+                    continue;
+                }
+            };
             emit!(word(OBJ, shape_id as usize));
             add = count as u64;
             left = match left.checked_sub(1).and_then(|v| v.checked_add(add)) {
