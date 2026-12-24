@@ -341,6 +341,77 @@ fn bigint_conversions() {
 }
 
 #[test]
+fn bigint_boundary_frames_decode_to_value_and_json() {
+    // Frames written by jserial 0.2.8 and by the new JS host for each
+    // boundary value. Both sets are kept so a future encoder change stays
+    // covered. Decoding them exercises the signed 8-byte and unsigned 9-byte
+    // BIGINT tape nodes produced from msgpack int64/uint64 values.
+    let frames_from_0_2_8: &[(&str, &str)] = &[
+        ("0", "0101090a90d30000000000000000"),
+        ("1", "0101090a90d30000000000000001"),
+        ("-1", "0101090a90d3ffffffffffffffff"),
+        ("2147483648", "0101090a90d30000000080000000"),
+        ("-2147483648", "0101090a90d3ffffffff80000000"),
+        ("9007199254740992", "0101090a90d30020000000000000"),
+        ("-9007199254740992", "0101090a90d3ffe0000000000000"),
+        ("9223372036854775807", "0101090a90d37fffffffffffffff"),
+        ("9223372036854775808", "0101090a90cf8000000000000000"),
+        ("-9223372036854775808", "0101090a90d38000000000000000"),
+        ("-9223372036854775809", "0101120f33d842ff0100807fffffffffffffff"),
+        ("18446744073709551615", "0101090a90cfffffffffffffffff"),
+        ("18446744073709551616", "0101121032d84200010090010000000000000000"),
+    ];
+    let frames_from_new_js: &[(&str, &str)] = &[
+        ("0", "0101090a90d30000000000000000"),
+        ("1", "0101090a90d30000000000000001"),
+        ("-1", "0101090a90d3ffffffffffffffff"),
+        ("2147483648", "0101090a90d30000000080000000"),
+        ("-2147483648", "0101090a90d3ffffffff80000000"),
+        ("9007199254740992", "0101090a90d30020000000000000"),
+        ("-9007199254740992", "0101090a90d3ffe0000000000000"),
+        ("9223372036854775807", "0101090a90d37fffffffffffffff"),
+        ("9223372036854775808", "0101090a90cf8000000000000000"),
+        ("-9223372036854775808", "0101090a90d38000000000000000"),
+        ("-9223372036854775809", "0101120f33d842ff0100807fffffffffffffff"),
+        ("18446744073709551615", "0101090a90cfffffffffffffffff"),
+        ("18446744073709551616", "0101121032d84200010090010000000000000000"),
+    ];
+    let decode_hex = |hex: &str| -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let mut codec = Codec::new();
+    for frames in [frames_from_0_2_8, frames_from_new_js] {
+        for &(decimal, hex) in frames {
+            let frame = decode_hex(hex);
+            let value = codec
+                .decode(&frame)
+                .unwrap_or_else(|e| panic!("{decimal} decode: {e}"));
+            match &value {
+                Value::BigInt(big) => assert_eq!(big.to_decimal(), decimal, "value {decimal}"),
+                other => panic!("expected BigInt for {decimal}, got {other:?}"),
+            }
+            assert_eq!(
+                value,
+                Value::BigInt(BigInt::from_decimal(decimal).unwrap()),
+                "value {decimal}"
+            );
+            let json: serde_json::Value = codec
+                .decode_to(&frame)
+                .unwrap_or_else(|e| panic!("{decimal} JSON: {e}"));
+            let expected_json: serde_json::Value = serde_json::from_str(decimal).unwrap();
+            assert_eq!(json, expected_json, "JSON {decimal}");
+            let encoded = codec.encode(&value).unwrap();
+            assert_eq!(codec.decode(&encoded).unwrap(), value, "encode {decimal}");
+            let encoded_json: serde_json::Value = codec.decode_to(&encoded).unwrap();
+            assert_eq!(encoded_json, expected_json, "encode JSON {decimal}");
+        }
+    }
+}
+
+#[test]
 fn many_shapes_roundtrip_and_cache_stays_bounded() {
     let mut codec = Codec::new();
     for round in 0..5 {

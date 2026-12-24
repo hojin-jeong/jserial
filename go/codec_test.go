@@ -208,6 +208,82 @@ func TestIntegerLimits(t *testing.T) {
 	}
 }
 
+func TestBigIntBoundaryFrames(t *testing.T) {
+	c := newCodec(t)
+	// Frames written by jserial 0.2.8 and by the new JS host for each
+	// boundary value. Both sets are kept so a future encoder change stays
+	// covered. Decoding them exercises the signed 8-byte and unsigned 9-byte
+	// BIGINT tape nodes produced from msgpack int64/uint64 values.
+	framesFrom028 := []struct{ decimal, hex string }{
+		{"0", "0101090a90d30000000000000000"},
+		{"1", "0101090a90d30000000000000001"},
+		{"-1", "0101090a90d3ffffffffffffffff"},
+		{"2147483648", "0101090a90d30000000080000000"},
+		{"-2147483648", "0101090a90d3ffffffff80000000"},
+		{"9007199254740992", "0101090a90d30020000000000000"},
+		{"-9007199254740992", "0101090a90d3ffe0000000000000"},
+		{"9223372036854775807", "0101090a90d37fffffffffffffff"},
+		{"9223372036854775808", "0101090a90cf8000000000000000"},
+		{"-9223372036854775808", "0101090a90d38000000000000000"},
+		{"-9223372036854775809", "0101120f33d842ff0100807fffffffffffffff"},
+		{"18446744073709551615", "0101090a90cfffffffffffffffff"},
+		{"18446744073709551616", "0101121032d84200010090010000000000000000"},
+	}
+	framesFromNewJS := []struct{ decimal, hex string }{
+		{"0", "0101090a90d30000000000000000"},
+		{"1", "0101090a90d30000000000000001"},
+		{"-1", "0101090a90d3ffffffffffffffff"},
+		{"2147483648", "0101090a90d30000000080000000"},
+		{"-2147483648", "0101090a90d3ffffffff80000000"},
+		{"9007199254740992", "0101090a90d30020000000000000"},
+		{"-9007199254740992", "0101090a90d3ffe0000000000000"},
+		{"9223372036854775807", "0101090a90d37fffffffffffffff"},
+		{"9223372036854775808", "0101090a90cf8000000000000000"},
+		{"-9223372036854775808", "0101090a90d38000000000000000"},
+		{"-9223372036854775809", "0101120f33d842ff0100807fffffffffffffff"},
+		{"18446744073709551615", "0101090a90cfffffffffffffffff"},
+		{"18446744073709551616", "0101121032d84200010090010000000000000000"},
+	}
+	sources := []struct {
+		name   string
+		frames []struct{ decimal, hex string }
+	}{
+		{"0.2.8", framesFrom028},
+		{"new JS", framesFromNewJS},
+	}
+	for _, source := range sources {
+		for _, tc := range source.frames {
+			t.Run(source.name+"/"+tc.decimal, func(t *testing.T) {
+				frame := decodeHex(t, tc.hex)
+				want, ok := new(big.Int).SetString(tc.decimal, 10)
+				if !ok {
+					t.Fatalf("bad big int literal %q", tc.decimal)
+				}
+				assertValue(t, mustDecode(t, c, frame), want)
+				jsonData, err := c.DecodeJSON(frame)
+				if err != nil {
+					t.Fatalf("DecodeJSON: %v", err)
+				}
+				if string(jsonData) != tc.decimal {
+					t.Fatalf("DecodeJSON = %s, want %s", jsonData, tc.decimal)
+				}
+				encoded, err := c.Encode(want)
+				if err != nil {
+					t.Fatalf("Encode: %v", err)
+				}
+				assertValue(t, mustDecode(t, c, encoded), want)
+				encodedJSON, err := c.DecodeJSON(encoded)
+				if err != nil {
+					t.Fatalf("DecodeJSON encoded: %v", err)
+				}
+				if string(encodedJSON) != tc.decimal {
+					t.Fatalf("DecodeJSON encoded = %s, want %s", encodedJSON, tc.decimal)
+				}
+			})
+		}
+	}
+}
+
 func TestUnsupportedGoValues(t *testing.T) {
 	c := newCodec(t)
 	cycleMap := map[string]any{}
