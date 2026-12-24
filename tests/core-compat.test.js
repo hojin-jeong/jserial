@@ -1137,6 +1137,119 @@ function testCopyBuffersAlias (Old, Candidate) {
   }
 }
 
+function assertExactBinaryBuffer (context, value, expected) {
+  checks++
+  const bin = value && value.bin
+  if (!Buffer.isBuffer(bin) || bin.byteOffset !== 0 ||
+      bin.buffer.byteLength !== bin.length || bin.length !== expected.length ||
+      !bin.equals(expected)) {
+    const details = bin && bin.buffer
+      ? `${bin.constructor ? bin.constructor.name : typeof bin} length=${bin.length} byteOffset=${bin.byteOffset} backing=${bin.buffer.byteLength}`
+      : valueText(bin)
+    fail(context, `expected exact Buffer length ${expected.length}, got ${details}`)
+  }
+}
+
+async function writeFrameValue (WriterLib, value, context) {
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  const serializer = new WriterLib()
+  const stream = WriterLib.createFrameStream(serializer, sink)
+  try {
+    await withTimeout(stream.write(value), 5000, `${context} write`)
+    return Buffer.concat(chunks)
+  } finally {
+    try { stream.destroy && stream.destroy() } catch {}
+    try { serializer.destroy && serializer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function readFrameValue (ReaderLib, wire, context) {
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  let sourceError = null
+  receive.on('error', (err) => { if (!sourceError) sourceError = err })
+  const serializer = new ReaderLib()
+  const stream = ReaderLib.createFrameStream(serializer, receive)
+  try {
+    receive.write(wire)
+    if (sourceError) throw sourceError
+    const value = await withTimeout(stream.read(), 5000, `${context} read`)
+    if (sourceError) throw sourceError
+    const endIssue = await expectStreamEnd(stream, receive, () => sourceError, `${context} eof`)
+    if (endIssue) throw new Error(endIssue)
+    return value
+  } finally {
+    try { stream.destroy && stream.destroy() } catch {}
+    try { serializer.destroy && serializer.destroy() } catch {}
+    try { receive.destroy() } catch {}
+  }
+}
+
+async function testCopyBuffersExactMemory (Old, Candidate) {
+  const sizes = [4, 100, 20000, 100000]
+  const directions = [
+    ['old->old', Old, Old],
+    ['old->new', Old, Candidate],
+    ['new->old', Candidate, Old],
+    ['new->new', Candidate, Candidate],
+  ]
+  const makePayload = (size) => {
+    const bytes = Buffer.allocUnsafe(size)
+    for (let i = 0; i < size; i++) bytes[i] = (i * 7 + 1) & 0xff
+    return bytes
+  }
+  for (const size of sizes) {
+    const payload = makePayload(size)
+    const value = { bin: payload, tag: size }
+    for (const [direction, WriterLib, ReaderLib] of directions) {
+      let writer = null
+      let reader = null
+      let context = `feature=copyBuffersExact surface=deserialize option=copyBuffers:true size=${size} direction=${direction}`
+      try {
+        writer = new WriterLib()
+        reader = new ReaderLib({ options: { copyBuffers: true } })
+        const wire = writer.serialize(value)
+        if (wire instanceof Error) throw wire
+        const got = reader.deserialize(wire)
+        if (got instanceof Error) throw got
+        assertExactBinaryBuffer(context, got, payload)
+      } catch (err) {
+        checks++
+        fail(context, `${err && err.name}: ${err && err.message}`)
+      } finally {
+        try { writer && writer.destroy && writer.destroy() } catch {}
+        try { reader && reader.destroy && reader.destroy() } catch {}
+      }
+      context = `feature=copyBuffersExact surface=FrameStream option=default size=${size} direction=${direction}`
+      try {
+        const wire = await writeFrameValue(WriterLib, value, context)
+        const got = await readFrameValue(ReaderLib, wire, context)
+        assertExactBinaryBuffer(context, got, payload)
+      } catch (err) {
+        checks++
+        fail(context, `${err && err.name}: ${err && err.message}`)
+      }
+      context = `feature=copyBuffersExact surface=BlockFrameStream option=default size=${size} direction=${direction}`
+      try {
+        const wire = await writeBlockWithOptions(WriterLib, {}, value)
+        const read = await readBlockWithOptions(ReaderLib, {}, wire)
+        if (read.error) throw read.error
+        assertExactBinaryBuffer(context, read.value, payload)
+      } catch (err) {
+        checks++
+        fail(context, `${err && err.name}: ${err && err.message}`)
+      }
+    }
+  }
+}
+
 async function writeBlockWithOptions (Writer, packrOptions, value) {
   return writeBlockValuesWithOptions(Writer, packrOptions, [value])
 }
@@ -1191,9 +1304,9 @@ async function readBlockWithOptions (Reader, packrOptions, wire) {
 
 async function testBlockPackrOptions (Old, Candidate) {
   const values = makeOptionFixtures()
-  const copyBuffersLarge = {
-    first: Buffer.alloc(48 * 1024, 0x41),
-    second: Buffer.alloc(48 * 1024, 0x42),
+  const copyBuffersSmall = {
+    first: Buffer.alloc(4, 0x41),
+    second: Buffer.alloc(100, 0x42),
   }
   // mapsAsObjects:false alone is identical to 0.2.8 BlockFrameStream default
   // (both decode maps as Map), so only JsonSerializer options covers that case.
@@ -1278,24 +1391,28 @@ async function testBlockPackrOptions (Old, Candidate) {
           }
         } else if (testCase.effect === 'copy') {
           for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
-            const falseWire = await writeBlockWithOptions(Lib, { copyBuffers: false }, copyBuffersLarge)
+            const falseWire = await writeBlockWithOptions(Lib, { copyBuffers: false }, copyBuffersSmall)
             const falseRead = await readBlockWithOptions(Lib, { copyBuffers: false }, falseWire)
             checks++
             const falseValue = falseRead.value
             const shared = !falseRead.error && falseValue &&
               falseValue.first instanceof Uint8Array && falseValue.second instanceof Uint8Array &&
-              falseValue.first.length === 48 * 1024 && falseValue.second.length === 48 * 1024 &&
-              falseValue.first.buffer === falseValue.second.buffer
+              falseValue.first.length === 4 && falseValue.second.length === 100 &&
+              falseValue.first.buffer === falseValue.second.buffer &&
+              Buffer.from(falseValue.first).equals(copyBuffersSmall.first) &&
+              Buffer.from(falseValue.second).equals(copyBuffersSmall.second)
             if (!shared) {
-              fail(`${context} effect`, `${label} copyBuffers:false binaries did not share backing: ${falseRead.error ? falseRead.error.message : valueText(falseRead.value)}`)
+              fail(`${context} effect`, `${label} copyBuffers:false binaries did not share an intact backing: ${falseRead.error ? falseRead.error.message : valueText(falseRead.value)}`)
             }
             const defaultRead = await readBlockWithOptions(Lib, {}, falseWire)
             checks++
             const defaultValue = defaultRead.value
             const separate = !defaultRead.error && defaultValue &&
               defaultValue.first instanceof Uint8Array && defaultValue.second instanceof Uint8Array &&
-              defaultValue.first.length === 48 * 1024 && defaultValue.second.length === 48 * 1024 &&
-              defaultValue.first.buffer !== defaultValue.second.buffer
+              defaultValue.first.length === 4 && defaultValue.second.length === 100 &&
+              defaultValue.first.buffer !== defaultValue.second.buffer &&
+              Buffer.from(defaultValue.first).equals(copyBuffersSmall.first) &&
+              Buffer.from(defaultValue.second).equals(copyBuffersSmall.second)
             if (!separate) {
               fail(`${context} effect`, `${label} default binaries shared backing: ${defaultRead.error ? defaultRead.error.message : valueText(defaultRead.value)}`)
             }
@@ -3175,7 +3292,10 @@ async function testReviewBlockCopyBuffersGrowth (Old, Candidate) {
   }
   const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 26, flushInterval: 0 })
   try {
-    await withTimeout(writer.write({ b: Buffer.from('abcdefgh') }), 5000, 'review=block-view-retention write 1')
+    await withTimeout(writer.write({
+      a: Buffer.from([1, 2, 3, 4]),
+      b: Buffer.from('abcdefgh'),
+    }), 5000, 'review=block-view-retention write 1')
     await withTimeout(writer.flush(), 5000, 'review=block-view-retention flush 1')
     await withTimeout(writer.write({ big: noise(12 << 20) }), 5000, 'review=block-view-retention write 2')
     await withTimeout(writer.flush(), 5000, 'review=block-view-retention flush 2')
@@ -3204,17 +3324,21 @@ async function testReviewBlockCopyBuffersGrowth (Old, Candidate) {
       const pending = reader.read()
       transport.emit('data', chunks[0])
       const first = await withTimeout(pending, 5000, `${context} first read`)
-      const initialIssue = compareValues(first, { b: Buffer.from('abcdefgh') })
+      const expectedFirst = { a: Buffer.from([1, 2, 3, 4]), b: Buffer.from('abcdefgh') }
+      const initialIssue = compareValues(first, expectedFirst)
       check(`${context} initial`, !initialIssue, initialIssue || '')
+      check(`${context} shared backing`, first.a instanceof Uint8Array && first.b instanceof Uint8Array &&
+        first.a.length === 4 && first.b.length === 8 && first.a.buffer === first.b.buffer,
+      'views did not share one block backing')
       const big = chunks[1]
       for (let offset = 0; offset < big.length - 10; offset += 65536) {
         transport.emit('data', big.subarray(offset, Math.min(offset + 65536, big.length - 10)))
       }
-      const retainedIssue = compareValues(first, { b: Buffer.from('abcdefgh') })
+      const retainedIssue = compareValues(first, expectedFirst)
       check(`${context} retained`, !retainedIssue, retainedIssue || '')
-      check(`${context} view`, first.b instanceof Uint8Array && first.b.length === 8 &&
-        first.b.buffer.byteLength >= 8,
-      `invalid view length ${first.b && first.b.length}`)
+      check(`${context} retained shared backing`, first.a instanceof Uint8Array && first.b instanceof Uint8Array &&
+        first.a.buffer === first.b.buffer,
+      'views did not keep one shared block backing while next block arrived')
       check(`${context} errors`, errors.length === 0,
         `got ${errors.length} errors: ${errors.map((err) => err.message).join(', ')}`)
     } catch (err) {
@@ -3401,6 +3525,7 @@ async function main () {
   testDictionaryAcrossProcesses(Old, Candidate)
   testJsonSerializerOptions(Old, Candidate)
   testCopyBuffersAlias(Old, Candidate)
+  await testCopyBuffersExactMemory(Old, Candidate)
   await testBlockStreams(Old, Candidate)
   await testBlockPackrOptions(Old, Candidate)
   await testBlockCopyBuffersMulti(Old, Candidate)
