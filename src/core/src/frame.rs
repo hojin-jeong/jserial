@@ -1,0 +1,138 @@
+//! Streaming jserial frame parsing over a WASM receive buffer.
+//!
+//! The host feeds raw transport chunks and asks for one decoded value at a
+//! time. Header parsing, 64 MiB policy checks (via the host-supplied limit) and
+//! frame extraction all happen here.
+
+use crate::decode::{decode_frame_to_tape, DecodeMode};
+use crate::error::{E_ALLOC, E_TAPE, R};
+use crate::tape::Codec;
+
+pub const FRAME_NEED_MORE: u32 = 0;
+pub const FRAME_VALUE: u32 = 1;
+pub const FRAME_TOO_LARGE: u32 = 2;
+
+enum Header {
+    Incomplete,
+    TooLarge,
+    Complete { total: usize },
+}
+
+fn parse_header(buf: &[u8], offset: usize, max_data: usize) -> Header {
+    let avail = buf.len().saturating_sub(offset);
+    if avail < 2 {
+        return Header::Incomplete;
+    }
+    let n0 = buf[offset] as usize;
+    let n1 = buf[offset + 1] as usize;
+    let header_size = 2 + n0 + n1;
+    if avail < header_size {
+        return Header::Incomplete;
+    }
+    let mut data_size: u64 = 0;
+    let data_offset = offset + 2 + n0;
+    for i in 0..n1 {
+        data_size = (data_size << 8) | buf[data_offset + i] as u64;
+        if data_size > max_data as u64 {
+            return Header::TooLarge;
+        }
+    }
+    let total = match header_size.checked_add(data_size as usize) {
+        Some(t) => t,
+        None => return Header::TooLarge,
+    };
+    Header::Complete { total }
+}
+
+pub fn header_total(buf: &[u8], offset: usize, max_data: usize) -> Option<usize> {
+    match parse_header(buf, offset, max_data) {
+        Header::Complete { total } => Some(total),
+        _ => None,
+    }
+}
+
+pub fn header_status(buf: &[u8], offset: usize, max_data: usize) -> u32 {
+    match parse_header(buf, offset, max_data) {
+        Header::Incomplete => 0,
+        Header::TooLarge => u32::MAX,
+        Header::Complete { total } => {
+            if total > u32::MAX as usize {
+                u32::MAX
+            } else {
+                total as u32
+            }
+        }
+    }
+}
+
+impl Codec {
+    /// Append bytes already written into the reserved tail of `frame_recv`.
+    pub fn frame_commit(&mut self, len: usize) -> R<()> {
+        let old = self.frame_recv.len();
+        if len > self.frame_recv.capacity().saturating_sub(old) {
+            return Err(E_TAPE);
+        }
+        unsafe {
+            self.frame_recv.set_len(old + len);
+        }
+        Ok(())
+    }
+
+    /// Extract and decode one complete frame from `frame_recv`.
+    /// A malformed or undecodable frame is still consumed so later frames can proceed.
+    pub fn frame_next(&mut self, max_data: usize) -> R<u32> {
+        let total = match parse_header(&self.frame_recv, 0, max_data) {
+            Header::Complete { total } => total,
+            Header::TooLarge => {
+                self.frame_recv.clear();
+                return Ok(FRAME_TOO_LARGE);
+            }
+            Header::Incomplete => return Ok(FRAME_NEED_MORE),
+        };
+        if self.frame_recv.len() < total {
+            return Ok(FRAME_NEED_MORE);
+        }
+        let mut recv = std::mem::take(&mut self.frame_recv);
+        let res = decode_frame_to_tape(self, &recv[..total], DecodeMode::Normal);
+        if total >= recv.len() {
+            recv.clear();
+        } else {
+            let rest = recv.len() - total;
+            recv.copy_within(total.., 0);
+            recv.truncate(rest);
+        }
+        self.frame_recv = recv;
+        res?;
+        Ok(FRAME_VALUE)
+    }
+
+    /// Extract one complete frame's raw bytes into `out` for a host-side unpacker.
+    pub fn frame_next_raw(&mut self, max_data: usize) -> R<u32> {
+        let total = match parse_header(&self.frame_recv, 0, max_data) {
+            Header::Complete { total } => total,
+            Header::TooLarge => {
+                self.frame_recv.clear();
+                return Ok(FRAME_TOO_LARGE);
+            }
+            Header::Incomplete => return Ok(FRAME_NEED_MORE),
+        };
+        if self.frame_recv.len() < total {
+            return Ok(FRAME_NEED_MORE);
+        }
+        self.out.clear();
+        if self.out.try_reserve(total).is_err() {
+            return Err(E_ALLOC);
+        }
+        self.out.extend_from_slice(&self.frame_recv[..total]);
+        if total >= self.frame_recv.len() {
+            self.frame_recv.clear();
+        } else {
+            let rest = self.frame_recv.len() - total;
+            self.frame_recv.copy_within(total.., 0);
+            self.frame_recv.truncate(rest);
+        }
+        self.out_start = 0;
+        self.out_len = total;
+        Ok(FRAME_VALUE)
+    }
+}
