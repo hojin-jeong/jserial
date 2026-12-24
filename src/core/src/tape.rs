@@ -82,6 +82,7 @@ pub struct SlotKeys {
     pub cached: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct SeqEnc {
     pub slots: Vec<Option<SlotKeys>>,
     pub by_enc: HashMap<Vec<u8>, usize>,
