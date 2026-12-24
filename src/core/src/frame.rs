@@ -79,7 +79,10 @@ impl Codec {
     }
 
     /// Append bytes already written into the reserved tail of `frame_recv`.
-    pub fn frame_commit(&mut self, len: usize) -> R<()> {
+    ///
+    /// # Safety
+    /// The caller must have initialized `len` bytes at the reserved tail.
+    pub unsafe fn frame_commit(&mut self, len: usize) -> R<()> {
         let old = self.frame_recv.len();
         if len > self.frame_recv.capacity().saturating_sub(old) {
             return Err(E_TAPE);
@@ -154,6 +157,8 @@ impl Codec {
         };
         if self.mp.len() < s0 {
             if self.mp.try_reserve(s0 - self.mp.len()).is_err() {
+                self.frame_recv.clear();
+                self.frame_pos = 0;
                 return Err(E_ALLOC);
             }
             self.mp.resize(s0, 0);
@@ -167,6 +172,8 @@ impl Codec {
         }
         self.out.clear();
         if self.out.try_reserve(total).is_err() {
+            self.frame_recv.clear();
+            self.frame_pos = 0;
             return Err(E_ALLOC);
         }
         self.out.extend_from_slice(&self.frame_recv[pos..pos + total]);

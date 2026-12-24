@@ -266,8 +266,12 @@ impl<'a> Decoder<'a> {
     /// Resolve a `c1` reference to a byte range in the input.
     fn read_bundle_ref(&mut self) -> R<(usize, usize, usize)> {
         let n = self.read_ref_count()?;
+        let raw_units = n.unsigned_abs();
+        if raw_units > MAX_PAYLOAD as u64 {
+            return Err(E_TAPE);
+        }
+        let units = usize::try_from(raw_units).map_err(|_| E_TAPE)?;
         let bundle = self.bundle.as_mut().ok_or(E_EXT)?;
-        let units = n.unsigned_abs() as usize;
         if n == 0 {
             return Ok((bundle.nl_start, bundle.nl_start, 0));
         }
@@ -281,6 +285,9 @@ impl<'a> Decoder<'a> {
         }
         let rel = crate::util::str_end(&self.b[start..end], pos - start, units).ok_or(E_EXT)?;
         let e = start + rel;
+        if crate::util::sanitize_utf8(&self.b[pos..e]).1 != units {
+            return Err(E_EXT);
+        }
         if n > 0 {
             bundle.lat_pos = e;
         } else {
@@ -292,15 +299,10 @@ impl<'a> Decoder<'a> {
     fn read_string_value(&mut self, t: u8) -> R<()> {
         if t == 0xc1 {
             let (s, e, units) = self.read_bundle_ref()?;
-            if units > MAX_PAYLOAD {
-                return Err(E_TAPE);
-            }
             let raw = self.b.get(s..e).ok_or(E_EXT)?.to_vec();
-            let (cow, u2) = crate::util::sanitize_utf8(&raw);
-            // The reference length is authoritative; valid bundles match it.
-            let u = if cow.len() == raw.len() { units } else { u2 };
+            let (cow, _) = crate::util::sanitize_utf8(&raw);
             self.append_s(&cow)?;
-            return self.push_word(word(STR, u));
+            return self.push_word(word(STR, units));
         }
         let len = self.string_len_by_token(t)?.ok_or(E_EXT)?;
         let raw = self.take(len)?;
@@ -362,6 +364,35 @@ impl<'a> Decoder<'a> {
         }
         match t {
             0..=0x3f => Ok((t as i64).to_string()),
+            0x40..=0x7f => {
+                let idx = (t & 0x3f) as usize;
+                let undefined = match self.mode {
+                    DecodeMode::Normal => self.slots.get(idx).and_then(|s| *s).is_none(),
+                    DecodeMode::Sequential => {
+                        idx >= 32 || self.seq_dec.slots[idx].is_none()
+                    }
+                    DecodeMode::Dict => {
+                        if idx < 32 {
+                            if self.dict_dec.shared_override.contains_key(&idx)
+                                || self.dict.shared.get(idx).is_some()
+                            {
+                                false
+                            } else if self.dict.loaded {
+                                true
+                            } else {
+                                return Err(E_NEED_SHARED);
+                            }
+                        } else {
+                            self.dict_dec.own[idx - 32].is_none()
+                        }
+                    }
+                };
+                if undefined {
+                    Ok((t as i64).to_string())
+                } else {
+                    Err(E_KEY)
+                }
+            }
             0xe0..=0xff => Ok((t as i8 as i64).to_string()),
             0xc0 => Ok("null".to_string()),
             0xc2 => Ok("false".to_string()),
@@ -524,24 +555,36 @@ impl<'a> Decoder<'a> {
     fn reference_record(&mut self, token: u8, stack: &mut Vec<Frame>) -> R<()> {
         let idx = (token & 0x3f) as usize;
         let shape_id = match self.mode {
-            DecodeMode::Normal => *self.slots.get(idx).and_then(|s| s.as_ref()).ok_or(E_REC)?,
+            DecodeMode::Normal => match self.slots.get(idx).and_then(|s| *s) {
+                Some(id) => id,
+                None => return self.push_word(word(INT, token as usize)),
+            },
             DecodeMode::Sequential => {
                 if idx >= 32 {
-                    return Err(E_REC);
+                    return self.push_word(word(INT, token as usize));
                 }
-                let slot = self.seq_dec.slots[idx].as_mut().ok_or(E_REC)?;
+                let slot = match self.seq_dec.slots[idx].as_mut() {
+                    Some(slot) => slot,
+                    None => return self.push_word(word(INT, token as usize)),
+                };
                 resolve_slot(self.shapes, slot)?
             }
             DecodeMode::Dict => {
                 if idx < 32 {
                     if let Some(&id) = self.dict_dec.shared_override.get(&idx) {
                         id
-                    } else {
-                        let slot = self.dict.shared.get_mut(idx).ok_or(E_NEED_SHARED)?;
+                    } else if let Some(slot) = self.dict.shared.get_mut(idx) {
                         resolve_slot(self.shapes, slot)?
+                    } else if self.dict.loaded {
+                        return self.push_word(word(INT, token as usize));
+                    } else {
+                        return Err(E_NEED_SHARED);
                     }
                 } else {
-                    self.dict_dec.own[idx - 32].ok_or(E_REC)?
+                    match self.dict_dec.own[idx - 32] {
+                        Some(id) => id,
+                        None => return self.push_word(word(INT, token as usize)),
+                    }
                 }
             }
         };
@@ -794,8 +837,8 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// JS Number.prototype.toString for map keys (best effort: exact for integers,
-/// short decimals and the special values; exponents follow JS style).
+/// JS Number.prototype.toString for map keys: shortest round-trip decimal
+/// digits (via serde_json/ryu) formatted with ECMAScript's fixed/exponent cutoffs.
 fn js_number_string(v: f64) -> String {
     if v.is_nan() {
         return "NaN".to_string();
@@ -809,21 +852,64 @@ fn js_number_string(v: f64) -> String {
     if v == 0.0 {
         return "0".to_string();
     }
-    if v.fract() == 0.0 && v.abs() < 1e21 {
-        if v >= 0.0 && v <= u64::MAX as f64 && (v as u64) as f64 == v {
-            return (v as u64).to_string();
-        }
-        if v >= i64::MIN as f64 && v <= i64::MAX as f64 && (v as i64) as f64 == v {
-            return (v as i64).to_string();
-        }
-    }
     let s = serde_json::to_string(&v).unwrap_or_else(|_| v.to_string());
-    if let Some(ep) = s.find('e') {
-        if !s[ep + 1..].starts_with('+') && !s[ep + 1..].starts_with('-') {
-            return format!("{}e+{}", &s[..ep], &s[ep + 1..]);
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.as_str()),
+    };
+    let (mant, exp10) = match body.find(['e', 'E']) {
+        Some(ep) => {
+            let e = body[ep + 1..].parse::<i32>().unwrap_or(0);
+            (&body[..ep], e)
+        }
+        None => (body, 0i32),
+    };
+    let point = mant.find('.').unwrap_or(mant.len()) as i32;
+    let mut digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let lead = digits.bytes().take_while(|b| *b == b'0').count();
+    if lead == digits.len() {
+        return "0".to_string();
+    }
+    digits.drain(..lead);
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    let k = digits.len() as i32;
+    let n = point - lead as i32 + exp10;
+    let sign = if neg { "-" } else { "" };
+    if n >= k && n <= 21 {
+        let mut out = String::with_capacity(sign.len() + n as usize);
+        out.push_str(sign);
+        out.push_str(&digits);
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+        out
+    } else if n > 0 && n <= 21 {
+        let cut = n as usize;
+        format!("{}{}.{}", sign, &digits[..cut], &digits[cut..])
+    } else if n > -6 && n <= 0 {
+        let mut out = String::with_capacity(sign.len() + 2 + (-n) as usize + digits.len());
+        out.push_str(sign);
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+        out
+    } else {
+        let exp = n - 1;
+        let mant = if k == 1 {
+            digits
+        } else {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        };
+        if exp >= 0 {
+            format!("{}{}e+{}", sign, mant, exp)
+        } else {
+            format!("{}{}e{}", sign, mant, exp)
         }
     }
-    s
 }
 
 /// Decode one root value from `start` with the general stack decoder,
@@ -1125,7 +1211,7 @@ fn decode_frame_inner(
     }
     let compressed = &frame[header_size..header_size + s1];
     let written =
-        lz4_flex::decompress_into(compressed, &mut mp[..s0]).map_err(|_| crate::error::E_LZ4)?;
+        crate::lz4::decompress_into_checked(compressed, &mut mp[..s0])?;
     if written != s0 {
         return Err(crate::error::E_LZ4);
     }

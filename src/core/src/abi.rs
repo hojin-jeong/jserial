@@ -664,7 +664,7 @@ pub extern "C" fn js_frame_reserve(len: usize) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn js_frame_commit(len: usize) -> u32 {
-    match codec().frame_commit(len) {
+    match unsafe { codec().frame_commit(len) } {
         Ok(()) => 0,
         Err(e) => e,
     }

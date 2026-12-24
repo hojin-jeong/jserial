@@ -80,7 +80,9 @@ impl Codec {
 
     /// Decode a jserial frame into the tape lanes.
     pub fn decode_frame(&mut self, frame: &[u8], mode: DecodeMode) -> R<()> {
-        decode_frame_to_tape(self, frame, mode)
+        decode_frame_to_tape(self, frame, mode)?;
+        self.shapes.mark_over();
+        Ok(())
     }
 
     /// Encode a JSON text value directly into a jserial frame in `self.out`.
@@ -194,12 +196,25 @@ impl Codec {
     /// Encode tape in sequential mode and append the msgpack bytes to the
     /// pending block buffer. Returns the pending byte count.
     pub fn seq_pack(&mut self, mode: EncodeMode) -> R<usize> {
-        encode_tape(self, mode)?;
-        if self.block.try_reserve(self.mp.len()).is_err() {
-            return Err(E_ALLOC);
+        let saved = if mode == EncodeMode::Sequential {
+            Some(self.seq_enc.clone())
+        } else {
+            None
+        };
+        let res = (|| {
+            encode_tape(self, mode)?;
+            if self.block.try_reserve(self.mp.len()).is_err() {
+                return Err(E_ALLOC);
+            }
+            self.block.extend_from_slice(&self.mp);
+            Ok(self.block.len())
+        })();
+        if res.is_err() {
+            if let Some(saved) = saved {
+                self.seq_enc = saved;
+            }
         }
-        self.block.extend_from_slice(&self.mp);
-        Ok(self.block.len())
+        res
     }
 
     /// Encode a tape rooted at an ARR of sequential values, appending each
@@ -327,7 +342,7 @@ impl Codec {
             }
             self.block_mp.resize(dec_len, 0);
             let compressed = &self.recv[p + 8..p + total];
-            let dec = lz4_flex::decompress_into(compressed, &mut self.block_mp);
+            let dec = crate::lz4::decompress_into_checked(compressed, &mut self.block_mp);
             self.recv_pos = p + total;
             self.compact_recv();
             match dec {
@@ -505,7 +520,7 @@ impl Codec {
             }
             self.ensure_out_len(dec_len)?;
             let compressed = &self.recv[p + 8..p + total];
-            let dec = lz4_flex::decompress_into(compressed, &mut self.out[..dec_len]);
+            let dec = crate::lz4::decompress_into_checked(compressed, &mut self.out[..dec_len]);
             self.recv_pos = p + total;
             self.compact_recv();
             match dec {
