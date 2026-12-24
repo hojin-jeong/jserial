@@ -109,16 +109,19 @@ impl Codec {
         let mut recv = std::mem::take(&mut self.frame_recv);
         let slice = &recv[pos..pos + total];
         let res = decode_frame_to_tape(self, slice, DecodeMode::Normal);
-        // A nonsense header (s0 == 0, s1 == 0 or impossible expansion) says
-        // nothing about where the next frame starts: discard what is buffered
-        // instead of leaving bytes that would fail every following frame.
-        let bad_header = res.is_err() && crate::lz4::parse_frame_header(slice).is_err();
-        let next = pos + total;
-        if bad_header || next >= recv.len() {
+        // A failed frame cannot be trusted to delimit the next one (garbage can
+        // look like a tiny header); discard the failed chunk so later chunks start clean.
+        if res.is_err() {
             recv.clear();
             self.frame_pos = 0;
         } else {
-            self.frame_pos = next;
+            let next = pos + total;
+            if next >= recv.len() {
+                recv.clear();
+                self.frame_pos = 0;
+            } else {
+                self.frame_pos = next;
+            }
         }
         self.frame_recv = recv;
         res?;
@@ -140,10 +143,27 @@ impl Codec {
         if self.frame_recv.len() - pos < total {
             return Ok(FRAME_NEED_MORE);
         }
-        if let Err(e) = crate::lz4::parse_frame_header(&self.frame_recv[pos..pos + total]) {
+        let slice = &self.frame_recv[pos..pos + total];
+        let (header_size, s0, s1) = match crate::lz4::parse_frame_header(slice) {
+            Ok(header) => header,
+            Err(e) => {
+                self.frame_recv.clear();
+                self.frame_pos = 0;
+                return Err(e);
+            }
+        };
+        if self.mp.len() < s0 {
+            if self.mp.try_reserve(s0 - self.mp.len()).is_err() {
+                return Err(E_ALLOC);
+            }
+            self.mp.resize(s0, 0);
+        }
+        if crate::lz4::decompress_raw(&slice[header_size..header_size + s1], &mut self.mp[..s0])
+            .map_or(true, |written| written != s0)
+        {
             self.frame_recv.clear();
             self.frame_pos = 0;
-            return Err(e);
+            return Err(crate::error::E_LZ4);
         }
         self.out.clear();
         if self.out.try_reserve(total).is_err() {
