@@ -1115,11 +1115,14 @@ fn decode_frame_inner(
             crate::error::E_LZ4
         }
     })?;
-    mp.clear();
-    if mp.try_reserve(s0).is_err() {
-        return Err(E_ALLOC);
+    // Keep the initialized high-water length: LZ4 overwrites every byte of
+    // `mp[..s0]`, so only bytes beyond the previous length need zeroing.
+    if mp.len() < s0 {
+        if mp.try_reserve(s0 - mp.len()).is_err() {
+            return Err(E_ALLOC);
+        }
+        mp.resize(s0, 0);
     }
-    mp.resize(s0, 0);
     let compressed = &frame[header_size..header_size + s1];
     let written =
         lz4_flex::decompress_into(compressed, &mut mp[..s0]).map_err(|_| crate::error::E_LZ4)?;

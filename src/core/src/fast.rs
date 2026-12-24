@@ -19,6 +19,7 @@ use crate::decode::{resolve_slot, DecodeMode};
 use crate::error::*;
 use crate::shape::ShapeCache;
 use crate::tape::*;
+use std::mem::MaybeUninit;
 
 pub enum FastOutcome {
     Done(usize),
@@ -34,6 +35,56 @@ struct Counters {
     fi: usize,
     si: usize,
     roots: u32,
+}
+
+/// Per-call record slots, filled lazily so frames without record definitions
+/// do not pay to initialize 64 entries.
+struct SlotTable {
+    shape: [MaybeUninit<u32>; 64],
+    count: [MaybeUninit<u32>; 64],
+    mask: u64,
+}
+
+impl SlotTable {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            shape: [MaybeUninit::uninit(); 64],
+            count: [MaybeUninit::uninit(); 64],
+            mask: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<(u32, u32)> {
+        if self.mask & (1u64 << idx) == 0 {
+            return None;
+        }
+        unsafe {
+            Some((
+                self.shape[idx].assume_init(),
+                self.count[idx].assume_init(),
+            ))
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, shape: u32, count: u32) {
+        self.shape[idx].write(shape);
+        self.count[idx].write(count);
+        self.mask |= 1u64 << idx;
+    }
+
+    fn to_options(&self) -> [Option<u32>; 64] {
+        let mut slots = [None; 64];
+        let mut mask = self.mask;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            slots[k] = Some(unsafe { self.shape[k].assume_init() });
+            mask &= mask - 1;
+        }
+        slots
+    }
 }
 
 /// Decode one root value starting at `start`, appending to the tape lanes.
@@ -258,11 +309,13 @@ unsafe fn copy_long_string(src: *const u8, p: usize, l: usize, dst: *mut u8) -> 
 }
 
 /// Scan a record key array of plain string keys. Returns
-/// `(key_count, keys_start, keys_end)` or None to use the general decoder.
-fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize)> {
+/// `(key_count, header_start, keys_start, keys_end)` or None to use the
+/// general decoder.
+fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize, usize)> {
     if q >= end {
         return None;
     }
+    let header_start = q;
     let t = b[q];
     q += 1;
     let n = match t {
@@ -328,7 +381,7 @@ fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize)
         }
         q += len;
     }
-    Some((n, keys_start, q))
+    Some((n, header_start, keys_start, q))
 }
 
 /// Parse the key strings already validated by `scan_keys`; None means an
@@ -377,16 +430,15 @@ fn define_record_fast(
     shapes: &mut ShapeCache,
     seq_dec: &mut SeqDec,
     dict_dec: &mut DictDecFrame,
-    slot_shape: &mut [u32; 64],
-    slot_cnt: &mut [u32; 64],
+    slots: &mut SlotTable,
 ) -> R<Option<(usize, u32, usize)>> {
-    let (n, keys_start, q_end) = match scan_keys(b, end, q) {
+    let (n, header_start, keys_start, q_end) = match scan_keys(b, end, q) {
         Some(v) => v,
         None => return Ok(None),
     };
-    let raw = &b[keys_start..q_end];
+    let raw = &b[header_start..q_end];
     let idx = (id_byte & 0x3f) as usize;
-    let (shape_id, parsed_keys) = match shapes.by_enc.get(raw).copied() {
+    let (shape_id, parsed_keys) = match shapes.lookup(raw) {
         Some(id) => (id, None),
         None => {
             let keys = match parse_key_strings(b, keys_start, n) {
@@ -430,8 +482,7 @@ fn define_record_fast(
             }
         }
     }
-    slot_shape[idx] = shape_id;
-    slot_cnt[idx] = count as u32;
+    slots.set(idx, shape_id, count as u32);
     Ok(Some((q_end, shape_id, count)))
 }
 
@@ -443,12 +494,11 @@ fn resolve_record_fast(
     seq_dec: &mut SeqDec,
     dict: &mut DictState,
     dict_dec: &mut DictDecFrame,
-    slot_shape: &mut [u32; 64],
-    slot_cnt: &mut [u32; 64],
+    slots: &mut SlotTable,
 ) -> R<(u32, u32)> {
     let idx = (token & 0x3f) as usize;
-    if slot_shape[idx] != u32::MAX {
-        return Ok((slot_shape[idx], slot_cnt[idx]));
+    if let Some((shape_id, count)) = slots.get(idx) {
+        return Ok((shape_id, count));
     }
     let shape_id = match mode {
         DecodeMode::Normal => return Err(E_REC),
@@ -476,8 +526,7 @@ fn resolve_record_fast(
     if shape_id as usize > MAX_PAYLOAD || count > MAX_PAYLOAD {
         return Err(E_TAPE);
     }
-    slot_shape[idx] = shape_id;
-    slot_cnt[idx] = count as u32;
+    slots.set(idx, shape_id, count as u32);
     Ok((shape_id, count as u32))
 }
 
@@ -501,9 +550,8 @@ unsafe fn fast_loop(
     let src = mp.as_ptr();
     let end = mp.len();
     let mut p = start;
-    let mut left: u64 = 1;
-    let mut slot_shape = [u32::MAX; 64];
-    let mut slot_cnt = [0u32; 64];
+    let mut left: u64;
+    let mut slots = SlotTable::new();
     let (mut wi, mut fi, mut si) = (0usize, 0usize, 0usize);
 
     macro_rules! emit {
@@ -537,16 +585,10 @@ unsafe fn fast_loop(
             c.wi = wi;
             c.fi = fi;
             c.si = si;
-            let mut slots = [None; 64];
-            for k in 0..64 {
-                if slot_shape[k] != u32::MAX {
-                    slots[k] = Some(slot_shape[k]);
-                }
-            }
             return Ok(FastOutcome::Fallback {
                 p: $token_start,
                 left,
-                slots,
+                slots: slots.to_options(),
             });
         }};
     }
@@ -615,8 +657,7 @@ unsafe fn fast_loop(
                 seq_dec,
                 dict,
                 dict_dec,
-                &mut slot_shape,
-                &mut slot_cnt,
+                &mut slots,
             )?;
             emit!(word(OBJ, shape_id as usize));
             add = count as u64;
@@ -736,8 +777,7 @@ unsafe fn fast_loop(
                     shapes,
                     seq_dec,
                     dict_dec,
-                    &mut slot_shape,
-                    &mut slot_cnt,
+                    &mut slots,
                 )? {
                     Some((q_end, shape_id, count)) => {
                         p = q_end;

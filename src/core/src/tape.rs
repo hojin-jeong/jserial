@@ -216,6 +216,8 @@ pub struct Codec {
     pub recv_pos: usize,
     /// Incoming FrameStream bytes.
     pub frame_recv: Vec<u8>,
+    /// Read offset into `frame_recv` (frames consumed from the front).
+    pub frame_pos: usize,
     /// Extension decoding kinds indexed by msgpack extension type:
     /// 0 unknown, 1 write/read marker (fixext1 + child), 2 raw pack/unpack.
     pub ext_kinds: [u8; 256],
@@ -253,6 +255,7 @@ impl Default for Codec {
             recv: Vec::new(),
             recv_pos: 0,
             frame_recv: Vec::new(),
+            frame_pos: 0,
             ext_kinds: [0; 256],
             subtype: 0,
         }
@@ -298,6 +301,7 @@ impl Codec {
         reset_vec(&mut self.recv, KEEP);
         self.recv_pos = 0;
         reset_vec(&mut self.frame_recv, KEEP);
+        self.frame_pos = 0;
         self.subtype = 0;
     }
 
