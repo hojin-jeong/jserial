@@ -1643,6 +1643,411 @@ async function codegenChildMain () {
   process.stdout.write('PASS codegen child\n')
 }
 
+class ThrowingReadExt {
+  constructor (value) {
+    this.value = value
+  }
+}
+
+function registerThrowingReadExtension (Lib) {
+  if (typeof Lib.addExtension !== 'function') throw new Error('addExtension is unavailable')
+  Lib.addExtension({
+    Class: ThrowingReadExt,
+    type: 41,
+    write (value) {
+      return value.value
+    },
+    read (value) {
+      if (value === 13) throw new Error('read extension boom')
+      return new ThrowingReadExt(value)
+    },
+  })
+}
+
+async function settleWithTimeout (promise, ms, context) {
+  let timer
+  let timedOut = false
+  try {
+    const value = await Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          reject(new Error(`${context} timed out after ${ms}ms`))
+        }, ms)
+      }),
+    ])
+    return { state: 'fulfilled', value }
+  } catch (error) {
+    return { state: timedOut ? 'timeout' : 'rejected', error }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function expectStreamValues (reader, expected, context) {
+  for (let i = 0; i < expected.length; i++) {
+    let got
+    try {
+      got = await withTimeout(reader.read(), 5000, `${context} read[${i}]`)
+    } catch (err) {
+      fail(`${context} read[${i}]`, `${err.name}: ${err.message}`)
+      return false
+    }
+    checks++
+    const issue = compareValues(got, expected[i])
+    if (issue) {
+      fail(`${context} value[${i}]`, issue)
+      return false
+    }
+  }
+  return true
+}
+
+function makeChunkSink () {
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  return { sink, chunks }
+}
+
+async function readBlockWire (Lib, wire, expected, context) {
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  receive.on('error', (err) => errors.push(err))
+  const reader = Lib.createBlockFrameStream(receive, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    receive.write(wire)
+    const readOk = await expectStreamValues(reader, expected, context)
+    if (readOk) {
+      const endIssue = await expectStreamEnd(reader, receive, () => errors[0], context)
+      if (endIssue) fail(`${context} eof`, endIssue)
+    }
+  } finally {
+    try { reader.destroy() } catch {}
+    try { receive.destroy() } catch {}
+  }
+}
+
+async function runWriteVRejection (Lib, makeBad, context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    const outcome = await settleWithTimeout(
+      stream.writeV([{ a: 1 }, makeBad(), { a: 2 }]),
+      5000,
+      `${context} writeV`
+    )
+    checks++
+    if (outcome.state !== 'rejected') {
+      fail(`${context} writeV`, outcome.state === 'timeout' ? outcome.error.message : 'expected writeV to reject, but it resolved')
+      return
+    }
+    if (!(outcome.error instanceof Error)) {
+      fail(`${context} writeV`, `rejection was not an Error: ${valueText(outcome.error)}`)
+      return
+    }
+    try {
+      await withTimeout(stream.write({ a: 3 }), 5000, `${context} write`)
+      await withTimeout(stream.flush(), 5000, `${context} flush`)
+    } catch (err) {
+      fail(`${context} write`, `${err.name}: ${err.message}`)
+      return
+    }
+    const readOk = await expectStreamValues(stream, [{ a: 1 }, { a: 3 }], context)
+    if (readOk) {
+      const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+      if (endIssue) fail(`${context} eof`, endIssue)
+    }
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+async function runReadExtensionError (Lib, context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    try {
+      for (const value of [{ a: 1 }, { a: 2 }, new ThrowingReadExt(13), { a: 4 }]) {
+        await withTimeout(stream.write(value), 5000, `${context} write`)
+      }
+      await withTimeout(stream.flush(), 5000, `${context} flush 1`)
+      await withTimeout(stream.write({ a: 5 }), 5000, `${context} write 5`)
+      await withTimeout(stream.flush(), 5000, `${context} flush 2`)
+    } catch (err) {
+      fail(`${context} feed`, `${err.name}: ${err.message}`)
+      return
+    }
+    const readOk = await expectStreamValues(stream, [{ a: 1 }, { a: 2 }, { a: 5 }], context)
+    if (readOk) {
+      // The single read extension error is expected and counted below.
+      const endIssue = await expectStreamEnd(stream, transport, null, context)
+      if (endIssue) fail(`${context} eof`, endIssue)
+    }
+    checks++
+    if (errors.length !== 1) {
+      fail(`${context} errors`, `expected exactly one error event, got ${errors.length}${errors.length > 0 ? ` (${valueText(errors[0])})` : ''}`)
+    } else if (!(errors[0] instanceof Error)) {
+      fail(`${context} errors`, `error event value was ${valueText(errors[0])}`)
+    }
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+async function runCopyBuffersRetained (Lib, context) {
+  const transport1 = new PassThrough({ highWaterMark: 1 << 20 })
+  transport1.on('error', (err) => fail(`${context} first`, `${err.name}: ${err.message}`))
+  const stream1 = Lib.createBlockFrameStream(transport1, {
+    blockSize: 1 << 20,
+    flushInterval: 0,
+    packrOptions: { copyBuffers: false },
+  })
+  let kept = null
+  let firstRead = false
+  try {
+    try {
+      await withTimeout(stream1.write({ b: Buffer.from([1, 2, 3, 4]) }), 5000, `${context} write 1`)
+      await withTimeout(stream1.flush(), 5000, `${context} flush 1`)
+      kept = await withTimeout(stream1.read(), 5000, `${context} read 1`)
+      firstRead = true
+    } catch (err) {
+      fail(`${context} first`, `${err.name}: ${err.message}`)
+    }
+    if (firstRead) {
+      checks++
+      const issue = compareValues(kept, { b: Buffer.from([1, 2, 3, 4]) })
+      if (issue) {
+        fail(`${context} first`, issue)
+      } else {
+        checks++
+        const backing = kept.b && kept.b.buffer ? kept.b.buffer.byteLength : 0
+        if (!(kept.b instanceof Uint8Array) || backing <= 256 * 1024) {
+          fail(`${context} alias`, `copyBuffers:false output did not view core memory (${backing})`)
+        }
+      }
+    }
+  } finally {
+    try { stream1.destroy() } catch {}
+    try { transport1.destroy() } catch {}
+  }
+  const transport2 = new PassThrough({ highWaterMark: 1 << 20 })
+  transport2.on('error', (err) => fail(`${context} second`, `${err.name}: ${err.message}`))
+  const stream2 = Lib.createBlockFrameStream(transport2, {
+    blockSize: 1 << 20,
+    flushInterval: 0,
+    packrOptions: { copyBuffers: false },
+  })
+  try {
+    try {
+      await withTimeout(stream2.write({ b: Buffer.from([9, 9, 9, 9]) }), 5000, `${context} write 2`)
+      await withTimeout(stream2.flush(), 5000, `${context} flush 2`)
+      const second = await withTimeout(stream2.read(), 5000, `${context} read 2`)
+      checks++
+      const issue = compareValues(second, { b: Buffer.from([9, 9, 9, 9]) })
+      if (issue) fail(`${context} second`, issue)
+    } catch (err) {
+      fail(`${context} second`, `${err.name}: ${err.message}`)
+    }
+  } finally {
+    try { stream2.destroy() } catch {}
+    try { transport2.destroy() } catch {}
+  }
+  if (kept) {
+    checks++
+    const issue = compareValues(kept, { b: Buffer.from([1, 2, 3, 4]) })
+    if (issue) fail(`${context} retained`, issue)
+  }
+}
+
+async function runWriteSnapshot (Lib, context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    const value = { a: 1, nested: { x: 1 }, list: [1], bin: Buffer.from([1, 2, 3]) }
+    try {
+      await withTimeout(stream.write(value), 5000, `${context} write 1`)
+      value.a = 99
+      value.nested.x = 99
+      value.list.push(2)
+      value.bin[0] = 9
+      await withTimeout(stream.write(value), 5000, `${context} write 2`)
+      await withTimeout(stream.flush(), 5000, `${context} flush`)
+    } catch (err) {
+      fail(`${context} write`, `${err.name}: ${err.message}`)
+      return
+    }
+    const expected = [
+      { a: 1, nested: { x: 1 }, list: [1], bin: Buffer.from([1, 2, 3]) },
+      { a: 99, nested: { x: 99 }, list: [1, 2], bin: Buffer.from([9, 2, 3]) },
+    ]
+    const readOk = await expectStreamValues(stream, expected, context)
+    if (readOk) {
+      const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+      if (endIssue) fail(`${context} eof`, endIssue)
+    }
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+async function runWriteFailure (Lib, context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const stream = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    try {
+      await withTimeout(stream.write({ a: 1 }), 5000, `${context} write 1`)
+    } catch (err) {
+      fail(`${context} write 1`, `${err.name}: ${err.message}`)
+      return
+    }
+    const outcome = await settleWithTimeout(
+      stream.write({ a: Symbol('write failure') }),
+      5000,
+      `${context} failing write`
+    )
+    checks++
+    if (outcome.state !== 'rejected') {
+      fail(`${context} failing write`, outcome.state === 'timeout' ? outcome.error.message : 'expected write to reject, but it resolved')
+      return
+    }
+    if (!(outcome.error instanceof Error)) {
+      fail(`${context} failing write`, `rejection was not an Error: ${valueText(outcome.error)}`)
+    }
+    try {
+      await withTimeout(stream.write({ a: 2 }), 5000, `${context} write 2`)
+      await withTimeout(stream.flush(), 5000, `${context} flush`)
+    } catch (err) {
+      fail(`${context} write 2`, `${err.name}: ${err.message}`)
+      return
+    }
+    const readOk = await expectStreamValues(stream, [{ a: 1 }, { a: 2 }], context)
+    if (readOk) {
+      const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+      if (endIssue) fail(`${context} eof`, endIssue)
+    }
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+async function runBlockSizeFlush (Lib, context) {
+  const { sink, chunks } = makeChunkSink()
+  const writer = Lib.createBlockFrameStream(sink, { blockSize: 1000, flushInterval: 0 })
+  const values = []
+  let ok = true
+  let flushed = false
+  try {
+    for (let i = 0; i < 64; i++) {
+      const value = { i, pad: 'x'.repeat(90) }
+      values.push(value)
+      try {
+        await withTimeout(writer.write(value), 5000, `${context} write[${i}]`)
+      } catch (err) {
+        fail(`${context} write[${i}]`, `${err.name}: ${err.message}`)
+        ok = false
+        break
+      }
+      if (i === 0) {
+        checks++
+        if (chunks.length !== 0) {
+          fail(`${context} preflush`, `flushed ${chunks.length} block(s) before blockSize was reached`)
+          ok = false
+          break
+        }
+      }
+      if (chunks.length > 0) {
+        flushed = true
+        break
+      }
+    }
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+  if (!ok) return
+  checks++
+  if (!flushed) {
+    fail(`${context} flush`, 'write() did not flush after reaching blockSize')
+    return
+  }
+  await readBlockWire(Lib, Buffer.concat(chunks), values, `${context} read`)
+}
+
+async function runTimerFlush (Lib, context) {
+  const transport = new PassThrough({ highWaterMark: 1 << 20 })
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  let dataEvents = 0
+  transport.on('data', () => { dataEvents++ })
+  const stream = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 10 })
+  try {
+    try {
+      await withTimeout(stream.write({ timer: true }), 5000, `${context} write`)
+    } catch (err) {
+      fail(`${context} write`, `${err.name}: ${err.message}`)
+      return
+    }
+    checks++
+    if (dataEvents !== 0) {
+      fail(`${context} preflush`, 'write() flushed before the flush timer')
+      return
+    }
+    let got
+    try {
+      got = await withTimeout(stream.read(), 5000, `${context} read`)
+    } catch (err) {
+      fail(`${context} read`, `${err.name}: ${err.message}`)
+      return
+    }
+    checks++
+    const issue = compareValues(got, { timer: true })
+    if (issue) {
+      fail(`${context} value`, issue)
+      return
+    }
+    const endIssue = await expectStreamEnd(stream, transport, () => errors[0], context)
+    if (endIssue) fail(`${context} eof`, endIssue)
+  } finally {
+    try { stream.destroy() } catch {}
+    try { transport.destroy() } catch {}
+  }
+}
+
+async function testBlockFrameStreamEdgeCases (Old, Candidate) {
+  registerThrowingReadExtension(Old)
+  registerThrowingReadExtension(Candidate)
+  for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+    const base = `feature=blockFrameStream version=${label}`
+    await runWriteVRejection(Lib, () => ({ f: Symbol('writeV-symbol') }), `${base} case=writeV-symbol`)
+    await runWriteVRejection(Lib, () => ({ get f () { throw new Error('writeV-getter') } }), `${base} case=writeV-getter`)
+    await runReadExtensionError(Lib, `${base} case=read-extension`)
+    await runCopyBuffersRetained(Lib, `${base} case=copyBuffers-retained`)
+    await runWriteSnapshot(Lib, `${base} case=write-snapshot`)
+    await runWriteFailure(Lib, `${base} case=write-failure`)
+    await runBlockSizeFlush(Lib, `${base} case=blockSize-flush`)
+    await runTimerFlush(Lib, `${base} case=timer-flush`)
+  }
+}
+
 async function main () {
   if (!process.env.JSERIAL_OLD) {
     console.error('FAIL JSERIAL_OLD must point to the 0.2.8 lib/jserial.js')
@@ -1674,6 +2079,7 @@ async function main () {
   testMsgpackrNotLoaded()
   testNoCodegenChild()
   testNativeAccelerationStates()
+  await testBlockFrameStreamEdgeCases(Old, Candidate)
   if (failures.length > 0) {
     console.error(`FAIL ${failures.length} check(s) failed:`)
     for (const failure of failures) console.error(`- ${failure}`)
