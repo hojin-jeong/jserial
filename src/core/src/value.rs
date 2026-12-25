@@ -528,14 +528,25 @@ fn value_to_tape(
                 keys.try_reserve(entries.len())
                     .map_err(|_| Error::OutOfMemory)?;
                 for (key, _) in entries {
-                    keys.push(key.clone());
+                    let mut copy = String::new();
+                    copy.try_reserve(key.len())
+                        .map_err(|_| Error::OutOfMemory)?;
+                    copy.push_str(key);
+                    keys.push(copy);
                 }
-                let id = codec.intern_keys(&keys).map_err(Error::from_code)?;
+                let id = codec.intern_keys(keys).map_err(Error::from_code)?;
                 if id as usize > tape::MAX_PAYLOAD {
                     return Err(Error::Tape);
                 }
                 let shape_count = codec.shapes.shapes.len();
-                check_shape_once(checked_shapes, shape_count, id as usize, &keys)?;
+                let shape_keys = codec
+                    .shapes
+                    .shapes
+                    .get(id as usize)
+                    .ok_or(Error::Tape)?
+                    .keys
+                    .as_slice();
+                check_shape_once(checked_shapes, shape_count, id as usize, shape_keys)?;
                 tape_push_word(codec, tape::word(tape::OBJ, id as usize))?;
                 stack
                     .try_reserve(entries.len())

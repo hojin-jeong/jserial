@@ -19,7 +19,7 @@ fn frame_commit_appends_reserved_written_bytes() {
 #[test]
 fn seq_pack_failure_rolls_back_record_slots() {
     let mut c = Codec::default();
-    let id = c.shapes.intern_keys(&["a".to_string()]).unwrap();
+    let id = c.shapes.intern_keys(vec!["a".to_string()]).unwrap();
     c.w = vec![word(OBJ, id as usize), F64];
     c.f.clear();
     let before = c.seq_enc.slots.iter().filter(|s| s.is_some()).count();

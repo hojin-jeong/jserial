@@ -1,7 +1,7 @@
 //! Interned object shapes (key sequences) shared by encoding and decoding.
 
-use crate::error::{E_TAPE, R};
-use crate::util::{hdr, put_str};
+use crate::error::{E_ALLOC, E_TAPE, R};
+use crate::util::{copy, hdr, put_str, reserve};
 use std::collections::HashMap;
 
 /// Drop all shapes once either limit is exceeded between top-level calls.
@@ -70,17 +70,19 @@ impl ShapeCache {
         self.recent.copy_within(0..3, 1);
         self.recent[0] = id;
     }
-    pub fn intern_keys(&mut self, keys: &[String]) -> R<u32> {
+    pub fn intern_keys(&mut self, keys: Vec<String>) -> R<u32> {
         if keys.len() > 0x0fff_ffff {
             return Err(E_TAPE);
         }
-        let mut enc = Vec::new();
-        let cap = keys.iter().map(|k| k.len() + 5).sum::<usize>();
-        if enc.try_reserve(cap).is_err() {
-            return Err(crate::error::E_ALLOC);
+        let mut cap = 0usize;
+        for k in &keys {
+            let add = k.len().checked_add(5).ok_or(E_ALLOC)?;
+            cap = cap.checked_add(add).ok_or(E_ALLOC)?;
         }
+        let mut enc = Vec::new();
+        reserve(&mut enc, cap)?;
         hdr(&mut enc, keys.len(), 0x90, 16, 0, 0xdc);
-        for k in keys {
+        for k in &keys {
             put_str(&mut enc, k.as_bytes());
         }
         if let Some(&id) = self.by_enc.get(enc.as_slice()) {
@@ -88,33 +90,34 @@ impl ShapeCache {
             return Ok(id);
         }
         let id = self.shapes.len() as u32;
-        if self.shapes.try_reserve(1).is_err() || self.by_enc.try_reserve(1).is_err() {
-            return Err(crate::error::E_ALLOC);
-        }
-        let mut kcopy = Vec::new();
-        if kcopy.try_reserve(keys.len()).is_err() {
-            return Err(crate::error::E_ALLOC);
-        }
-        kcopy.extend(keys.iter().cloned());
-        let mut enc_key = Vec::new();
-        if enc_key.try_reserve(enc.len()).is_err() {
-            return Err(crate::error::E_ALLOC);
-        }
-        enc_key.extend_from_slice(&enc);
-        self.key_bytes += enc.len();
-        let json_len = crate::json::json_key_array_len(&kcopy);
+        let new_key_bytes = self.key_bytes.checked_add(enc.len()).ok_or(E_ALLOC)?;
+        reserve(&mut self.shapes, 1)?;
+        reserve(&mut self.by_enc, 1)?;
+        let enc_key: Vec<u8> = copy(enc.as_slice())?;
+        let json_len = crate::json::json_key_array_len(&keys);
+        self.key_bytes = new_key_bytes;
         if json_len > self.max_json_keys {
             self.max_json_keys = json_len;
         }
         self.by_enc.insert(enc_key, id);
         self.shapes.push(Shape {
-            keys: kcopy,
+            keys,
             enc,
             epoch: 0,
             slot: 0,
         });
         self.remember(id);
         Ok(id)
+    }
+
+    /// Copy borrowed keys into a fallible owned vector and intern them.
+    pub fn intern_keys_cloned(&mut self, keys: &[String]) -> R<u32> {
+        let mut owned: Vec<String> = Vec::new();
+        reserve(&mut owned, keys.len())?;
+        for k in keys {
+            owned.push(copy(k.as_str())?);
+        }
+        self.intern_keys(owned)
     }
 
     #[inline]

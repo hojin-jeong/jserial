@@ -127,7 +127,11 @@ fn finish_map(
 ) -> R<u32> {
     enc.clear();
     let klen = keybuf.len() - keys_start;
-    if enc.try_reserve(5 + klen).is_err() {
+    let need = match klen.checked_add(5) {
+        Some(v) => v,
+        None => return Err(E_ALLOC),
+    };
+    if enc.try_reserve(need).is_err() {
         return Err(E_ALLOC);
     }
     hdr(enc, pairs, 0x90, 16, 0, 0xdc);
@@ -141,8 +145,11 @@ fn finish_map(
                 0xdd => 5,
                 _ => 1,
             };
-            let keys = parse_key_strings(enc, hlen, pairs).ok_or(E_ALLOC)?;
-            shapes.intern_keys(&keys)?
+            let keys = match parse_key_strings(enc, hlen, pairs)? {
+                Some(k) => k,
+                None => return Err(E_ALLOC),
+            };
+            shapes.intern_keys(keys)?
         }
     };
     if shape_id as usize > MAX_PAYLOAD {
@@ -469,10 +476,10 @@ fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize,
 
 /// Parse the key strings already validated by `scan_keys`; None means an
 /// invalid UTF-8 key that the general decoder must sanitize.
-fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> Option<Vec<String>> {
+fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>> {
     let mut keys = Vec::new();
     if keys.try_reserve(n).is_err() {
-        return None;
+        return Err(E_ALLOC);
     }
     for _ in 0..n {
         let t = b[q];
@@ -494,13 +501,22 @@ fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> Option<Vec<String>> {
                 q += 4;
                 v
             }
-            _ => return None,
+            _ => return Ok(None),
         };
         let raw = &b[q..q + len];
         q += len;
-        keys.push(std::str::from_utf8(raw).ok()?.to_string());
+        let s = match std::str::from_utf8(raw) {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let mut key = String::new();
+        if key.try_reserve(s.len()).is_err() {
+            return Err(E_ALLOC);
+        }
+        key.push_str(s);
+        keys.push(key);
     }
-    Some(keys)
+    Ok(Some(keys))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -521,15 +537,14 @@ fn define_record_fast(
     };
     let raw = &b[header_start..q_end];
     let idx = (id_byte & 0x3f) as usize;
-    let (shape_id, parsed_keys) = match shapes.lookup(raw) {
-        Some(id) => (id, None),
+    let shape_id = match shapes.lookup(raw) {
+        Some(id) => id,
         None => {
-            let keys = match parse_key_strings(b, keys_start, n) {
+            let keys = match parse_key_strings(b, keys_start, n)? {
                 Some(k) => k,
                 None => return Ok(None),
             };
-            let id = shapes.intern_keys(&keys)?;
-            (id, Some(keys))
+            shapes.intern_keys(keys)?
         }
     };
     let count = match shapes.shapes.get(shape_id as usize) {
@@ -542,27 +557,11 @@ fn define_record_fast(
     match mode {
         DecodeMode::Normal => {}
         DecodeMode::Sequential => {
-            if idx >= 32 {
-                return Err(E_REC);
-            }
-            let sh = shapes.shapes.get(shape_id as usize).ok_or(E_REC)?;
-            let keys = match parsed_keys {
-                Some(keys) => keys,
-                None => sh.keys.clone(),
-            };
-            let enc = sh.enc.clone();
-            seq_dec.set_slot(
-                idx,
-                SlotKeys {
-                    keys,
-                    enc,
-                    cached: Some(shape_id),
-                },
-            );
+            crate::decode::define_seq_slot(shapes, seq_dec, idx, shape_id)?;
         }
         DecodeMode::Dict => {
             if idx < 32 {
-                dict_dec.shared_override.insert(idx, shape_id);
+                dict_dec.set_shared_override(idx, shape_id)?;
             } else {
                 dict_dec.own[idx - 32] = Some(shape_id);
             }
@@ -828,7 +827,11 @@ unsafe fn fast_loop(
                     if !(raw.is_ascii() || std::str::from_utf8(raw).is_ok()) {
                         fallback!(token_start);
                     }
-                    if keybuf.try_reserve(len + 5).is_err() {
+                    let need = match len.checked_add(5) {
+                        Some(v) => v,
+                        None => return Err(E_ALLOC),
+                    };
+                    if keybuf.try_reserve(need).is_err() {
                         return Err(E_ALLOC);
                     }
                     put_str(&mut keybuf, raw);

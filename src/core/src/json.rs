@@ -12,7 +12,7 @@ use crate::date;
 use crate::error::{E_ALLOC, E_JSON, E_TAPE, E_UNSUPPORTED, E_UTF8, R};
 use crate::shape::ShapeCache;
 use crate::tape::*;
-use crate::util::{base64_encode, str_end, utf16_units};
+use crate::util::{base64_encode_into, reserve, str_end, utf16_units};
 
 const SAFE_INT: i64 = 9_007_199_254_740_992; // 2^53
 const MAX_DEPTH: u32 = 512;
@@ -21,6 +21,44 @@ fn ensure_vec<T>(v: &mut Vec<T>, n: usize) -> R<()> {
     if v.try_reserve(n).is_err() {
         Err(E_ALLOC)
     } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn out_push(out: &mut Vec<u8>, b: u8) -> R<()> {
+    reserve(out, 1)?;
+    out.push(b);
+    Ok(())
+}
+
+fn out_extend(out: &mut Vec<u8>, bytes: &[u8]) -> R<()> {
+    reserve(out, bytes.len())?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[inline]
+fn str_push(out: &mut String, ch: char) -> R<()> {
+    reserve(out, ch.len_utf8())?;
+    out.push(ch);
+    Ok(())
+}
+
+fn str_push_str(out: &mut String, s: &str) -> R<()> {
+    reserve(out, s.len())?;
+    out.push_str(s);
+    Ok(())
+}
+
+struct FmtOut<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for FmtOut<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if reserve(self.0, s.len()).is_err() {
+            return Err(std::fmt::Error);
+        }
+        self.0.extend_from_slice(s.as_bytes());
         Ok(())
     }
 }
@@ -122,14 +160,14 @@ impl<'a, 'b> Parser<'a, 'b> {
                     let e = *self.b.get(self.p).ok_or(E_JSON)?;
                     self.p += 1;
                     match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{08}'),
-                        b'f' => out.push('\u{0c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                        b'"' => str_push(out, '"')?,
+                        b'\\' => str_push(out, '\\')?,
+                        b'/' => str_push(out, '/')?,
+                        b'b' => str_push(out, '\u{08}')?,
+                        b'f' => str_push(out, '\u{0c}')?,
+                        b'n' => str_push(out, '\n')?,
+                        b'r' => str_push(out, '\r')?,
+                        b't' => str_push(out, '\t')?,
                         b'u' => {
                             let u = self.hex4()?;
                             if (0xd800..=0xdbff).contains(&u) {
@@ -142,18 +180,18 @@ impl<'a, 'b> Parser<'a, 'b> {
                                     if (0xdc00..=0xdfff).contains(&low) {
                                         let cp = 0x10000
                                             + (((u as u32 - 0xd800) << 10) | (low as u32 - 0xdc00));
-                                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                        str_push(out, char::from_u32(cp).unwrap_or('\u{FFFD}'))?;
                                     } else {
                                         self.p = save;
-                                        out.push('\u{FFFD}');
+                                        str_push(out, '\u{FFFD}')?;
                                     }
                                 } else {
-                                    out.push('\u{FFFD}');
+                                    str_push(out, '\u{FFFD}')?;
                                 }
                             } else if (0xdc00..=0xdfff).contains(&u) {
-                                out.push('\u{FFFD}');
+                                str_push(out, '\u{FFFD}')?;
                             } else {
-                                out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+                                str_push(out, char::from_u32(u as u32).unwrap_or('\u{FFFD}'))?;
                             }
                         }
                         _ => return Err(E_JSON),
@@ -161,7 +199,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 0..=0x1f => return Err(E_JSON),
                 0x20..=0x7f => {
-                    out.push(c as char);
+                    str_push(out, c as char)?;
                     self.p += 1;
                 }
                 _ => {
@@ -174,7 +212,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     let end = self.p + len;
                     let bytes = self.b.get(self.p..end).ok_or(E_JSON)?;
                     let s = std::str::from_utf8(bytes).map_err(|_| E_JSON)?;
-                    out.push_str(s);
+                    str_push_str(out, s)?;
                     self.p = end;
                 }
             }
@@ -347,7 +385,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                         }
                     }
                 }
-                let id = self.codec.shapes.intern_keys(&keys)?;
+                let id = self.codec.shapes.intern_keys(keys)?;
                 if id as usize > MAX_PAYLOAD {
                     return Err(E_TAPE);
                 }
@@ -379,7 +417,25 @@ pub fn json_in(codec: &mut Codec, json: &[u8]) -> R<()> {
 
 // ─── tape -> JSON text (iterative) ───────────────────────────────────────────
 
-pub fn push_json_string(out: &mut Vec<u8>, s: &str) {
+fn json_escaped_len(s: &str) -> usize {
+    let mut len = 0usize;
+    for ch in s.chars() {
+        len = len.saturating_add(match ch {
+            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        });
+    }
+    len
+}
+
+pub fn push_json_string(out: &mut Vec<u8>, s: &str) -> R<()> {
+    let body = json_escaped_len(s);
+    let total = match body.checked_add(2) {
+        Some(v) => v,
+        None => return Err(E_ALLOC),
+    };
+    reserve(out, total)?;
     out.push(b'"');
     for ch in s.chars() {
         match ch {
@@ -409,40 +465,32 @@ pub fn push_json_string(out: &mut Vec<u8>, s: &str) {
         }
     }
     out.push(b'"');
+    Ok(())
 }
 
 pub fn json_key_array_len(keys: &[String]) -> usize {
-    let mut len = 2;
+    let mut len = 2usize;
     for (i, s) in keys.iter().enumerate() {
         if i > 0 {
-            len += 1;
+            len = len.saturating_add(1);
         }
-        len += 2;
-        for ch in s.chars() {
-            len += match ch {
-                '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
-                c if (c as u32) < 0x20 => 6,
-                c => c.len_utf8(),
-            };
-        }
+        len = len.saturating_add(2);
+        len = len.saturating_add(json_escaped_len(s));
     }
     len
 }
 
-fn push_json_number(out: &mut Vec<u8>, v: f64) {
+fn push_json_number(out: &mut Vec<u8>, v: f64) -> R<()> {
     if !v.is_finite() {
-        out.extend_from_slice(b"null");
-        return;
+        return out_extend(out, b"null");
     }
     if v == 0.0 {
-        out.push(b'0');
-        return;
+        return out_push(out, b'0');
     }
     if v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 {
-        let i = v as i64;
-        out.extend_from_slice(i.to_string().as_bytes());
+        std::fmt::write(&mut FmtOut(out), format_args!("{}", v as i64)).map_err(|_| E_ALLOC)
     } else {
-        out.extend_from_slice(v.to_string().as_bytes());
+        std::fmt::write(&mut FmtOut(out), format_args!("{}", v)).map_err(|_| E_ALLOC)
     }
 }
 
@@ -468,8 +516,7 @@ struct JsonWriter<'a> {
 impl<'a> JsonWriter<'a> {
     fn write_bytes_string(&mut self, bytes: &[u8]) -> R<()> {
         let s = std::str::from_utf8(bytes).map_err(|_| E_UTF8)?;
-        push_json_string(&mut self.out, s);
-        Ok(())
+        push_json_string(&mut self.out, s)
     }
 
     fn write_value(&mut self, stack: &mut Vec<JFrame>) -> R<()> {
@@ -477,17 +524,21 @@ impl<'a> JsonWriter<'a> {
         self.wi += 1;
         let n = payload(wd);
         match wd & T_MASK {
-            NULL => self.out.extend_from_slice(b"null"),
-            FALSE => self.out.extend_from_slice(b"false"),
-            TRUE => self.out.extend_from_slice(b"true"),
-            UNDEF => self.out.extend_from_slice(b"null"),
-            INT => self
-                .out
-                .extend_from_slice(int_payload(wd).to_string().as_bytes()),
+            NULL => out_extend(&mut self.out, b"null")?,
+            FALSE => out_extend(&mut self.out, b"false")?,
+            TRUE => out_extend(&mut self.out, b"true")?,
+            UNDEF => out_extend(&mut self.out, b"null")?,
+            INT => {
+                std::fmt::write(
+                    &mut FmtOut(&mut self.out),
+                    format_args!("{}", int_payload(wd) as i64),
+                )
+                .map_err(|_| E_ALLOC)?;
+            }
             F64 => {
                 let v = *self.f.get(self.fi).ok_or(E_TAPE)?;
                 self.fi += 1;
-                push_json_number(&mut self.out, v);
+                push_json_number(&mut self.out, v)?;
             }
             STR => {
                 let end = str_end(self.s, self.si, n).ok_or(E_TAPE)?;
@@ -499,7 +550,10 @@ impl<'a> JsonWriter<'a> {
                 if n > MAX_PAYLOAD {
                     return Err(E_TAPE);
                 }
-                self.out.push(b'[');
+                if stack.try_reserve(1).is_err() {
+                    return Err(E_ALLOC);
+                }
+                out_push(&mut self.out, b'[')?;
                 stack.push(JFrame::Arr {
                     left: n as u64,
                     first: true,
@@ -509,7 +563,10 @@ impl<'a> JsonWriter<'a> {
                 if self.shapes.shapes.get(n).is_none() {
                     return Err(E_TAPE);
                 }
-                self.out.push(b'{');
+                if stack.try_reserve(1).is_err() {
+                    return Err(E_ALLOC);
+                }
+                out_push(&mut self.out, b'{')?;
                 stack.push(JFrame::Obj {
                     shape: n as u32,
                     idx: 0,
@@ -520,17 +577,16 @@ impl<'a> JsonWriter<'a> {
                 let end = self.bi.checked_add(n).ok_or(E_TAPE)?;
                 let bytes = self.b.get(self.bi..end).ok_or(E_TAPE)?;
                 self.bi = end;
-                let enc = base64_encode(bytes);
-                self.out.push(b'"');
-                self.out.extend_from_slice(&enc);
-                self.out.push(b'"');
+                out_push(&mut self.out, b'"')?;
+                base64_encode_into(bytes, &mut self.out)?;
+                out_push(&mut self.out, b'"')?;
             }
             DATE => {
                 let ms = *self.f.get(self.fi).ok_or(E_TAPE)?;
                 self.fi += 1;
-                match date::iso_string(ms) {
-                    Some(s) => push_json_string(&mut self.out, &s),
-                    None => self.out.extend_from_slice(b"null"),
+                match date::iso_string(ms)? {
+                    Some(s) => push_json_string(&mut self.out, &s)?,
+                    None => out_extend(&mut self.out, b"null")?,
                 }
             }
             BIGINT => {
@@ -538,7 +594,7 @@ impl<'a> JsonWriter<'a> {
                 let bytes = self.b.get(self.bi..end).ok_or(E_TAPE)?;
                 self.bi = end;
                 let dec = bigint::to_decimal_checked(bytes)?;
-                self.out.extend_from_slice(dec.as_bytes());
+                out_extend(&mut self.out, dec.as_bytes())?;
             }
             TYPED => {
                 let len = *self.w.get(self.wi).ok_or(E_TAPE)? as usize;
@@ -547,10 +603,9 @@ impl<'a> JsonWriter<'a> {
                 let bytes = self.b.get(self.bi..end).ok_or(E_TAPE)?;
                 self.bi = end;
                 if n == 1 {
-                    let enc = base64_encode(bytes);
-                    self.out.push(b'"');
-                    self.out.extend_from_slice(&enc);
-                    self.out.push(b'"');
+                    out_push(&mut self.out, b'"')?;
+                    base64_encode_into(bytes, &mut self.out)?;
+                    out_push(&mut self.out, b'"')?;
                 } else {
                     self.subtype = n as u32;
                     return Err(E_UNSUPPORTED);
@@ -585,20 +640,20 @@ impl<'a> JsonWriter<'a> {
             match frame {
                 JFrame::Arr { left, first } => {
                     if *left == 0 {
-                        self.out.push(b']');
+                        out_push(&mut self.out, b']')?;
                         stack.pop();
                         if stack.is_empty() {
                             break;
                         }
                     } else {
                         if !*first {
-                            self.out.push(b',');
+                            out_push(&mut self.out, b',')?;
                         }
                         *first = false;
                         *left -= 1;
                         if self.w.get(self.wi).map(|&x| x & T_MASK) == Some(UNDEF) {
                             self.wi += 1;
-                            self.out.extend_from_slice(b"null");
+                            out_extend(&mut self.out, b"null")?;
                         } else {
                             self.write_value(&mut stack)?;
                         }
@@ -613,7 +668,7 @@ impl<'a> JsonWriter<'a> {
                         .keys
                         .len();
                     if *idx >= key_count {
-                        self.out.push(b'}');
+                        out_push(&mut self.out, b'}')?;
                         stack.pop();
                         if stack.is_empty() {
                             break;
@@ -626,16 +681,14 @@ impl<'a> JsonWriter<'a> {
                         continue;
                     }
                     if !*first {
-                        self.out.push(b',');
+                        out_push(&mut self.out, b',')?;
                     }
                     *first = false;
-                    let key = {
-                        let sh = self.shapes.shapes.get(*shape as usize).ok_or(E_TAPE)?;
-                        sh.keys.get(*idx).ok_or(E_TAPE)?.clone()
-                    };
+                    let sh = self.shapes.shapes.get(*shape as usize).ok_or(E_TAPE)?;
+                    let key = sh.keys.get(*idx).ok_or(E_TAPE)?;
                     *idx += 1;
-                    push_json_string(&mut self.out, &key);
-                    self.out.push(b':');
+                    push_json_string(&mut self.out, key)?;
+                    out_push(&mut self.out, b':')?;
                     self.write_value(&mut stack)?;
                 }
             }
@@ -667,36 +720,39 @@ pub fn json_out(codec: &mut Codec) -> R<()> {
         && writer.fi == writer.f.len()
         && writer.si == writer.s.len()
         && writer.bi == writer.b.len();
-    codec.json = writer.out;
     match result {
-        Ok(()) if !consumed => Err(E_TAPE),
-        Ok(()) => Ok(()),
+        Ok(()) if !consumed => {
+            codec.json = writer.out;
+            Err(E_TAPE)
+        }
+        Ok(()) => {
+            codec.json = writer.out;
+            Ok(())
+        }
         Err(e) => {
             codec.subtype = subtype;
+            codec.json = Vec::new();
             Err(e)
         }
     }
 }
 
 /// Write a JSON array of key strings (used by `js_shape_keys`).
-pub fn encode_json_key_array(keys: &[String], out: &mut Vec<u8>) {
+pub fn encode_json_key_array(keys: &[String], out: &mut Vec<u8>) -> R<()> {
     out.clear();
-    out.push(b'[');
+    out_push(out, b'[')?;
     for (i, k) in keys.iter().enumerate() {
         if i > 0 {
-            out.push(b',');
+            out_push(out, b',')?;
         }
-        push_json_string(out, k);
+        push_json_string(out, k)?;
     }
-    out.push(b']');
+    out_push(out, b']')
 }
 
 /// Parse a JSON array of key strings (used by `js_shape`). Lone surrogates
-/// become U+FFFD; malformed JSON returns None.
-pub fn parse_json_key_array(json: &[u8]) -> Option<Vec<String>> {
-    let mut p = 0usize;
-    let mut scratch = String::new();
-    let mut keys = Vec::new();
+/// become U+FFFD; malformed JSON returns Ok(None).
+pub fn parse_json_key_array(json: &[u8]) -> R<Option<Vec<String>>> {
     fn ws(b: &[u8], p: &mut usize) {
         while let Some(&c) = b.get(*p) {
             if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
@@ -706,32 +762,38 @@ pub fn parse_json_key_array(json: &[u8]) -> Option<Vec<String>> {
             }
         }
     }
-    fn parse_str(b: &[u8], p: &mut usize, out: &mut String) -> Option<()> {
+    fn parse_str(b: &[u8], p: &mut usize, out: &mut String) -> R<()> {
         if b.get(*p) != Some(&b'"') {
-            return None;
+            return Err(E_JSON);
         }
         *p += 1;
         out.clear();
         loop {
-            let c = *b.get(*p)?;
+            let c = match b.get(*p) {
+                Some(&c) => c,
+                None => return Err(E_JSON),
+            };
             match c {
                 b'"' => {
                     *p += 1;
-                    return Some(());
+                    return Ok(());
                 }
                 b'\\' => {
                     *p += 1;
-                    let e = *b.get(*p)?;
+                    let e = match b.get(*p) {
+                        Some(&e) => e,
+                        None => return Err(E_JSON),
+                    };
                     *p += 1;
                     match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{08}'),
-                        b'f' => out.push('\u{0c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                        b'"' => str_push(out, '"')?,
+                        b'\\' => str_push(out, '\\')?,
+                        b'/' => str_push(out, '/')?,
+                        b'b' => str_push(out, '\u{08}')?,
+                        b'f' => str_push(out, '\u{0c}')?,
+                        b'n' => str_push(out, '\n')?,
+                        b'r' => str_push(out, '\r')?,
+                        b't' => str_push(out, '\t')?,
                         b'u' => {
                             let hex4 = |b: &[u8], p: &mut usize| -> Option<u16> {
                                 let mut v: u16 = 0;
@@ -748,35 +810,41 @@ pub fn parse_json_key_array(json: &[u8]) -> Option<Vec<String>> {
                                 }
                                 Some(v)
                             };
-                            let u = hex4(b, p)?;
+                            let u = match hex4(b, p) {
+                                Some(v) => v,
+                                None => return Err(E_JSON),
+                            };
                             if (0xd800..=0xdbff).contains(&u) {
                                 let save = *p;
                                 if b.get(*p) == Some(&b'\\') && b.get(*p + 1) == Some(&b'u') {
                                     *p += 2;
-                                    let low = hex4(b, p)?;
+                                    let low = match hex4(b, p) {
+                                        Some(v) => v,
+                                        None => return Err(E_JSON),
+                                    };
                                     if (0xdc00..=0xdfff).contains(&low) {
                                         let cp = 0x10000
                                             + (((u as u32 - 0xd800) << 10) | (low as u32 - 0xdc00));
-                                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                        str_push(out, char::from_u32(cp).unwrap_or('\u{FFFD}'))?;
                                     } else {
                                         *p = save;
-                                        out.push('\u{FFFD}');
+                                        str_push(out, '\u{FFFD}')?;
                                     }
                                 } else {
-                                    out.push('\u{FFFD}');
+                                    str_push(out, '\u{FFFD}')?;
                                 }
                             } else if (0xdc00..=0xdfff).contains(&u) {
-                                out.push('\u{FFFD}');
+                                str_push(out, '\u{FFFD}')?;
                             } else {
-                                out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+                                str_push(out, char::from_u32(u as u32).unwrap_or('\u{FFFD}'))?;
                             }
                         }
-                        _ => return None,
+                        _ => return Err(E_JSON),
                     }
                 }
-                0..=0x1f => return None,
+                0..=0x1f => return Err(E_JSON),
                 0x20..=0x7f => {
-                    out.push(c as char);
+                    str_push(out, c as char)?;
                     *p += 1;
                 }
                 _ => {
@@ -784,19 +852,29 @@ pub fn parse_json_key_array(json: &[u8]) -> Option<Vec<String>> {
                         0xc2..=0xdf => 2,
                         0xe0..=0xef => 3,
                         0xf0..=0xf4 => 4,
-                        _ => return None,
+                        _ => return Err(E_JSON),
                     };
                     let end = *p + len;
-                    let s = std::str::from_utf8(b.get(*p..end)?).ok()?;
-                    out.push_str(s);
+                    let bytes = match b.get(*p..end) {
+                        Some(bytes) => bytes,
+                        None => return Err(E_JSON),
+                    };
+                    let s = match std::str::from_utf8(bytes) {
+                        Ok(s) => s,
+                        Err(_) => return Err(E_JSON),
+                    };
+                    str_push_str(out, s)?;
                     *p = end;
                 }
             }
         }
     }
+    let mut p = 0usize;
+    let mut scratch = String::new();
+    let mut keys: Vec<String> = Vec::new();
     ws(json, &mut p);
     if json.get(p) != Some(&b'[') {
-        return None;
+        return Ok(None);
     }
     p += 1;
     ws(json, &mut p);
@@ -805,8 +883,13 @@ pub fn parse_json_key_array(json: &[u8]) -> Option<Vec<String>> {
     } else {
         loop {
             ws(json, &mut p);
-            parse_str(json, &mut p, &mut scratch)?;
-            keys.push(scratch.clone());
+            match parse_str(json, &mut p, &mut scratch) {
+                Ok(()) => {}
+                Err(E_ALLOC) => return Err(E_ALLOC),
+                Err(_) => return Ok(None),
+            }
+            reserve(&mut keys, 1)?;
+            keys.push(crate::util::copy(scratch.as_str())?);
             ws(json, &mut p);
             match json.get(p) {
                 Some(b',') => p += 1,
@@ -814,13 +897,13 @@ pub fn parse_json_key_array(json: &[u8]) -> Option<Vec<String>> {
                     p += 1;
                     break;
                 }
-                _ => return None,
+                _ => return Ok(None),
             }
         }
     }
     ws(json, &mut p);
     if p != json.len() {
-        return None;
+        return Ok(None);
     }
-    Some(keys)
+    Ok(Some(keys))
 }

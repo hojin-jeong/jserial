@@ -84,9 +84,18 @@ impl InnerCodec {
 
     /// Decode a jserial frame into the tape lanes.
     pub fn decode_frame(&mut self, frame: &[u8], mode: DecodeMode) -> R<()> {
-        decode_frame_to_tape(self, frame, mode)?;
-        self.shapes.mark_over();
-        Ok(())
+        match decode_frame_to_tape(self, frame, mode) {
+            Ok(()) => {
+                self.shapes.mark_over();
+                Ok(())
+            }
+            Err(e) => {
+                if self.shapes.is_over() {
+                    self.clear_shapes();
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Encode a JSON text value directly into a jserial frame in `self.out`.
@@ -131,7 +140,12 @@ impl InnerCodec {
     /// key arrays. Bundled strings from 0.1.x files decode through the normal
     /// tape decoder.
     pub fn dict_load_frame(&mut self, frame: &[u8]) -> R<()> {
-        decode_frame_to_tape(self, frame, DecodeMode::Normal)?;
+        if let Err(e) = decode_frame_to_tape(self, frame, DecodeMode::Normal) {
+            if self.shapes.is_over() {
+                self.clear_shapes();
+            }
+            return Err(e);
+        }
         let w = &self.w;
         let s = &self.s;
         let mut wi = 0usize;
@@ -165,6 +179,9 @@ impl InnerCodec {
                 return Err(E_ALLOC);
             }
             let mut enc = Vec::new();
+            if enc.try_reserve(5).is_err() {
+                return Err(E_ALLOC);
+            }
             hdr(&mut enc, k, 0x90, 16, 0, 0xdc);
             for _ in 0..k {
                 let ws = *w.get(wi).ok_or(E_DICT)?;
@@ -175,11 +192,25 @@ impl InnerCodec {
                 let units = payload(ws);
                 let end = str_end(s, si, units).ok_or(E_DICT)?;
                 let key = std::str::from_utf8(&s[si..end]).map_err(|_| E_UTF8)?;
+                let need = key.len().checked_add(5).ok_or(E_ALLOC)?;
+                if enc.try_reserve(need).is_err() {
+                    return Err(E_ALLOC);
+                }
                 put_str(&mut enc, key.as_bytes());
-                keys.push(key.to_string());
+                let mut owned = String::new();
+                if owned.try_reserve(key.len()).is_err() {
+                    return Err(E_ALLOC);
+                }
+                owned.push_str(key);
+                keys.push(owned);
                 si = end;
             }
-            by_enc.insert(enc.clone(), idx);
+            let mut enc_key = Vec::new();
+            if enc_key.try_reserve(enc.len()).is_err() {
+                return Err(E_ALLOC);
+            }
+            enc_key.extend_from_slice(&enc);
+            by_enc.insert(enc_key, idx);
             slots.push(SlotKeys {
                 keys,
                 enc,
@@ -502,6 +533,9 @@ impl InnerCodec {
         } = self;
         block_shapes.clear();
         let nshapes = shapes.shapes.len();
+        if block_shapes.try_reserve(nshapes).is_err() {
+            return Err(E_ALLOC);
+        }
         let mut seen = Vec::new();
         if seen.try_reserve(nshapes).is_err() {
             return Err(E_ALLOC);

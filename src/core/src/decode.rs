@@ -54,10 +54,57 @@ pub(crate) fn resolve_slot(shapes: &mut ShapeCache, slot: &mut SlotKeys) -> R<u3
     let id = if let Some(&id) = shapes.by_enc.get(slot.enc.as_slice()) {
         id
     } else {
-        shapes.intern_keys(&slot.keys)?
+        shapes.intern_keys_cloned(&slot.keys)?
     };
     slot.cached = Some(id);
     Ok(id)
+}
+
+/// Define a sequential record slot only when its shape changes. Repeated
+/// definitions of the same shape reuse the existing slot and undo entry.
+pub(crate) fn define_seq_slot(
+    shapes: &ShapeCache,
+    seq_dec: &mut SeqDec,
+    idx: usize,
+    shape_id: u32,
+) -> R<()> {
+    if idx >= 32 {
+        return Err(E_REC);
+    }
+    let sh = shapes.shapes.get(shape_id as usize).ok_or(E_REC)?;
+    if let Some(slot) = seq_dec.slots.get(idx).and_then(|s| s.as_ref()) {
+        if slot.cached == Some(shape_id) || slot.enc == sh.enc {
+            if let Some(slot) = seq_dec.slots[idx].as_mut() {
+                slot.cached = Some(shape_id);
+            }
+            return Ok(());
+        }
+    }
+    let mut keys: Vec<String> = Vec::new();
+    if keys.try_reserve(sh.keys.len()).is_err() {
+        return Err(E_ALLOC);
+    }
+    for k in &sh.keys {
+        let mut s = String::new();
+        if s.try_reserve(k.len()).is_err() {
+            return Err(E_ALLOC);
+        }
+        s.push_str(k);
+        keys.push(s);
+    }
+    let mut enc = Vec::new();
+    if enc.try_reserve(sh.enc.len()).is_err() {
+        return Err(E_ALLOC);
+    }
+    enc.extend_from_slice(&sh.enc);
+    seq_dec.set_slot(
+        idx,
+        SlotKeys {
+            keys,
+            enc,
+            cached: Some(shape_id),
+        },
+    )
 }
 
 struct Decoder<'a> {
@@ -169,7 +216,7 @@ impl<'a> Decoder<'a> {
 
     /// Append one string value from raw UTF-8 bytes (sanitizing invalid UTF-8).
     fn push_string_bytes(&mut self, raw: &[u8]) -> R<()> {
-        let (cow, units) = crate::util::sanitize_utf8(raw);
+        let (cow, units) = crate::util::sanitize_utf8(raw)?;
         if units > MAX_PAYLOAD {
             return Err(E_TAPE);
         }
@@ -289,7 +336,8 @@ impl<'a> Decoder<'a> {
         }
         let rel = crate::util::str_end(&self.b[start..end], pos - start, units).ok_or(E_EXT)?;
         let e = start + rel;
-        if crate::util::sanitize_utf8(&self.b[pos..e]).1 != units {
+        let (_, body_units) = crate::util::sanitize_utf8(&self.b[pos..e])?;
+        if body_units != units {
             return Err(E_EXT);
         }
         if n > 0 {
@@ -303,14 +351,17 @@ impl<'a> Decoder<'a> {
     fn read_string_value(&mut self, t: u8) -> R<()> {
         if t == 0xc1 {
             let (s, e, units) = self.read_bundle_ref()?;
-            let raw = self.b.get(s..e).ok_or(E_EXT)?.to_vec();
-            let (cow, _) = crate::util::sanitize_utf8(&raw);
-            self.append_s(&cow)?;
+            let raw = self.b.get(s..e).ok_or(E_EXT)?;
+            let (cow, _) = crate::util::sanitize_utf8(raw)?;
+            if self.s.try_reserve(cow.len()).is_err() {
+                return Err(E_ALLOC);
+            }
+            self.s.extend_from_slice(&cow);
             return self.push_word(word(STR, units));
         }
         let len = self.string_len_by_token(t)?.ok_or(E_EXT)?;
         let raw = self.take(len)?;
-        let (cow, units) = crate::util::sanitize_utf8(raw);
+        let (cow, units) = crate::util::sanitize_utf8(raw)?;
         if units > MAX_PAYLOAD {
             return Err(E_TAPE);
         }
@@ -358,16 +409,16 @@ impl<'a> Decoder<'a> {
         if t == 0xc1 {
             let (s, e, _) = self.read_bundle_ref()?;
             let raw = &self.b[s..e];
-            let (cow, _) = crate::util::sanitize_utf8(raw);
-            return Ok(String::from_utf8_lossy(&cow).into_owned());
+            let (cow, _) = crate::util::sanitize_utf8(raw)?;
+            return crate::util::cow_to_string(cow);
         }
         if let Some(len) = self.string_len_by_token(t)? {
             let raw = self.take(len)?;
-            let (cow, _) = crate::util::sanitize_utf8(raw);
-            return Ok(String::from_utf8_lossy(&cow).into_owned());
+            let (cow, _) = crate::util::sanitize_utf8(raw)?;
+            return crate::util::cow_to_string(cow);
         }
         match t {
-            0..=0x3f => Ok((t as i64).to_string()),
+            0..=0x3f => i64_key(t as i64),
             0x40..=0x7f => {
                 let idx = (t & 0x3f) as usize;
                 let undefined = match self.mode {
@@ -390,23 +441,23 @@ impl<'a> Decoder<'a> {
                     }
                 };
                 if undefined {
-                    Ok((t as i64).to_string())
+                    i64_key(t as i64)
                 } else {
                     Err(E_KEY)
                 }
             }
-            0xe0..=0xff => Ok((t as i8 as i64).to_string()),
-            0xc0 => Ok("null".to_string()),
-            0xc2 => Ok("false".to_string()),
-            0xc3 => Ok("true".to_string()),
-            0xcc => Ok((self.u8()? as i64).to_string()),
-            0xcd => Ok((self.be(2)? as i64).to_string()),
-            0xce => Ok((self.be(4)? as i64).to_string()),
-            0xd0 => Ok((self.u8()? as i8 as i64).to_string()),
-            0xd1 => Ok((self.be(2)? as i16 as i64).to_string()),
-            0xd2 => Ok((self.be(4)? as i32 as i64).to_string()),
-            0xca => Ok(js_number_string(f32::from_bits(self.be(4)? as u32) as f64)),
-            0xcb => Ok(js_number_string(f64::from_bits(self.be(8)?))),
+            0xe0..=0xff => i64_key(t as i8 as i64),
+            0xc0 => crate::util::copy("null"),
+            0xc2 => crate::util::copy("false"),
+            0xc3 => crate::util::copy("true"),
+            0xcc => i64_key(self.u8()? as i64),
+            0xcd => i64_key(self.be(2)? as i64),
+            0xce => i64_key(self.be(4)? as i64),
+            0xd0 => i64_key(self.u8()? as i8 as i64),
+            0xd1 => i64_key(self.be(2)? as i16 as i64),
+            0xd2 => i64_key(self.be(4)? as i32 as i64),
+            0xca => js_number_string(f32::from_bits(self.be(4)? as u32) as f64),
+            0xcb => js_number_string(f64::from_bits(self.be(8)?)),
             0xcf => {
                 let v = self.be(8)?;
                 bigint::u64_to_decimal_checked(v)
@@ -456,7 +507,7 @@ impl<'a> Decoder<'a> {
 
     fn ext_key(&self, ty: u8, data: &[u8]) -> R<String> {
         match ty {
-            0x00 => crate::util::small_string("undefined"),
+            0x00 => crate::util::copy("undefined"),
             0x42 => bigint::to_decimal_checked(bigint::canonical(data)),
             _ => Err(E_KEY),
         }
@@ -524,7 +575,7 @@ impl<'a> Decoder<'a> {
     fn define_record(&mut self, id_byte: u8, stack: &mut Vec<Frame>) -> R<()> {
         let keys = self.parse_keys_array()?;
         let key_count = keys.len();
-        let shape_id = self.shapes.intern_keys(&keys)?;
+        let shape_id = self.shapes.intern_keys(keys)?;
         match self.mode {
             DecodeMode::Normal => {
                 let idx = (id_byte & 0x3f) as usize;
@@ -532,23 +583,12 @@ impl<'a> Decoder<'a> {
             }
             DecodeMode::Sequential => {
                 let idx = (id_byte & 0x3f) as usize;
-                if idx >= 32 {
-                    return Err(E_REC);
-                }
-                let enc = self.shapes.shapes[shape_id as usize].enc.clone();
-                self.seq_dec.set_slot(
-                    idx,
-                    SlotKeys {
-                        keys,
-                        enc,
-                        cached: Some(shape_id),
-                    },
-                );
+                define_seq_slot(self.shapes, self.seq_dec, idx, shape_id)?;
             }
             DecodeMode::Dict => {
                 let idx = (id_byte & 0x3f) as usize;
                 if idx < 32 {
-                    self.dict_dec.shared_override.insert(idx, shape_id);
+                    self.dict_dec.set_shared_override(idx, shape_id)?;
                 } else {
                     self.dict_dec.own[idx - 32] = Some(shape_id);
                 }
@@ -858,78 +898,169 @@ impl<'a> Decoder<'a> {
     }
 }
 
+fn i64_key(v: i64) -> R<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    crate::util::reserve(&mut out, 20)?;
+    write!(out, "{}", v).map_err(|_| E_ALLOC)?;
+    Ok(out)
+}
+
+struct FallibleWriter<'a>(&'a mut Vec<u8>);
+
+impl std::io::Write for FallibleWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.try_reserve(buf.len()).is_err() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "alloc"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// JS Number.prototype.toString for map keys: shortest round-trip decimal
 /// digits (via serde_json/ryu) formatted with ECMAScript's fixed/exponent cutoffs.
-fn js_number_string(v: f64) -> String {
+fn js_number_string(v: f64) -> R<String> {
     if v.is_nan() {
-        return "NaN".to_string();
+        return crate::util::copy("NaN");
     }
     if v == f64::INFINITY {
-        return "Infinity".to_string();
+        return crate::util::copy("Infinity");
     }
     if v == f64::NEG_INFINITY {
-        return "-Infinity".to_string();
+        return crate::util::copy("-Infinity");
     }
     if v == 0.0 {
-        return "0".to_string();
+        return crate::util::copy("0");
     }
-    let s = serde_json::to_string(&v).unwrap_or_else(|_| v.to_string());
-    let (neg, body) = match s.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, s.as_str()),
-    };
-    let (mant, exp10) = match body.find(['e', 'E']) {
+    let mut raw = Vec::new();
+    serde_json::to_writer(FallibleWriter(&mut raw), &v).map_err(|_| E_ALLOC)?;
+    let neg = raw.first() == Some(&b'-');
+    let body = if neg { &raw[1..] } else { &raw[..] };
+    let (mant, exp10) = match body.iter().position(|&c| c == b'e' || c == b'E') {
         Some(ep) => {
-            let e = body[ep + 1..].parse::<i32>().unwrap_or(0);
+            let e_text = std::str::from_utf8(&body[ep + 1..]).map_err(|_| E_ALLOC)?;
+            let e = e_text.parse::<i32>().map_err(|_| E_ALLOC)?;
             (&body[..ep], e)
         }
         None => (body, 0i32),
     };
-    let point = mant.find('.').unwrap_or(mant.len()) as i32;
-    let mut digits: String = mant.chars().filter(|c| *c != '.').collect();
-    let lead = digits.bytes().take_while(|b| *b == b'0').count();
-    if lead == digits.len() {
-        return "0".to_string();
+    let point = mant.iter().position(|&c| c == b'.').unwrap_or(mant.len()) as i32;
+    let mut digits: Vec<u8> = Vec::new();
+    if digits.try_reserve(mant.len()).is_err() {
+        return Err(E_ALLOC);
     }
-    digits.drain(..lead);
-    while digits.ends_with('0') {
+    for &c in mant {
+        if c != b'.' {
+            digits.push(c);
+        }
+    }
+    let lead = digits.iter().take_while(|&&c| c == b'0').count();
+    if lead == digits.len() {
+        return crate::util::copy("0");
+    }
+    if lead > 0 {
+        let len = digits.len() - lead;
+        digits.copy_within(lead.., 0);
+        digits.truncate(len);
+    }
+    while digits.last() == Some(&b'0') {
         digits.pop();
     }
     let k = digits.len() as i32;
     let n = point - lead as i32 + exp10;
     let sign = if neg { "-" } else { "" };
+    let dstr = std::str::from_utf8(&digits).map_err(|_| E_ALLOC)?;
     if n >= k && n <= 21 {
-        let mut out = String::with_capacity(sign.len() + n as usize);
+        let cap = match (sign.len()).checked_add(n as usize) {
+            Some(v) => v,
+            None => return Err(E_ALLOC),
+        };
+        let mut out = String::new();
+        if out.try_reserve(cap).is_err() {
+            return Err(E_ALLOC);
+        }
         out.push_str(sign);
-        out.push_str(&digits);
+        out.push_str(dstr);
         for _ in 0..(n - k) {
             out.push('0');
         }
-        out
+        Ok(out)
     } else if n > 0 && n <= 21 {
         let cut = n as usize;
-        format!("{}{}.{}", sign, &digits[..cut], &digits[cut..])
+        let cap = match sign.len().checked_add(k as usize + 1) {
+            Some(v) => v,
+            None => return Err(E_ALLOC),
+        };
+        let mut out = String::new();
+        if out.try_reserve(cap).is_err() {
+            return Err(E_ALLOC);
+        }
+        out.push_str(sign);
+        out.push_str(&dstr[..cut]);
+        out.push('.');
+        out.push_str(&dstr[cut..]);
+        Ok(out)
     } else if n > -6 && n <= 0 {
-        let mut out = String::with_capacity(sign.len() + 2 + (-n) as usize + digits.len());
+        let zeros = (-n) as usize;
+        let cap = match sign
+            .len()
+            .checked_add(2)
+            .and_then(|v| v.checked_add(zeros))
+            .and_then(|v| v.checked_add(k as usize))
+        {
+            Some(v) => v,
+            None => return Err(E_ALLOC),
+        };
+        let mut out = String::new();
+        if out.try_reserve(cap).is_err() {
+            return Err(E_ALLOC);
+        }
         out.push_str(sign);
         out.push_str("0.");
-        for _ in 0..(-n) {
+        for _ in 0..zeros {
             out.push('0');
         }
-        out.push_str(&digits);
-        out
+        out.push_str(dstr);
+        Ok(out)
     } else {
         let exp = n - 1;
-        let mant = if k == 1 {
-            digits
-        } else {
-            format!("{}.{}", &digits[..1], &digits[1..])
+        let exp_str = i64_key(exp as i64)?;
+        let exp_sign = if exp >= 0 { 1usize } else { 0 };
+        let mant_extra = if k == 1 { 0usize } else { 1usize };
+        let cap = match sign
+            .len()
+            .checked_add(k as usize)
+            .and_then(|v| v.checked_add(mant_extra))
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_add(exp_sign))
+            .and_then(|v| v.checked_add(exp_str.len()))
+        {
+            Some(v) => v,
+            None => return Err(E_ALLOC),
         };
-        if exp >= 0 {
-            format!("{}{}e+{}", sign, mant, exp)
-        } else {
-            format!("{}{}e{}", sign, mant, exp)
+        let mut out = String::new();
+        if out.try_reserve(cap).is_err() {
+            return Err(E_ALLOC);
         }
+        out.push_str(sign);
+        if k == 1 {
+            out.push_str(dstr);
+        } else {
+            out.push_str(&dstr[..1]);
+            out.push('.');
+            out.push_str(&dstr[1..]);
+        }
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exp_str);
+        Ok(out)
     }
 }
 
@@ -1038,7 +1169,7 @@ fn decode_root_slow(
             }
             Action::FinishMap(at, keys) => {
                 stack.pop();
-                let shape_id = dec.shapes.intern_keys(&keys)?;
+                let shape_id = dec.shapes.intern_keys(keys)?;
                 if shape_id as usize > MAX_PAYLOAD {
                     return Err(E_TAPE);
                 }
@@ -1127,6 +1258,9 @@ pub fn decode_one_from_mp(
         if mode == DecodeMode::Sequential {
             codec.seq_dec.rollback_undo();
         }
+        if codec.shapes.is_over() {
+            codec.clear_shapes();
+        }
     } else if mode == DecodeMode::Sequential {
         codec.seq_dec.commit_undo();
     }
@@ -1210,7 +1344,7 @@ fn decode_frame_inner(
     mp: &mut Vec<u8>,
 ) -> R<()> {
     codec.clear_tape();
-    if codec.shapes.over {
+    if codec.shapes.over || codec.shapes.is_over() {
         codec.clear_shapes();
     }
     if mode == DecodeMode::Dict {
@@ -1219,27 +1353,33 @@ fn decode_frame_inner(
         }
         codec.dict_dec.shared_override.clear();
     }
-    let (header_size, s0, s1) = crate::lz4::parse_frame_header(frame).map_err(|e| {
-        if e == crate::error::E_HEADER {
-            crate::error::E_HEADER
-        } else {
-            crate::error::E_LZ4
+    let res = (|| -> R<()> {
+        let (header_size, s0, s1) = crate::lz4::parse_frame_header(frame).map_err(|e| {
+            if e == crate::error::E_HEADER {
+                crate::error::E_HEADER
+            } else {
+                crate::error::E_LZ4
+            }
+        })?;
+        // Keep the initialized high-water length: LZ4 overwrites every byte of
+        // `mp[..s0]`, so only bytes beyond the previous length need zeroing.
+        if mp.len() < s0 {
+            if mp.try_reserve(s0 - mp.len()).is_err() {
+                return Err(E_ALLOC);
+            }
+            mp.resize(s0, 0);
         }
-    })?;
-    // Keep the initialized high-water length: LZ4 overwrites every byte of
-    // `mp[..s0]`, so only bytes beyond the previous length need zeroing.
-    if mp.len() < s0 {
-        if mp.try_reserve(s0 - mp.len()).is_err() {
-            return Err(E_ALLOC);
+        let compressed = &frame[header_size..header_size + s1];
+        let written = crate::lz4::decompress_into_checked(compressed, &mut mp[..s0])?;
+        if written != s0 {
+            return Err(crate::error::E_LZ4);
         }
-        mp.resize(s0, 0);
+        let n = decode_mp_into_tape(codec, &mp[..s0], mode, false)?;
+        debug_assert_eq!(n, 1);
+        Ok(())
+    })();
+    if res.is_err() && codec.shapes.is_over() {
+        codec.clear_shapes();
     }
-    let compressed = &frame[header_size..header_size + s1];
-    let written = crate::lz4::decompress_into_checked(compressed, &mut mp[..s0])?;
-    if written != s0 {
-        return Err(crate::error::E_LZ4);
-    }
-    let n = decode_mp_into_tape(codec, &mp[..s0], mode, false)?;
-    debug_assert_eq!(n, 1);
-    Ok(())
+    res
 }

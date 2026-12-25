@@ -76,30 +76,35 @@ type Codec struct {
 
 // New creates a Codec with a fresh WASM instance over the shared compiled
 // module.
-func New() (*Codec, error) {
+func (c *Codec) initInstance() error {
 	rt, compiled, err := loadCore()
 	if err != nil {
-		return nil, fmt.Errorf("jserial: compile core: %w", err)
+		return fmt.Errorf("jserial: compile core: %w", err)
 	}
-	ctx := context.Background()
-	mod, err := rt.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithName(""))
+	mod, err := rt.InstantiateModule(c.ctx, compiled, wazero.NewModuleConfig().WithName(""))
 	if err != nil {
-		return nil, fmt.Errorf("jserial: instantiate core: %w", err)
+		return fmt.Errorf("jserial: instantiate core: %w", err)
 	}
 	mem := mod.Memory()
 	if mem == nil {
-		_ = mod.Close(ctx)
-		return nil, errors.New("jserial: core module has no memory")
+		_ = mod.Close(c.ctx)
+		return errors.New("jserial: core module has no memory")
 	}
-	c := &Codec{ctx: ctx, module: mod, mem: mem}
+	c.module = mod
+	c.mem = mem
+	c.retPtr = 0
+	c.inPtr = 0
+	c.inCap = 0
 	ret, err := c.call("js_alloc", 72)
 	if err != nil {
-		_ = mod.Close(ctx)
-		return nil, err
+		if c.module != nil {
+			_ = c.dropInstance()
+		}
+		return err
 	}
 	if uint32(ret) == 0 {
-		_ = mod.Close(ctx)
-		return nil, errors.New("jserial: core allocation failed")
+		_ = c.dropInstance()
+		return errors.New("jserial: core allocation failed")
 	}
 	c.retPtr = uint32(ret)
 	// Go has no extension callbacks: reject custom extension types by name.
@@ -109,23 +114,50 @@ func New() (*Codec, error) {
 	}
 	ptr, err := c.writeInput(extKinds)
 	if err != nil {
-		_ = mod.Close(ctx)
-		return nil, err
+		if c.module != nil {
+			_ = c.dropInstance()
+		}
+		return err
 	}
 	status, err := c.call("js_ext_set", uint64(ptr), uint64(len(extKinds)))
 	if err != nil {
-		_ = mod.Close(ctx)
-		return nil, err
+		if c.module != nil {
+			_ = c.dropInstance()
+		}
+		return err
 	}
 	if uint32(status) != 0 {
-		_ = mod.Close(ctx)
-		return nil, fmt.Errorf("jserial: extension kinds failed: %d", status)
+		_ = c.dropInstance()
+		return fmt.Errorf("jserial: extension kinds failed: %d", status)
+	}
+	return nil
+}
+
+// New creates a Codec with a fresh WASM instance over the shared compiled
+// module.
+func New() (*Codec, error) {
+	c := &Codec{ctx: context.Background()}
+	if err := c.initInstance(); err != nil {
+		return nil, err
 	}
 	return c, nil
 }
 
 // Close releases the Codec's WASM instance. It is safe to call more than
 // once.
+func (c *Codec) dropInstance() error {
+	mod := c.module
+	c.module = nil
+	c.mem = nil
+	c.retPtr = 0
+	c.inPtr = 0
+	c.inCap = 0
+	if mod == nil {
+		return nil
+	}
+	return mod.Close(context.Background())
+}
+
 func (c *Codec) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -133,29 +165,32 @@ func (c *Codec) Close() error {
 		return nil
 	}
 	c.closed = true
-	if c.module == nil {
-		return nil
-	}
-	err := c.module.Close(context.Background())
-	c.module = nil
-	c.mem = nil
-	return err
+	return c.dropInstance()
 }
 
 func (c *Codec) checkOpen() error {
-	if c.closed || c.module == nil {
+	if c.closed {
 		return errClosed
+	}
+	if c.module == nil {
+		if err := c.initInstance(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 func (c *Codec) call(name string, args ...uint64) (uint64, error) {
+	if c.module == nil {
+		return 0, errClosed
+	}
 	fn := c.module.ExportedFunction(name)
 	if fn == nil {
 		return 0, fmt.Errorf("jserial: core export %s is missing", name)
 	}
 	res, err := fn.Call(c.ctx, args...)
 	if err != nil {
+		_ = c.dropInstance()
 		return 0, fmt.Errorf("jserial: core %s trap: %w", name, err)
 	}
 	if len(res) == 0 {

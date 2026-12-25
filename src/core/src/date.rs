@@ -1,5 +1,7 @@
 //! msgpack timestamp (ext 0xff) and ISO-8601 formatting for JSON text.
 
+use crate::error::{E_ALLOC, R};
+
 pub const MAX_DATE_MS: f64 = 8_640_000_000_000_000.0;
 
 /// Encode milliseconds since epoch (NaN = invalid date) as msgpackr's timestamp ext.
@@ -73,8 +75,12 @@ pub fn clip_time(ms: f64) -> Option<i64> {
 
 /// Format milliseconds as an ISO-8601 UTC string (`toISOString` shape).
 /// Returns None for invalid / out-of-range dates.
-pub fn iso_string(ms: f64) -> Option<String> {
-    let t = clip_time(ms)?;
+pub fn iso_string(ms: f64) -> R<Option<String>> {
+    use std::fmt::Write as _;
+    let t = match clip_time(ms) {
+        Some(t) => t,
+        None => return Ok(None),
+    };
     let days = t.div_euclid(86_400_000);
     let rem = t.rem_euclid(86_400_000);
     let hour = rem / 3_600_000;
@@ -82,17 +88,31 @@ pub fn iso_string(ms: f64) -> Option<String> {
     let second = (rem / 1000) % 60;
     let milli = rem % 1000;
     let (year, month, day) = civil_from_days(days);
-    let year_str = if (0..=9999).contains(&year) {
-        format!("{:04}", year)
+    let mut out = String::new();
+    out.try_reserve(40).map_err(|_| E_ALLOC)?;
+    if (0..=9999).contains(&year) {
+        write!(
+            out,
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            year, month, day, hour, minute, second, milli
+        )
+        .map_err(|_| E_ALLOC)?;
     } else if year < 0 {
-        format!("-{:06}", -year)
+        write!(
+            out,
+            "-{:06}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            -year, month, day, hour, minute, second, milli
+        )
+        .map_err(|_| E_ALLOC)?;
     } else {
-        format!("+{:06}", year)
-    };
-    Some(format!(
-        "{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        year_str, month, day, hour, minute, second, milli
-    ))
+        write!(
+            out,
+            "+{:06}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            year, month, day, hour, minute, second, milli
+        )
+        .map_err(|_| E_ALLOC)?;
+    }
+    Ok(Some(out))
 }
 
 /// Howard Hinnant's civil_from_days: days since 1970-01-01 -> (year, month 1-12, day 1-31).

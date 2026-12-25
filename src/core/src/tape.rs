@@ -11,6 +11,7 @@
 //!   0x200) instead has two raw u32 words (byte length, address in the unpacked
 //!   msgpack buffer) and consumes no bytes from `b`.
 
+use crate::error::{E_ALLOC, E_REC};
 use crate::shape::ShapeCache;
 use crate::util::hdr;
 use std::collections::HashMap;
@@ -109,6 +110,7 @@ impl Default for SeqEnc {
 pub struct SeqDec {
     pub slots: Vec<Option<SlotKeys>>,
     undo: Vec<(usize, Option<SlotKeys>)>,
+    undo_mask: u32,
 }
 
 impl Default for SeqDec {
@@ -116,26 +118,41 @@ impl Default for SeqDec {
         Self {
             slots: (0..32).map(|_| None).collect(),
             undo: Vec::new(),
+            undo_mask: 0,
         }
     }
 }
 
 impl SeqDec {
     #[inline]
-    pub fn set_slot(&mut self, idx: usize, value: SlotKeys) {
-        let old = self.slots[idx].replace(value);
-        self.undo.push((idx, old));
+    pub fn set_slot(&mut self, idx: usize, value: SlotKeys) -> crate::error::R<()> {
+        if idx >= 32 || idx >= self.slots.len() {
+            return Err(E_REC);
+        }
+        let bit = 1u32 << idx;
+        if self.undo_mask & bit == 0 {
+            if self.undo.try_reserve(1).is_err() {
+                return Err(E_ALLOC);
+            }
+            let old = self.slots[idx].take();
+            self.undo.push((idx, old));
+            self.undo_mask |= bit;
+        }
+        self.slots[idx] = Some(value);
+        Ok(())
     }
 
     #[inline]
     pub fn commit_undo(&mut self) {
         self.undo.clear();
+        self.undo_mask = 0;
     }
 
     pub fn rollback_undo(&mut self) {
         while let Some((idx, old)) = self.undo.pop() {
             self.slots[idx] = old;
         }
+        self.undo_mask = 0;
     }
 }
 
@@ -160,6 +177,16 @@ pub struct DictDecFrame {
     pub own: Vec<Option<u32>>,
     /// Temporary overrides for shared slots (ids 0x40..0x5f) defined inline.
     pub shared_override: HashMap<usize, u32>,
+}
+
+impl DictDecFrame {
+    pub fn set_shared_override(&mut self, idx: usize, shape_id: u32) -> crate::error::R<()> {
+        if self.shared_override.try_reserve(1).is_err() {
+            return Err(E_ALLOC);
+        }
+        self.shared_override.insert(idx, shape_id);
+        Ok(())
+    }
 }
 
 impl Default for DictDecFrame {
@@ -371,7 +398,7 @@ impl Codec {
     }
 
     /// Intern keys into the bounded cache, returning an id (existing or new).
-    pub fn intern_keys(&mut self, keys: &[String]) -> crate::error::R<u32> {
+    pub fn intern_keys(&mut self, keys: Vec<String>) -> crate::error::R<u32> {
         self.shapes.intern_keys(keys)
     }
 
@@ -392,7 +419,7 @@ impl Codec {
         let id = if let Some(&id) = self.shapes.by_enc.get(enc) {
             id
         } else {
-            self.shapes.intern_keys(keys)?
+            self.shapes.intern_keys_cloned(keys)?
         };
         *cached = Some(id);
         Ok(id)

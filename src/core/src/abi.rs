@@ -384,11 +384,12 @@ pub extern "C" fn js_shape(ptr: *const u8, len: usize) -> u32 {
         unsafe { std::slice::from_raw_parts(ptr, len) }
     };
     let keys: Vec<String> = match crate::json::parse_json_key_array(bytes) {
-        Some(v) => v,
-        None => return u32::MAX,
+        Ok(Some(v)) => v,
+        Ok(None) => return u32::MAX,
+        Err(_) => return u32::MAX,
     };
     let c = codec();
-    match c.shapes.intern_keys(&keys) {
+    match c.shapes.intern_keys(keys) {
         Ok(id) => id,
         Err(_) => u32::MAX,
     }
@@ -401,7 +402,9 @@ pub extern "C" fn js_shape_keys(id: u32) -> u32 {
         Some(sh) => &sh.keys,
         None => return u32::MAX,
     };
-    crate::json::encode_json_key_array(keys, &mut c.aux);
+    if crate::json::encode_json_key_array(keys, &mut c.aux).is_err() {
+        return u32::MAX;
+    }
     c.aux.len() as u32
 }
 

@@ -1,15 +1,97 @@
 //! Small shared helpers for msgpack headers, strings, numbers and base64.
 
-use crate::error::{E_ALLOC, R};
+use crate::error::{E_ALLOC, E_UTF8, R};
 
-/// Copy a short static string into a new fallible `String`.
-pub fn small_string(s: &str) -> R<String> {
-    let mut out = String::new();
-    if out.try_reserve(s.len()).is_err() {
-        return Err(E_ALLOC);
+pub trait FallibleReserve {
+    fn try_reserve_more(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError>;
+}
+
+impl<T> FallibleReserve for Vec<T> {
+    #[inline]
+    fn try_reserve_more(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.try_reserve(additional)
     }
-    out.push_str(s);
-    Ok(out)
+}
+
+impl<K, V, S> FallibleReserve for std::collections::HashMap<K, V, S>
+where
+    K: std::hash::Hash + Eq,
+    S: std::hash::BuildHasher,
+{
+    #[inline]
+    fn try_reserve_more(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.try_reserve(additional)
+    }
+}
+
+impl FallibleReserve for String {
+    #[inline]
+    fn try_reserve_more(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.try_reserve(additional)
+    }
+}
+
+/// Fallibly reserve room for `additional` more elements/bytes.
+#[inline]
+pub fn reserve<V: FallibleReserve + ?Sized>(v: &mut V, additional: usize) -> R<()> {
+    v.try_reserve_more(additional).map_err(|_| E_ALLOC)
+}
+
+pub trait FallibleCopy {
+    type Output;
+
+    fn fallible_copy(&self) -> R<Self::Output>;
+}
+
+impl FallibleCopy for str {
+    type Output = String;
+
+    fn fallible_copy(&self) -> R<String> {
+        let mut out = String::new();
+        reserve(&mut out, self.len())?;
+        out.push_str(self);
+        Ok(out)
+    }
+}
+
+impl<T: Copy> FallibleCopy for [T] {
+    type Output = Vec<T>;
+
+    fn fallible_copy(&self) -> R<Vec<T>> {
+        let mut out = Vec::new();
+        reserve(&mut out, self.len())?;
+        out.extend_from_slice(self);
+        Ok(out)
+    }
+}
+
+/// Copy a slice or string into a new owned value, returning `E_ALLOC` on
+/// allocation failure instead of aborting.
+pub fn copy<C: FallibleCopy + ?Sized>(src: &C) -> R<C::Output> {
+    src.fallible_copy()
+}
+
+/// Convert sanitized bytes into an owned `String`, reusing owned buffers.
+pub fn cow_to_string(cow: std::borrow::Cow<'_, [u8]>) -> R<String> {
+    match cow {
+        std::borrow::Cow::Owned(bytes) => String::from_utf8(bytes).map_err(|_| E_UTF8),
+        std::borrow::Cow::Borrowed(bytes) => {
+            let s = std::str::from_utf8(bytes).map_err(|_| E_UTF8)?;
+            copy(s)
+        }
+    }
 }
 
 /// Write a msgpack header using the same choices as msgpackr:
@@ -131,25 +213,28 @@ pub fn str_end(s: &[u8], start: usize, units: usize) -> Option<usize> {
 
 /// Validate UTF-8 and return (valid bytes owned or borrowed slice, units).
 /// Invalid sequences become U+FFFD, matching WHATWG/TextDecoder replacement.
-pub fn sanitize_utf8(bytes: &[u8]) -> (std::borrow::Cow<'_, [u8]>, usize) {
+pub fn sanitize_utf8(bytes: &[u8]) -> R<(std::borrow::Cow<'_, [u8]>, usize)> {
     if bytes.is_ascii() {
-        return (std::borrow::Cow::Borrowed(bytes), bytes.len());
+        return Ok((std::borrow::Cow::Borrowed(bytes), bytes.len()));
     }
     match std::str::from_utf8(bytes) {
-        Ok(_) => (std::borrow::Cow::Borrowed(bytes), utf16_units(bytes)),
+        Ok(_) => Ok((std::borrow::Cow::Borrowed(bytes), utf16_units(bytes))),
         Err(_) => {
-            let mut out = String::with_capacity(bytes.len());
+            let mut out = String::new();
             let mut rest = bytes;
             loop {
                 match std::str::from_utf8(rest) {
                     Ok(valid) => {
+                        reserve(&mut out, valid.len())?;
                         out.push_str(valid);
                         break;
                     }
                     Err(e) => {
-                        let valid =
-                            unsafe { std::str::from_utf8_unchecked(&rest[..e.valid_up_to()]) };
-                        out.push_str(valid);
+                        let valid = &rest[..e.valid_up_to()];
+                        let s = std::str::from_utf8(valid).map_err(|_| E_UTF8)?;
+                        let need = s.len().checked_add(3).ok_or(E_ALLOC)?;
+                        reserve(&mut out, need)?;
+                        out.push_str(s);
                         out.push('\u{FFFD}');
                         let skip = e.error_len().unwrap_or(rest.len() - e.valid_up_to());
                         let next = e.valid_up_to() + skip;
@@ -161,14 +246,21 @@ pub fn sanitize_utf8(bytes: &[u8]) -> (std::borrow::Cow<'_, [u8]>, usize) {
                 }
             }
             let units = out.encode_utf16().count();
-            (std::borrow::Cow::Owned(out.into_bytes()), units)
+            Ok((std::borrow::Cow::Owned(out.into_bytes()), units))
         }
     }
 }
 
-pub fn base64_encode(data: &[u8]) -> Vec<u8> {
+pub fn base64_encode_into(data: &[u8], out: &mut Vec<u8>) -> R<()> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity((data.len() + 2) / 3 * 4);
+    let need = match data.len().checked_add(2) {
+        Some(v) => match (v / 3).checked_mul(4) {
+            Some(v) => v,
+            None => return Err(E_ALLOC),
+        },
+        None => return Err(E_ALLOC),
+    };
+    reserve(out, need)?;
     let mut i = 0;
     while i + 3 <= data.len() {
         let v = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | data[i + 2] as u32;
@@ -192,5 +284,5 @@ pub fn base64_encode(data: &[u8]) -> Vec<u8> {
         out.push(TABLE[(v >> 6) as usize & 63]);
         out.push(b'=');
     }
-    out
+    Ok(())
 }
