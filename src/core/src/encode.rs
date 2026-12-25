@@ -334,6 +334,14 @@ impl<'a> Enc<'a> {
                 TYPED => {
                     let raw_len = *self.w.get(i).ok_or(E_TAPE)?;
                     i += 1;
+                    if n == STR_BYTES {
+                        let len = raw_len as usize;
+                        let end = self.si.checked_add(len).ok_or(E_TAPE)?;
+                        let bytes = self.s.get(self.si..end).ok_or(E_TAPE)?;
+                        put_str(self.mp, bytes);
+                        self.si = end;
+                        continue;
+                    }
                     let len = raw_len as usize;
                     let code = n;
                     let end = self.bi.checked_add(len).ok_or(E_TAPE)?;

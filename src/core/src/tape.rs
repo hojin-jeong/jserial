@@ -9,7 +9,9 @@
 //! * `TYPED` (payload = type code) is followed by one raw u32 byte-length word
 //!   (not a tagged node), then the bytes from `b`. JS-host `BIN_REF` (code
 //!   0x200) instead has two raw u32 words (byte length, address in the unpacked
-//!   msgpack buffer) and consumes no bytes from `b`.
+//!   msgpack buffer) and consumes no bytes from `b`. JS-host `STR_BYTES` (code
+//!   0x203) has one raw u32 word (byte length) and consumes that many bytes from
+//!   `s` instead of `b`.
 
 use crate::error::{E_REC, R};
 use crate::shape::ShapeCache;
@@ -38,6 +40,10 @@ pub const MAX_PAYLOAD: usize = 0x0fff_ffff;
 
 /// TYPED code for a binary left in the unpacked msgpack buffer (JS host only).
 pub const BIN_REF: usize = 0x200;
+/// JS host writer only: a string already encoded in the utf8 lane. The
+/// following raw u32 word is its byte length; it consumes that many bytes from
+/// `s` instead of `b`.
+pub const STR_BYTES: usize = 0x203;
 /// JS host only: a normal-mode map whose keys stay on the tape. The word is
 /// followed by the pair count, then key (`STR`, `INT` or `F64`) and value of
 /// each pair.

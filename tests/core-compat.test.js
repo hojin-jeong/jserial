@@ -197,6 +197,16 @@ function makeValues () {
         escaped: '\\"\n\r\t\0',
         adjacent: ['\ud83d', '\ude00'],
         emoji: '😀🧪',
+        longLone: 'a\ud800b\udc00c'.repeat(60),
+        longSplit: [
+          'x'.repeat(255) + '\ud83d',
+          '\ude00' + 'y'.repeat(255),
+          'z'.repeat(300) + '\ud800',
+          '\udc00' + 'w'.repeat(300),
+          'a'.repeat(255) + '가',
+          'b'.repeat(255),
+        ],
+        asciiBoundary: ['a'.repeat(254), 'a'.repeat(255), 'a'.repeat(256), 'a'.repeat(257), '가'.repeat(255), '가'.repeat(256)],
       },
     },
     { name: 'loneSurrogateKey', value: { 'key\ud800tail': 1, normal: 2 } },
@@ -2650,6 +2660,9 @@ const REJECTED_WRITE_VALUES = {
   symbol: () => ({ f: Symbol('write symbol') }),
   fastPrefix: () => ({
     list: [true, false, null, undefined, new Date(1), { get g () { throw new Error('write fast list boom') } }, 1],
+  }),
+  longPrefix: () => ({
+    list: ['x'.repeat(300), '가'.repeat(300), { get g () { throw new Error('write long prefix boom') } }, 'y'.repeat(300)],
   }),
   setPrefix: () => ({
     set: new Set([1, 2, 3, true, null, undefined, { get g () { throw new Error('write set prefix boom') } }, 4]),
@@ -5558,6 +5571,14 @@ function makeWideCases () {
     {
       name: 'fast-array-error',
       value: [true, false, null, undefined, new Date(0), { get bad () { throw new Error('wide fast boom') } }, 1],
+    },
+    {
+      name: 'long-array',
+      value: ['x'.repeat(255) + '\ud83d', '\ude00' + 'y'.repeat(255), '한글'.repeat(300), 'abcdefgh '.repeat(300)],
+    },
+    {
+      name: 'long-array-error',
+      value: ['x'.repeat(300), '가'.repeat(300), { get bad () { throw new Error('wide long boom') } }, 'y'.repeat(300)],
     },
   ]
 }

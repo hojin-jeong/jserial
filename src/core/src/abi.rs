@@ -42,6 +42,9 @@
 //!     bytes. Later references to the record are `OBJ` nodes with payload
 //!     `WIDE_SHAPE | ordinal`, where the ordinal counts `WIDE_REC` nodes in
 //!     tape order.
+//!   - 0x203 STR_BYTES (JS-host writer only): the raw word is the UTF-8 byte
+//!     length; it consumes that many bytes from `s` instead of `b` and
+//!     encodes a msgpack str without scanning the string for its end.
 //! * 14 MAP: payload is pair count; followed by `2 * count` nodes key,value
 //! * 15 EXT: payload is extension type; followed by exactly one value node
 //!   (Set/Error/RegExp/custom extension payload; write extensions encode as
