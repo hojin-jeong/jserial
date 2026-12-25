@@ -1273,28 +1273,25 @@ fn decode_frame_inner(
         }
         codec.dict_dec.shared_override.clear();
     }
-    let res = (|| -> R<()> {
-        let (header_size, s0, s1) = crate::lz4::parse_frame_header(frame).map_err(|e| {
-            if e == crate::error::E_HEADER {
-                crate::error::E_HEADER
-            } else {
-                crate::error::E_LZ4
-            }
-        })?;
-        // Keep the initialized high-water length: LZ4 overwrites every byte of
-        // `mp[..s0]`, so only bytes beyond the previous length need zeroing.
-        if mp.len() < s0 {
-            reserve(mp, s0 - mp.len())?;
-            mp.resize(s0, 0);
+    let (header_size, s0, s1) = crate::lz4::parse_frame_header(frame).map_err(|e| {
+        if e == crate::error::E_HEADER {
+            crate::error::E_HEADER
+        } else {
+            crate::error::E_LZ4
         }
-        let compressed = &frame[header_size..header_size + s1];
-        let written = crate::lz4::decompress_into_checked(compressed, &mut mp[..s0])?;
-        if written != s0 {
-            return Err(crate::error::E_LZ4);
-        }
-        let n = decode_mp_into_tape(codec, &mp[..s0], mode, false)?;
-        debug_assert_eq!(n, 1);
-        Ok(())
-    })();
-    res
+    })?;
+    // Keep the initialized high-water length: LZ4 overwrites every byte of
+    // `mp[..s0]`, so only bytes beyond the previous length need zeroing.
+    if mp.len() < s0 {
+        reserve(mp, s0 - mp.len())?;
+        mp.resize(s0, 0);
+    }
+    let compressed = &frame[header_size..header_size + s1];
+    let written = crate::lz4::decompress_into_checked(compressed, &mut mp[..s0])?;
+    if written != s0 {
+        return Err(crate::error::E_LZ4);
+    }
+    let n = decode_mp_into_tape(codec, &mp[..s0], mode, false)?;
+    debug_assert_eq!(n, 1);
+    Ok(())
 }

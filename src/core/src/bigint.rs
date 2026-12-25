@@ -5,6 +5,7 @@ use crate::error::{E_ALLOC, R};
 use crate::util::{copy, reserve};
 
 const BASE: u64 = 1_000_000_000;
+const WORD: u64 = 1 << 32;
 const MUL_BLOCK: usize = 18;
 const KARATSUBA_MIN: usize = 96;
 const CONVERT_LEAF: usize = 64;
@@ -122,10 +123,12 @@ fn trim(v: &mut Vec<u32>) {
     }
 }
 
-/// Blocked schoolbook multiplication in base 1e9. Each block accumulates at
-/// most `MUL_BLOCK` products per digit before normalizing, so every `u64`
-/// accumulator stays below `18 * (1e9 - 1)^2 + 1e9 < u64::MAX`.
-fn mul_school(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
+/// Blocked schoolbook multiplication in base `B`. In base 1e9 each digit
+/// accumulates at most `MUL_BLOCK` rows, plus the incoming carry:
+/// `18*(1e9-1)^2 + 19*1e9 < u64::MAX`. In base 2^32 one row is normalized
+/// at a time; the worst-case normalized sum is
+/// `(2^32-1) + (2^32-1)^2 + (2^32-1) = 2^64 - 1`, which fits `u64`.
+fn mul_school<const B: u64>(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
     if a.is_empty() || b.is_empty() {
         return Ok(Vec::new());
     }
@@ -133,9 +136,10 @@ fn mul_school(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
     let mut acc: Vec<u64> = Vec::new();
     reserve(&mut acc, n)?;
     acc.resize(n, 0);
+    let block = if B == BASE { MUL_BLOCK } else { 1 };
     let mut i = 0usize;
     while i < a.len() {
-        let end = (i + MUL_BLOCK).min(a.len());
+        let end = (i + block).min(a.len());
         for r in i..end {
             let ar = a[r] as u64;
             if ar == 0 {
@@ -150,14 +154,14 @@ fn mul_school(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
         let mut k = i;
         while k < hi {
             let cur = acc[k] + carry;
-            acc[k] = cur % BASE;
-            carry = cur / BASE;
+            acc[k] = cur % B;
+            carry = cur / B;
             k += 1;
         }
         while carry > 0 {
             let cur = acc[k] + carry;
-            acc[k] = cur % BASE;
-            carry = cur / BASE;
+            acc[k] = cur % B;
+            carry = cur / B;
             k += 1;
         }
         i = end;
@@ -171,7 +175,7 @@ fn mul_school(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
     Ok(out)
 }
 
-fn add_slices(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
+fn add_slices<const B: u64>(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
     let n = a.len().max(b.len());
     let mut out = alloc_zero(n + 1)?;
     let mut carry = 0u64;
@@ -179,8 +183,8 @@ fn add_slices(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
         let x = if i < a.len() { a[i] as u64 } else { 0 };
         let y = if i < b.len() { b[i] as u64 } else { 0 };
         let mut v = x + y + carry;
-        if v >= BASE {
-            v -= BASE;
+        if v >= B {
+            v -= B;
             carry = 1;
         } else {
             carry = 0;
@@ -192,13 +196,13 @@ fn add_slices(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
     Ok(out)
 }
 
-fn sub_assign(a: &mut Vec<u32>, b: &[u32]) {
+fn sub_assign<const B: u64>(a: &mut Vec<u32>, b: &[u32]) {
     let mut borrow = 0i64;
     for i in 0..a.len() {
         let bi = if i < b.len() { b[i] as i64 } else { 0 };
         let mut v = a[i] as i64 - bi - borrow;
         if v < 0 {
-            v += BASE as i64;
+            v += B as i64;
             borrow = 1;
         } else {
             borrow = 0;
@@ -209,7 +213,7 @@ fn sub_assign(a: &mut Vec<u32>, b: &[u32]) {
     trim(a);
 }
 
-fn add_shifted(out: &mut [u32], src: &[u32], shift: usize) {
+fn add_shifted<const B: u64>(out: &mut [u32], src: &[u32], shift: usize) {
     if src.is_empty() {
         return;
     }
@@ -217,8 +221,8 @@ fn add_shifted(out: &mut [u32], src: &[u32], shift: usize) {
     for (i, &v) in src.iter().enumerate() {
         let idx = shift + i;
         let mut cur = out[idx] as u64 + v as u64 + carry;
-        if cur >= BASE {
-            cur -= BASE;
+        if cur >= B {
+            cur -= B;
             carry = 1;
         } else {
             carry = 0;
@@ -228,8 +232,8 @@ fn add_shifted(out: &mut [u32], src: &[u32], shift: usize) {
     let mut idx = shift + src.len();
     while carry > 0 {
         let cur = out[idx] as u64 + carry;
-        if cur >= BASE {
-            out[idx] = (cur - BASE) as u32;
+        if cur >= B {
+            out[idx] = (cur - B) as u32;
             carry = 1;
         } else {
             out[idx] = cur as u32;
@@ -239,13 +243,13 @@ fn add_shifted(out: &mut [u32], src: &[u32], shift: usize) {
     }
 }
 
-/// Karatsuba multiplication in base 1e9 with schoolbook leaves.
-fn mul(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
+/// Karatsuba multiplication in base `B` with schoolbook leaves.
+fn mul<const B: u64>(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
     if a.is_empty() || b.is_empty() {
         return Ok(Vec::new());
     }
     if a.len().min(b.len()) <= KARATSUBA_MIN {
-        return mul_school(a, b);
+        return mul_school::<B>(a, b);
     }
     let m = a.len().max(b.len()) / 2;
     let (a0, a1) = if a.len() > m {
@@ -258,57 +262,57 @@ fn mul(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
     } else {
         (b, &[][..])
     };
-    let z0 = mul(a0, b0)?;
-    let z2 = mul(a1, b1)?;
-    let s1 = add_slices(a0, a1)?;
-    let s2 = add_slices(b0, b1)?;
-    let mut z1 = mul(&s1, &s2)?;
-    sub_assign(&mut z1, &z0);
-    sub_assign(&mut z1, &z2);
+    let z0 = mul::<B>(a0, b0)?;
+    let z2 = mul::<B>(a1, b1)?;
+    let s1 = add_slices::<B>(a0, a1)?;
+    let s2 = add_slices::<B>(b0, b1)?;
+    let mut z1 = mul::<B>(&s1, &s2)?;
+    sub_assign::<B>(&mut z1, &z0);
+    sub_assign::<B>(&mut z1, &z2);
     let end = z0.len().max(m + z1.len()).max(2 * m + z2.len());
     let mut out = alloc_zero(end + 2)?;
-    add_shifted(&mut out, &z0, 0);
-    add_shifted(&mut out, &z1, m);
-    add_shifted(&mut out, &z2, 2 * m);
+    add_shifted::<B>(&mut out, &z0, 0);
+    add_shifted::<B>(&mut out, &z1, m);
+    add_shifted::<B>(&mut out, &z2, 2 * m);
     trim(&mut out);
     Ok(out)
 }
 
-/// Convert little-endian base-2^32 limbs into base 1e9 for a short value.
-fn convert_small(a: &[u32]) -> R<Vec<u32>> {
+/// Convert little-endian base-`A` limbs into base `B` for a short value.
+fn convert_small<const A: u64, const B: u64>(a: &[u32]) -> R<Vec<u32>> {
     let mut out: Vec<u32> = Vec::new();
     reserve(&mut out, a.len() * 2 + 2)?;
     for &limb in a.iter().rev() {
         let mut carry = limb as u64;
         for o in out.iter_mut() {
-            let v = (*o as u64) * 4_294_967_296 + carry;
-            *o = (v % BASE) as u32;
-            carry = v / BASE;
+            let v = (*o as u64) * A + carry;
+            *o = (v % B) as u32;
+            carry = v / B;
         }
         while carry > 0 {
             reserve(&mut out, 1)?;
-            out.push((carry % BASE) as u32);
-            carry /= BASE;
+            out.push((carry % B) as u32);
+            carry /= B;
         }
     }
     trim(&mut out);
     Ok(out)
 }
 
-/// Recursive split of base-2^32 limbs into base 1e9 using precomputed
-/// `pows[k] = (2^32)^(2^k)`.
-fn convert(a: &[u32], pows: &[Vec<u32>]) -> R<Vec<u32>> {
+/// Recursive split of base-`A` limbs into base `B` using precomputed
+/// `pows[k] = A^(2^k)`.
+fn convert<const A: u64, const B: u64>(a: &[u32], pows: &[Vec<u32>]) -> R<Vec<u32>> {
     if a.is_empty() {
         return Ok(Vec::new());
     }
     if a.len() <= CONVERT_LEAF {
-        return convert_small(a);
+        return convert_small::<A, B>(a);
     }
     let k = usize::BITS as usize - 1 - (a.len() - 1).leading_zeros() as usize;
     let m = 1usize << k;
-    let lo = convert(&a[..m], pows)?;
-    let hi = convert(&a[m..], pows)?;
-    let mut prod = mul(&hi, &pows[k])?;
+    let lo = convert::<A, B>(&a[..m], pows)?;
+    let hi = convert::<A, B>(&a[m..], pows)?;
+    let mut prod = mul::<B>(&hi, &pows[k])?;
     if prod.len() < lo.len() {
         let add = lo.len() - prod.len();
         reserve(&mut prod, add)?;
@@ -317,8 +321,8 @@ fn convert(a: &[u32], pows: &[Vec<u32>]) -> R<Vec<u32>> {
     let mut carry = 0u64;
     for i in 0..lo.len() {
         let mut v = prod[i] as u64 + lo[i] as u64 + carry;
-        if v >= BASE {
-            v -= BASE;
+        if v >= B {
+            v -= B;
             carry = 1;
         } else {
             carry = 0;
@@ -328,8 +332,8 @@ fn convert(a: &[u32], pows: &[Vec<u32>]) -> R<Vec<u32>> {
     let mut idx = lo.len();
     while carry > 0 && idx < prod.len() {
         let v = prod[idx] as u64 + carry;
-        if v >= BASE {
-            prod[idx] = (v - BASE) as u32;
+        if v >= B {
+            prod[idx] = (v - B) as u32;
             carry = 1;
         } else {
             prod[idx] = v as u32;
@@ -343,6 +347,28 @@ fn convert(a: &[u32], pows: &[Vec<u32>]) -> R<Vec<u32>> {
     }
     trim(&mut prod);
     Ok(prod)
+}
+
+/// Change the base of little-endian limbs from `A` to `B`.
+fn rebase<const A: u64, const B: u64>(a: &[u32]) -> R<Vec<u32>> {
+    if a.len() <= CONVERT_LEAF {
+        return convert_small::<A, B>(a);
+    }
+    let max_k = usize::BITS as usize - 1 - (a.len() - 1).leading_zeros() as usize;
+    let mut pows: Vec<Vec<u32>> = Vec::new();
+    reserve(&mut pows, max_k + 1)?;
+    let mut p0: Vec<u32> = Vec::new();
+    reserve(&mut p0, 2)?;
+    p0.push((A % B) as u32);
+    if A >= B {
+        p0.push((A / B) as u32);
+    }
+    pows.push(p0);
+    for k in 0..max_k {
+        let sq = mul::<B>(&pows[k], &pows[k])?;
+        pows.push(sq);
+    }
+    convert::<A, B>(a, &pows)
 }
 
 /// Decimal text of a canonical two's-complement value, fallibly.
@@ -416,22 +442,7 @@ pub fn to_decimal_checked(bytes: &[u8]) -> R<String> {
     while bin.last() == Some(&0) {
         bin.pop();
     }
-    let limbs = if bin.len() <= CONVERT_LEAF {
-        convert_small(&bin)?
-    } else {
-        let max_k = usize::BITS as usize - 1 - (bin.len() - 1).leading_zeros() as usize;
-        let mut pows: Vec<Vec<u32>> = Vec::new();
-        reserve(&mut pows, max_k + 1)?;
-        let mut p0: Vec<u32> = Vec::new();
-        reserve(&mut p0, 2)?;
-        p0.extend_from_slice(&[294_967_296, 4]);
-        pows.push(p0);
-        for k in 0..max_k {
-            let sq = mul(&pows[k], &pows[k])?;
-            pows.push(sq);
-        }
-        convert(&bin, &pows)?
-    };
+    let limbs = rebase::<WORD, BASE>(&bin)?;
     let cap = match limbs.len().checked_mul(9).and_then(|v| v.checked_add(1)) {
         Some(v) => v,
         None => return Err(E_ALLOC),
@@ -506,43 +517,17 @@ fn parse_decimal_limbs(s: &str) -> R<Option<Vec<u32>>> {
     Ok(Some(limbs))
 }
 
-fn limbs_to_bytes(mut l: Vec<u32>) -> R<Vec<u8>> {
-    trim(&mut l);
-    if l.is_empty() {
-        let mut z: Vec<u8> = Vec::new();
-        reserve(&mut z, 1)?;
-        z.push(0);
-        return Ok(z);
+/// Big-endian magnitude bytes of non-zero base 1e9 limbs.
+fn limbs_to_bytes(l: &[u32]) -> R<Vec<u8>> {
+    let words = rebase::<BASE, WORD>(l)?;
+    let mut out: Vec<u8> = Vec::new();
+    reserve(&mut out, words.len() * 4)?;
+    for w in words.iter().rev() {
+        out.extend_from_slice(&w.to_be_bytes());
     }
-    let cap = match l.len().checked_mul(4).and_then(|v| v.checked_add(4)) {
-        Some(v) => v,
-        None => return Err(E_ALLOC),
-    };
-    let mut bytes_le: Vec<u8> = Vec::new();
-    reserve(&mut bytes_le, cap)?;
-    while !(l.len() == 1 && l[0] == 0) {
-        let mut rem: u64 = 0;
-        for i in (0..l.len()).rev() {
-            let cur = rem * BASE + l[i] as u64;
-            l[i] = (cur >> 32) as u32;
-            rem = cur & 0xffff_ffff;
-        }
-        bytes_le.extend_from_slice(&(rem as u32).to_le_bytes());
-        while l.len() > 1 && *l.last().unwrap() == 0 {
-            l.pop();
-        }
-    }
-    bytes_le.reverse();
-    let mut start = 0;
-    while start + 1 < bytes_le.len() && bytes_le[start] == 0 {
-        start += 1;
-    }
-    if start > 0 {
-        let len = bytes_le.len() - start;
-        bytes_le.copy_within(start.., 0);
-        bytes_le.truncate(len);
-    }
-    Ok(bytes_le)
+    let zeros = out.iter().take_while(|&&b| b == 0).count();
+    out.drain(..zeros);
+    Ok(out)
 }
 
 /// Negate a non-zero positive magnitude and return canonical two's-complement
@@ -604,7 +589,7 @@ pub fn from_decimal_checked(s: &str) -> R<Option<Vec<u8>>> {
         z.push(0);
         return Ok(Some(z));
     }
-    let mag = limbs_to_bytes(limbs)?;
+    let mag = limbs_to_bytes(&limbs)?;
     if neg {
         Ok(Some(twos_negate_checked(mag)?))
     } else {
@@ -738,5 +723,18 @@ mod tests {
             let back = from_decimal_checked(&s).unwrap().unwrap();
             assert_eq!(back, canon, "roundtrip failed for len={len}");
         }
+    }
+
+    #[test]
+    fn mul_school_base_word_all_ones() {
+        let a = [u32::MAX; 8];
+        let got = mul_school::<WORD>(&a, &a).unwrap();
+        let mut want = vec![0u32; 16];
+        want[0] = 1;
+        want[8] = u32::MAX - 1;
+        for limb in &mut want[9..] {
+            *limb = u32::MAX;
+        }
+        assert_eq!(got, want);
     }
 }
