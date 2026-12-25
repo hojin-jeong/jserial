@@ -917,14 +917,7 @@ async function testWideRecordSlotWrapAndHostHoles (Old, Candidate) {
   }
   {
     const context = 'feature=recordSlotWrap mode=block'
-    const chunks = []
-    const sink = new Writable({
-      highWaterMark: 1 << 20,
-      write (chunk, encoding, callback) {
-        chunks.push(Buffer.from(chunk))
-        callback()
-      },
-    })
+    const { sink, chunks } = makeChunkSink()
     const all = []
     const batch1 = []
     for (let i = 0; i < 256; i++) batch1.push({ ['reg' + i]: i })
@@ -1312,14 +1305,7 @@ function assertExactBinaryBuffer (context, value, expected) {
 }
 
 async function writeFrameValue (WriterLib, value, context) {
-  const chunks = []
-  const sink = new Writable({
-    highWaterMark: 1 << 20,
-    write (chunk, encoding, callback) {
-      chunks.push(Buffer.from(chunk))
-      callback()
-    },
-  })
+  const { sink, chunks } = makeChunkSink()
   const serializer = new WriterLib()
   const stream = WriterLib.createFrameStream(serializer, sink)
   try {
@@ -1458,14 +1444,7 @@ async function testHostBinaryWriteSources (Candidate, Old) {
       cleanupNamespace(ns)
     }
     {
-      const chunks = []
-      const sink = new Writable({
-        highWaterMark: 1 << 20,
-        write (chunk, encoding, callback) {
-          chunks.push(Buffer.from(chunk))
-          callback()
-        },
-      })
+      const { sink, chunks } = makeChunkSink()
       sink.on('error', () => {})
       const block = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
       const expected = [{ v: 'base' }]
@@ -1546,14 +1525,7 @@ async function testHostBinaryDeferredCopies (Old, Candidate) {
   const fillFor = (value, i) => value.fill(i)
   for (const [name, make] of makeCases()) {
     for (const mode of ['manual', 'timer']) {
-      const chunks = []
-      const sink = new Writable({
-        highWaterMark: 1 << 20,
-        write (chunk, encoding, callback) {
-          chunks.push(Buffer.from(chunk))
-          callback()
-        },
-      })
+      const { sink, chunks } = makeChunkSink()
       sink.on('error', () => {})
       const writer = Candidate.createBlockFrameStream(sink, {
         blockSize: 1 << 20,
@@ -5875,13 +5847,35 @@ function readDictionaryOutcome (out, name, reader, frame) {
   }
 }
 
+function wideScenarioKeys () {
+  return ['a', 'b', 'c', 'd', 'e', 'f'].map((c) => c.repeat(70000))
+}
+
+function compareDictionaryScenarios (context, expected, actual) {
+  checks++
+  if (expected.stage !== 'values' || actual.stage !== 'values') {
+    fail(context, `expected stage values (${expected.stage}${expected.error ? `: ${valueText(expected.error)}` : ''}), got ${actual.stage}${actual.error ? `: ${valueText(actual.error)}` : ''}`)
+    return
+  }
+  if (expected.reads.length !== actual.reads.length) {
+    fail(context, `read count expected ${expected.reads.length}, got ${actual.reads.length}`)
+    return
+  }
+  for (let i = 0; i < expected.reads.length; i++) {
+    checks++
+    const expectedRead = expected.reads[i]
+    const actualRead = actual.reads[i]
+    if (expectedRead.name !== actualRead.name) {
+      fail(`${context} name[${i}]`, `expected ${expectedRead.name}, got ${actualRead.name}`)
+      continue
+    }
+    const issue = outcomeDiff(actualRead.outcome, expectedRead.outcome)
+    if (issue) fail(`${context} ${expectedRead.name}`, issue)
+  }
+}
+
 function wideDictionaryReloadScenario (Lib, prefix) {
-  const keyA = 'a'.repeat(70000)
-  const keyB = 'b'.repeat(70000)
-  const keyC = 'c'.repeat(70000)
-  const keyD = 'd'.repeat(70000)
-  const keyE = 'e'.repeat(70000)
-  const keyF = 'f'.repeat(70000)
+  const [keyA, keyB, keyC, keyD, keyE, keyF] = wideScenarioKeys()
   const valueA = { [keyA]: 1, [keyB]: 2 }
   const valueB = { [keyC]: 11, [keyD]: 12 }
   const valueC = { [keyE]: 21, [keyF]: 22 }
@@ -5935,36 +5929,11 @@ function wideDictionaryReloadScenario (Lib, prefix) {
 function testWideDictionaryReload (Old, Candidate) {
   const expected = wideDictionaryReloadScenario(Old, 'dict-reload-old')
   const actual = wideDictionaryReloadScenario(Candidate, 'dict-reload-new')
-  const context = 'feature=wideDictionaryReload'
-  checks++
-  if (expected.stage !== 'values' || actual.stage !== 'values') {
-    fail(context, `expected stage values (${expected.stage}${expected.error ? `: ${valueText(expected.error)}` : ''}), got ${actual.stage}${actual.error ? `: ${valueText(actual.error)}` : ''}`)
-    return
-  }
-  if (expected.reads.length !== actual.reads.length) {
-    fail(context, `read count expected ${expected.reads.length}, got ${actual.reads.length}`)
-    return
-  }
-  for (let i = 0; i < expected.reads.length; i++) {
-    checks++
-    const expectedRead = expected.reads[i]
-    const actualRead = actual.reads[i]
-    if (expectedRead.name !== actualRead.name) {
-      fail(`${context} name[${i}]`, `expected ${expectedRead.name}, got ${actualRead.name}`)
-      continue
-    }
-    const issue = outcomeDiff(actualRead.outcome, expectedRead.outcome)
-    if (issue) fail(`${context} ${expectedRead.name}`, issue)
-  }
+  compareDictionaryScenarios('feature=wideDictionaryReload', expected, actual)
 }
 
 function sameInstanceDictionaryScenario (Lib, prefix) {
-  const keyA = 'a'.repeat(70000)
-  const keyB = 'b'.repeat(70000)
-  const keyC = 'c'.repeat(70000)
-  const keyD = 'd'.repeat(70000)
-  const keyE = 'e'.repeat(70000)
-  const keyF = 'f'.repeat(70000)
+  const [keyA, keyB, keyC, keyD, keyE, keyF] = wideScenarioKeys()
   const values = [
     ['A', { [keyA]: 1, [keyB]: 2 }],
     ['B', { [keyC]: 3, [keyD]: 4 }],
@@ -6015,27 +5984,7 @@ function sameInstanceDictionaryScenario (Lib, prefix) {
 function testDictionarySameInstance (Old, Candidate) {
   const expected = sameInstanceDictionaryScenario(Old, 'dict-same-old')
   const actual = sameInstanceDictionaryScenario(Candidate, 'dict-same-new')
-  const context = 'feature=dictionarySameInstance'
-  checks++
-  if (expected.stage !== 'values' || actual.stage !== 'values') {
-    fail(context, `expected stage values (${expected.stage}${expected.error ? `: ${valueText(expected.error)}` : ''}), got ${actual.stage}${actual.error ? `: ${valueText(actual.error)}` : ''}`)
-    return
-  }
-  if (expected.reads.length !== actual.reads.length) {
-    fail(context, `read count expected ${expected.reads.length}, got ${actual.reads.length}`)
-    return
-  }
-  for (let i = 0; i < expected.reads.length; i++) {
-    checks++
-    const expectedRead = expected.reads[i]
-    const actualRead = actual.reads[i]
-    if (expectedRead.name !== actualRead.name) {
-      fail(`${context} name[${i}]`, `expected ${expectedRead.name}, got ${actualRead.name}`)
-      continue
-    }
-    const issue = outcomeDiff(actualRead.outcome, expectedRead.outcome)
-    if (issue) fail(`${context} ${expectedRead.name}`, issue)
-  }
+  compareDictionaryScenarios('feature=dictionarySameInstance', expected, actual)
 }
 
 function testDictionaryFullStructures (Old, Candidate) {
@@ -6266,9 +6215,7 @@ async function rawBlockSequenceOutcome (Lib, payloads, perBlock, context) {
   }
 }
 
-async function testWideSequentialReload (Old, Candidate) {
-  registerSequenceThrowExtension(Old)
-  registerSequenceThrowExtension(Candidate)
+function sequentialSlotFixture () {
   const keyA = Buffer.alloc(70000, 0x61)
   const keyB = Buffer.alloc(70000, 0x62)
   const keyC = Buffer.alloc(70000, 0x63)
@@ -6280,6 +6227,13 @@ async function testWideSequentialReload (Old, Candidate) {
     Buffer.from([value1, value2]),
   ])
   const ref = (slot, value1, value2) => Buffer.from([0x40 | slot, value1, value2])
+  return { keyA, keyB, keyC, keyD, def, ref }
+}
+
+async function testWideSequentialReload (Old, Candidate) {
+  registerSequenceThrowExtension(Old)
+  registerSequenceThrowExtension(Candidate)
+  const { keyA, keyB, keyC, keyD, def, ref } = sequentialSlotFixture()
   const throwExt = Buffer.from([0xd4, 0x32, 0x00, 0x01])
   const cases = [
     {
@@ -6330,17 +6284,7 @@ async function testWideSequentialReload (Old, Candidate) {
 }
 
 async function testWideSequentialSlots (Old, Candidate) {
-  const keyA = Buffer.alloc(70000, 0x61)
-  const keyB = Buffer.alloc(70000, 0x62)
-  const keyC = Buffer.alloc(70000, 0x63)
-  const keyD = Buffer.alloc(70000, 0x64)
-  const def = (slot, first, second, value1, value2) => Buffer.concat([
-    Buffer.from([0xd4, 0x72, 0x40 | slot, 0x92]),
-    msgpackStr32(first),
-    msgpackStr32(second),
-    Buffer.from([value1, value2]),
-  ])
-  const ref = (slot, value1, value2) => Buffer.from([0x40 | slot, value1, value2])
+  const { keyA, keyB, keyC, keyD, def, ref } = sequentialSlotFixture()
   const wideSlots = Buffer.concat([
     Buffer.from([0x94]),
     def(0, keyA, keyB, 1, 2),
@@ -6667,6 +6611,9 @@ function makeWideCases () {
     re: /x/g,
     err: new RangeError('wide ext'),
   })
+  const backing = Buffer.alloc(12000, 0)
+  for (let i = 0; i < backing.length; i++) backing[i] = (i * 29 + 7) & 0xff
+  const offset = backing.subarray(17, 17 + 4097)
   return [
     { name: 'map-int-31', value: intMap(31) },
     { name: 'map-int-32', value: intMap(32) },
@@ -6735,16 +6682,9 @@ function makeWideCases () {
       name: 'record-many-new-shapes',
       value: Array.from({ length: 300 }, (_, i) => ({ [`single_shape_${i}`]: i, common: i % 7 })),
     },
-  ]
-}
-
-function makeHostBinaryWideCases () {
-  const backing = Buffer.alloc(12000, 0)
-  for (let i = 0; i < backing.length; i++) backing[i] = (i * 29 + 7) & 0xff
-  const offset = backing.subarray(17, 17 + 4097)
-  return [
     {
       name: 'binary-threshold',
+      dictionary: false,
       value: {
         empty: Buffer.alloc(0),
         one: Buffer.alloc(1, 0x01),
@@ -6757,10 +6697,12 @@ function makeHostBinaryWideCases () {
     },
     {
       name: 'binary-many',
+      dictionary: false,
       value: Array.from({ length: 64 }, (_, i) => Buffer.alloc(4095 + (i % 3), i)),
     },
     {
       name: 'binary-map',
+      dictionary: false,
       value: new Map([
         ['short', Buffer.alloc(4097, 0x11)],
         ['long', Buffer.alloc(5000, 0x22)],
@@ -6769,6 +6711,7 @@ function makeHostBinaryWideCases () {
     },
     {
       name: 'binary-array-error',
+      dictionary: false,
       value: [
         Buffer.alloc(4097, 0x44),
         Buffer.alloc(4095, 0x55),
@@ -6778,6 +6721,7 @@ function makeHostBinaryWideCases () {
     },
     {
       name: 'binary-object-error',
+      dictionary: false,
       value: {
         head: Buffer.alloc(5000, 0x77),
         get bad () { throw new Error('wide binary object boom') },
@@ -6787,56 +6731,28 @@ function makeHostBinaryWideCases () {
   ]
 }
 
-async function testHostBinaryWide (Old, Candidate) {
-  const options = { options: { copyBuffers: true } }
-  for (const testCase of makeHostBinaryWideCases()) {
-    const base = `feature=hostBinaryWide case=${testCase.name}`
-    const expectedNormal = runPair(new Old(options), new Old(options), testCase.value)
-    const expectedFrame = await frameOutcome(Old, Old, testCase.value, `${base} direction=old->old surface=FrameStream`)
-    const expectedBlock = await blockOutcome(Old, Old, testCase.value)
-    for (const [direction, WriterLib, ReaderLib] of [
-      ['old->new', Old, Candidate],
-      ['new->old', Candidate, Old],
-      ['new->new', Candidate, Candidate],
-    ]) {
-      const context = `${base} direction=${direction}`
-      checks++
-      let issue = outcomeDiff(runPair(new WriterLib(options), new ReaderLib(options), testCase.value), expectedNormal)
-      if (issue) fail(`${context} surface=normal`, issue)
-      checks++
-      issue = outcomeDiff(
-        await frameOutcome(WriterLib, ReaderLib, testCase.value, `${context} surface=FrameStream`),
-        expectedFrame
-      )
-      if (issue) fail(`${context} surface=FrameStream`, issue)
-      checks++
-      issue = outcomeDiff(await blockOutcome(WriterLib, ReaderLib, testCase.value), expectedBlock)
-      if (issue) fail(`${context} surface=BlockFrameStream`, issue)
-    }
-  }
-}
-
 async function testWideThresholds (Old, Candidate) {
-  const cases = makeWideCases()
-  const directions = [
-    ['old->new', Old, Candidate],
-    ['new->old', Candidate, Old],
-    ['new->new', Candidate, Candidate],
-  ]
-  for (const testCase of cases) {
+  for (const testCase of makeWideCases()) {
     const base = `feature=wide case=${testCase.name}`
     const options = { options: { copyBuffers: true } }
     const expectedNormal = runPair(new Old(options), new Old(options), testCase.value)
     const expectedFrame = await frameOutcome(Old, Old, testCase.value, `${base} direction=old->old surface=FrameStream`)
     const expectedBlock = await blockOutcome(Old, Old, testCase.value)
-    const baseNamespace = nextNamespace('wide-dict')
+    const checkDictionary = testCase.dictionary !== false
     let expectedDictionary
-    try {
-      expectedDictionary = dictionaryOutcome(Old, Old, baseNamespace, testCase.value)
-    } finally {
-      cleanupNamespace(baseNamespace)
+    if (checkDictionary) {
+      const baseNamespace = nextNamespace('wide-dict')
+      try {
+        expectedDictionary = dictionaryOutcome(Old, Old, baseNamespace, testCase.value)
+      } finally {
+        cleanupNamespace(baseNamespace)
+      }
     }
-    for (const [direction, WriterLib, ReaderLib] of directions) {
+    for (const [direction, WriterLib, ReaderLib] of [
+      ['old->new', Old, Candidate],
+      ['new->old', Candidate, Old],
+      ['new->new', Candidate, Candidate],
+    ]) {
       const context = `${base} direction=${direction}`
       checks++
       const actualNormal = runPair(new WriterLib(options), new ReaderLib(options), testCase.value)
@@ -6850,6 +6766,7 @@ async function testWideThresholds (Old, Candidate) {
       const actualBlock = await blockOutcome(WriterLib, ReaderLib, testCase.value)
       issue = outcomeDiff(actualBlock, expectedBlock)
       if (issue) fail(`${context} surface=BlockFrameStream`, issue)
+      if (!checkDictionary) continue
       const namespace = nextNamespace('wide-dict')
       let actualDictionary
       try {
@@ -6998,14 +6915,7 @@ async function testWideFirstSeenRecovery (Old, Candidate) {
   }
   for (const surface of ['dictionary', 'frame']) {
     const context = `feature=wideRecovery surface=${surface}`
-    const chunks = []
-    const sink = new Writable({
-      highWaterMark: 1 << 20,
-      write (chunk, encoding, callback) {
-        chunks.push(Buffer.from(chunk))
-        callback()
-      },
-    })
+    const { sink, chunks } = makeChunkSink()
     sink.on('error', () => {})
     const namespace = nextNamespace('wide-recover')
     let serializer = null
@@ -7054,14 +6964,7 @@ async function testWideFirstSeenRecovery (Old, Candidate) {
   }
   {
     const context = 'feature=wideRecovery surface=block'
-    const chunks = []
-    const sink = new Writable({
-      highWaterMark: 1 << 20,
-      write (chunk, encoding, callback) {
-        chunks.push(Buffer.from(chunk))
-        callback()
-      },
-    })
+    const { sink, chunks } = makeChunkSink()
     sink.on('error', () => {})
     const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
     const first = { beforeKey: 'before', beforeLong: '가'.repeat(300) }
@@ -7323,7 +7226,6 @@ async function main () {
   await testWideSequentialReload(Old, Candidate)
   await testWideSequentialSlots(Old, Candidate)
   await testWideReadWriteIntegration(Old, Candidate)
-  await testHostBinaryWide(Old, Candidate)
   await testHostBinaryWriteSources(Candidate, Old)
   await testHostBinaryDeferredCopies(Old, Candidate)
   testDamagedExtensionData()

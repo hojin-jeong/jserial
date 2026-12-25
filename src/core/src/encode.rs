@@ -3,7 +3,7 @@
 
 use crate::bigint;
 use crate::date;
-use crate::error::{E_TAPE, R};
+use crate::error::{E_TAPE, E_UTF8, R};
 use crate::shape::ShapeCache;
 use crate::tape::*;
 use crate::util::{copy, copy_strings, hdr, put_int, put_num, put_str, reserve, str_end};
@@ -37,14 +37,6 @@ fn write_ext_data(o: &mut Vec<u8>, type_code: u8, payload: &[u8]) {
     o.extend_from_slice(payload);
 }
 
-fn container_header(o: &mut Vec<u8>, n: usize, fix: u8, max: usize, t16: u8) -> R<()> {
-    if n > MAX_PAYLOAD {
-        return Err(E_TAPE);
-    }
-    hdr(o, n, fix, max, 0, t16);
-    Ok(())
-}
-
 fn install_slot(
     slots: &mut [Option<SlotKeys>],
     by_enc: &mut std::collections::HashMap<Vec<u8>, usize>,
@@ -64,26 +56,7 @@ fn install_slot(
             }
         }
     }
-    let slot_keys = match old {
-        Some(mut s) => {
-            s.enc.clear();
-            reserve(&mut s.enc, enc.len())?;
-            s.enc.extend_from_slice(enc);
-            s.keys.clear();
-            s.cached = Some(n);
-            s
-        }
-        None => {
-            let mut e = Vec::new();
-            reserve(&mut e, enc.len())?;
-            e.extend_from_slice(enc);
-            SlotKeys {
-                keys: Vec::new(),
-                enc: e,
-                cached: Some(n),
-            }
-        }
-    };
+    let slot_keys = fill_slot(old, enc, n)?;
     let key = match map_key {
         Some(k) => k,
         None => {
@@ -99,15 +72,13 @@ fn install_slot(
     Ok(())
 }
 
-fn set_slot(slots: &mut [Option<SlotKeys>], slot: usize, enc: &[u8], n: u32) -> R<()> {
-    let target = slots.get_mut(slot).ok_or(E_TAPE)?;
-    let mut slot_keys = match target.take() {
+fn fill_slot(slot: Option<SlotKeys>, enc: &[u8], n: u32) -> R<SlotKeys> {
+    let mut slot_keys = match slot {
         Some(mut s) => {
             s.enc.clear();
             reserve(&mut s.enc, enc.len())?;
             s.enc.extend_from_slice(enc);
             s.keys.clear();
-            s.cached = Some(n);
             s
         }
         None => {
@@ -117,13 +88,50 @@ fn set_slot(slots: &mut [Option<SlotKeys>], slot: usize, enc: &[u8], n: u32) -> 
             SlotKeys {
                 keys: Vec::new(),
                 enc: e,
-                cached: Some(n),
+                cached: None,
             }
         }
     };
     slot_keys.cached = Some(n);
-    *target = Some(slot_keys);
+    Ok(slot_keys)
+}
+
+fn set_slot(slots: &mut [Option<SlotKeys>], slot: usize, enc: &[u8], n: u32) -> R<()> {
+    let target = slots.get_mut(slot).ok_or(E_TAPE)?;
+    *target = Some(fill_slot(target.take(), enc, n)?);
     Ok(())
+}
+
+/// Read one `STR` key word of a `WIDE_REC` and return it with the new string
+/// lane position. Validation and errors match every caller.
+fn read_wide_key<'a>(
+    w: &[u32],
+    i: &mut usize,
+    s: &'a [u8],
+    si: usize,
+    ascii: bool,
+) -> R<(&'a str, usize)> {
+    let kw = *w.get(*i).ok_or(E_TAPE)?;
+    *i += 1;
+    if kw & T_MASK != STR {
+        return Err(E_TAPE);
+    }
+    let units = payload(kw);
+    if units > MAX_PAYLOAD {
+        return Err(E_TAPE);
+    }
+    let end = si.checked_add(units).ok_or(E_TAPE)?;
+    let len = if ascii {
+        if end > s.len() {
+            return Err(E_TAPE);
+        }
+        units
+    } else {
+        str_end(s, si, units).ok_or(E_TAPE)? - si
+    };
+    let bytes = &s[si..si + len];
+    let key = std::str::from_utf8(bytes).map_err(|_| E_UTF8)?;
+    Ok((key, si + len))
 }
 
 struct Enc<'a> {
@@ -409,7 +417,10 @@ impl<'a> Enc<'a> {
                     self.si += len;
                 }
                 ARR => {
-                    container_header(self.mp, n, 0x90, 16, 0xdc)?;
+                    if n > MAX_PAYLOAD {
+                        return Err(E_TAPE);
+                    }
+                    hdr(self.mp, n, 0x90, 16, 0, 0xdc);
                     pending = pending.checked_add(n).ok_or(E_TAPE)?;
                 }
                 OBJ => {
@@ -516,31 +527,11 @@ impl<'a> Enc<'a> {
                             self.mp.extend_from_slice(&[0xd4, 0x72, 0x40 | slot as u8]);
                             hdr(self.mp, key_count, 0x90, 16, 0, 0xdc);
                             for _ in 0..key_count {
-                                let kw = *self.w.get(i).ok_or(E_TAPE)?;
-                                i += 1;
-                                if kw & T_MASK != STR {
-                                    return Err(E_TAPE);
-                                }
-                                let units = payload(kw);
-                                if units > MAX_PAYLOAD {
-                                    return Err(E_TAPE);
-                                }
-                                let end = self.si.checked_add(units).ok_or(E_TAPE)?;
-                                let len = if self.ascii {
-                                    if end > self.s.len() {
-                                        return Err(E_TAPE);
-                                    }
-                                    units
-                                } else {
-                                    str_end(self.s, self.si, units).ok_or(E_TAPE)? - self.si
-                                };
-                                let bytes = &self.s[self.si..self.si + len];
-                                if std::str::from_utf8(bytes).is_err() {
-                                    return Err(crate::error::E_UTF8);
-                                }
-                                reserve(self.mp, 5 + len)?;
-                                put_str(self.mp, bytes);
-                                self.si += len;
+                                let (key, end) =
+                                    read_wide_key(self.w, &mut i, self.s, self.si, self.ascii)?;
+                                reserve(self.mp, 5 + key.len())?;
+                                put_str(self.mp, key.as_bytes());
+                                self.si = end;
                             }
                             if seq_direct {
                                 let enc = &self.mp[start + 3..];
@@ -562,31 +553,11 @@ impl<'a> Enc<'a> {
                             self.mp.extend_from_slice(&[0, 0, 0]);
                             hdr(self.mp, key_count, 0x90, 16, 0, 0xdc);
                             for _ in 0..key_count {
-                                let kw = *self.w.get(i).ok_or(E_TAPE)?;
-                                i += 1;
-                                if kw & T_MASK != STR {
-                                    return Err(E_TAPE);
-                                }
-                                let units = payload(kw);
-                                if units > MAX_PAYLOAD {
-                                    return Err(E_TAPE);
-                                }
-                                let end = self.si.checked_add(units).ok_or(E_TAPE)?;
-                                let len = if self.ascii {
-                                    if end > self.s.len() {
-                                        return Err(E_TAPE);
-                                    }
-                                    units
-                                } else {
-                                    str_end(self.s, self.si, units).ok_or(E_TAPE)? - self.si
-                                };
-                                let bytes = &self.s[self.si..self.si + len];
-                                if std::str::from_utf8(bytes).is_err() {
-                                    return Err(crate::error::E_UTF8);
-                                }
-                                reserve(self.mp, 5 + len)?;
-                                put_str(self.mp, bytes);
-                                self.si += len;
+                                let (key, end) =
+                                    read_wide_key(self.w, &mut i, self.s, self.si, self.ascii)?;
+                                reserve(self.mp, 5 + key.len())?;
+                                put_str(self.mp, key.as_bytes());
+                                self.si = end;
                             }
                             let enc_start = start + 3;
                             if let Some(idx) =
@@ -612,29 +583,10 @@ impl<'a> Enc<'a> {
                         let mut keys: Vec<String> = Vec::new();
                         reserve(&mut keys, key_count)?;
                         for _ in 0..key_count {
-                            let kw = *self.w.get(i).ok_or(E_TAPE)?;
-                            i += 1;
-                            if kw & T_MASK != STR {
-                                return Err(E_TAPE);
-                            }
-                            let units = payload(kw);
-                            if units > MAX_PAYLOAD {
-                                return Err(E_TAPE);
-                            }
-                            let end = self.si.checked_add(units).ok_or(E_TAPE)?;
-                            let len = if self.ascii {
-                                if end > self.s.len() {
-                                    return Err(E_TAPE);
-                                }
-                                units
-                            } else {
-                                str_end(self.s, self.si, units).ok_or(E_TAPE)? - self.si
-                            };
-                            let bytes = &self.s[self.si..self.si + len];
-                            let key =
-                                std::str::from_utf8(bytes).map_err(|_| crate::error::E_UTF8)?;
+                            let (key, end) =
+                                read_wide_key(self.w, &mut i, self.s, self.si, self.ascii)?;
                             keys.push(copy(key)?);
-                            self.si += len;
+                            self.si = end;
                         }
                         let id = self.shapes.intern_keys(keys)? as usize;
                         pending = pending.checked_add(key_count).ok_or(E_TAPE)?;
