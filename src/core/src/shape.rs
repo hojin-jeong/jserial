@@ -74,7 +74,7 @@ impl ShapeCache {
         if keys.len() > 0x0fff_ffff {
             return Err(E_TAPE);
         }
-        let mut cap = 0usize;
+        let mut cap = 5usize;
         for k in &keys {
             let add = k.len().checked_add(5).ok_or(E_ALLOC)?;
             cap = cap.checked_add(add).ok_or(E_ALLOC)?;

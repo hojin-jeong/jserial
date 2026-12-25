@@ -33,7 +33,7 @@ use crate::error::*;
 use crate::tape::{
     payload, Codec as InnerCodec, SlotKeys, ARR, BIN_REF, EXT, MAP, OBJ, SET, STR, TYPED, T_MASK,
 };
-use crate::util::{hdr, put_str, str_end};
+use crate::util::{copy, hdr, put_str, reserve, str_end};
 
 #[cfg(target_arch = "wasm32")]
 #[global_allocator]
@@ -47,9 +47,7 @@ impl InnerCodec {
     fn ensure_out_len(&mut self, need: usize) -> R<()> {
         if self.out.len() < need {
             let add = need - self.out.len();
-            if self.out.try_reserve(add).is_err() {
-                return Err(E_ALLOC);
-            }
+            reserve(&mut self.out, add)?;
             self.out.resize(need, 0);
         }
         Ok(())
@@ -86,18 +84,9 @@ impl InnerCodec {
 
     /// Decode a jserial frame into the tape lanes.
     pub fn decode_frame(&mut self, frame: &[u8], mode: DecodeMode) -> R<()> {
-        match decode_frame_to_tape(self, frame, mode) {
-            Ok(()) => {
-                self.shapes.mark_over();
-                Ok(())
-            }
-            Err(e) => {
-                if self.shapes.is_over() {
-                    self.clear_shapes();
-                }
-                Err(e)
-            }
-        }
+        decode_frame_to_tape(self, frame, mode)?;
+        self.shapes.mark_over();
+        Ok(())
     }
 
     /// Encode a JSON text value directly into a jserial frame in `self.out`.
@@ -128,8 +117,13 @@ impl InnerCodec {
 
     /// Build the dictionary shared-structures frame in `self.out`.
     pub fn dict_save_frame(&mut self) -> R<()> {
+        let mut total = 5usize;
+        for slot in &self.dict.shared {
+            total = total.checked_add(slot.enc.len()).ok_or(E_ALLOC)?;
+        }
         let mp = &mut self.mp;
         mp.clear();
+        reserve(mp, total)?;
         hdr(mp, self.dict.shared.len(), 0x90, 16, 0, 0xdc);
         for slot in &self.dict.shared {
             mp.extend_from_slice(&slot.enc);
@@ -142,12 +136,7 @@ impl InnerCodec {
     /// key arrays. Bundled strings from 0.1.x files decode through the normal
     /// tape decoder.
     pub fn dict_load_frame(&mut self, frame: &[u8]) -> R<()> {
-        if let Err(e) = decode_frame_to_tape(self, frame, DecodeMode::Normal) {
-            if self.shapes.is_over() {
-                self.clear_shapes();
-            }
-            return Err(e);
-        }
+        decode_frame_to_tape(self, frame, DecodeMode::Normal)?;
         let w = &self.w;
         let s = &self.s;
         let mut wi = 0usize;
@@ -162,13 +151,9 @@ impl InnerCodec {
             return Err(E_DICT);
         }
         let mut slots: Vec<SlotKeys> = Vec::new();
-        if slots.try_reserve(n).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut slots, n)?;
         let mut by_enc = std::collections::HashMap::new();
-        if by_enc.try_reserve(n).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut by_enc, n)?;
         for idx in 0..n {
             let wa = *w.get(wi).ok_or(E_DICT)?;
             if wa & T_MASK != ARR {
@@ -177,13 +162,9 @@ impl InnerCodec {
             wi += 1;
             let k = payload(wa);
             let mut keys: Vec<String> = Vec::new();
-            if keys.try_reserve(k).is_err() {
-                return Err(E_ALLOC);
-            }
+            reserve(&mut keys, k)?;
             let mut enc = Vec::new();
-            if enc.try_reserve(5).is_err() {
-                return Err(E_ALLOC);
-            }
+            reserve(&mut enc, 5)?;
             hdr(&mut enc, k, 0x90, 16, 0, 0xdc);
             for _ in 0..k {
                 let ws = *w.get(wi).ok_or(E_DICT)?;
@@ -195,24 +176,12 @@ impl InnerCodec {
                 let end = str_end(s, si, units).ok_or(E_DICT)?;
                 let key = std::str::from_utf8(&s[si..end]).map_err(|_| E_UTF8)?;
                 let need = key.len().checked_add(5).ok_or(E_ALLOC)?;
-                if enc.try_reserve(need).is_err() {
-                    return Err(E_ALLOC);
-                }
+                reserve(&mut enc, need)?;
                 put_str(&mut enc, key.as_bytes());
-                let mut owned = String::new();
-                if owned.try_reserve(key.len()).is_err() {
-                    return Err(E_ALLOC);
-                }
-                owned.push_str(key);
-                keys.push(owned);
+                keys.push(copy(key)?);
                 si = end;
             }
-            let mut enc_key = Vec::new();
-            if enc_key.try_reserve(enc.len()).is_err() {
-                return Err(E_ALLOC);
-            }
-            enc_key.extend_from_slice(&enc);
-            by_enc.insert(enc_key, idx);
+            by_enc.insert(copy(enc.as_slice())?, idx);
             slots.push(SlotKeys {
                 keys,
                 enc,
@@ -240,9 +209,7 @@ impl InnerCodec {
         };
         let res = (|| {
             encode_tape(self, mode)?;
-            if self.block.try_reserve(self.mp.len()).is_err() {
-                return Err(E_ALLOC);
-            }
+            reserve(&mut self.block, self.mp.len())?;
             self.block.extend_from_slice(&self.mp);
             Ok(self.block.len())
         })();
@@ -295,9 +262,7 @@ impl InnerCodec {
         if mp.is_empty() {
             return Ok(self.block.len());
         }
-        if self.block.try_reserve(mp.len()).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut self.block, mp.len())?;
         self.block.extend_from_slice(mp);
         // `mp` may redefine record slots, so later writes must define their own.
         self.seq_enc = crate::tape::SeqEnc::default();
@@ -318,9 +283,7 @@ impl InnerCodec {
 
     /// Reserve room for `len` more receive bytes and return the write position.
     pub fn block_reserve(&mut self, len: usize) -> R<*mut u8> {
-        if self.recv.try_reserve(len).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut self.recv, len)?;
         let at = self.recv.len();
         self.recv.resize(at + len, 0);
         Ok(unsafe { self.recv.as_mut_ptr().add(at) })
@@ -434,8 +397,10 @@ impl InnerCodec {
             }
             let have = self.block_mp.len();
             if have < dec_len {
-                if self.block_mp.try_reserve(dec_len - have).is_err() {
-                    return Err(E_ALLOC);
+                if let Err(e) = reserve(&mut self.block_mp, dec_len - have) {
+                    self.recv_pos = p + total;
+                    self.compact_recv();
+                    return Err(e);
                 }
                 self.block_mp.resize(dec_len, 0);
             }
@@ -506,13 +471,9 @@ impl InnerCodec {
         } = self;
         block_shapes.clear();
         let nshapes = shapes.shapes.len();
-        if block_shapes.try_reserve(nshapes).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(block_shapes, nshapes)?;
         let mut seen = Vec::new();
-        if seen.try_reserve(nshapes).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut seen, nshapes)?;
         seen.resize(nshapes, false);
         let mut i = 0usize;
         let mut pending = 1usize;
@@ -594,7 +555,11 @@ impl InnerCodec {
                 self.compact_recv();
                 continue;
             }
-            self.ensure_out_len(dec_len)?;
+            if let Err(e) = self.ensure_out_len(dec_len) {
+                self.recv_pos = p + total;
+                self.compact_recv();
+                return Err(e);
+            }
             let compressed = &self.recv[p + 8..p + total];
             let dec = crate::lz4::decompress_into_checked(compressed, &mut self.out[..dec_len]);
             self.recv_pos = p + total;

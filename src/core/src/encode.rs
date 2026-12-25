@@ -6,7 +6,7 @@ use crate::date;
 use crate::error::{E_TAPE, R};
 use crate::shape::ShapeCache;
 use crate::tape::*;
-use crate::util::{hdr, put_int, put_num, put_str, str_end};
+use crate::util::{copy, copy_strings, hdr, put_int, put_num, put_str, str_end};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EncodeMode {
@@ -194,7 +194,7 @@ impl<'a> Enc<'a> {
                             } else {
                                 let (enc, keys) = {
                                     let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                    (sh.enc.clone(), sh.keys.clone())
+                                    (copy(sh.enc.as_slice())?, copy_strings(&sh.keys)?)
                                 };
                                 let slot = self.seq_enc.next;
                                 self.seq_enc.next = (slot + 1) % 32;
@@ -203,10 +203,10 @@ impl<'a> Enc<'a> {
                                         self.seq_enc.by_enc.remove(old.enc.as_slice());
                                     }
                                 }
-                                self.seq_enc.by_enc.insert(enc.clone(), slot);
+                                self.seq_enc.by_enc.insert(copy(enc.as_slice())?, slot);
                                 self.seq_enc.slots[slot] = Some(SlotKeys {
                                     keys,
-                                    enc: enc.clone(),
+                                    enc: copy(enc.as_slice())?,
                                     cached: Some(n as u32),
                                 });
                                 self.mp.extend_from_slice(&[0xd4, 0x72, 0x40 | slot as u8]);
@@ -223,12 +223,12 @@ impl<'a> Enc<'a> {
                             } else if self.dict.shared.len() < 32 {
                                 let (enc, keys) = {
                                     let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                    (sh.enc.clone(), sh.keys.clone())
+                                    (copy(sh.enc.as_slice())?, copy_strings(&sh.keys)?)
                                 };
                                 let idx = self.dict.shared.len();
                                 self.dict.shared.push(SlotKeys {
                                     keys,
-                                    enc: enc.clone(),
+                                    enc: copy(enc.as_slice())?,
                                     cached: Some(n as u32),
                                 });
                                 self.dict.by_enc.insert(enc, idx);
@@ -244,7 +244,7 @@ impl<'a> Enc<'a> {
                                 } else {
                                     let (enc, keys) = {
                                         let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                        (sh.enc.clone(), sh.keys.clone())
+                                        (copy(sh.enc.as_slice())?, copy_strings(&sh.keys)?)
                                     };
                                     let slot = self.dict_enc.next & 31;
                                     self.dict_enc.next += 1;
@@ -255,10 +255,10 @@ impl<'a> Enc<'a> {
                                             self.dict_enc.by_enc.remove(old.enc.as_slice());
                                         }
                                     }
-                                    self.dict_enc.by_enc.insert(enc.clone(), slot);
+                                    self.dict_enc.by_enc.insert(copy(enc.as_slice())?, slot);
                                     self.dict_enc.slots[slot] = Some(SlotKeys {
                                         keys,
-                                        enc: enc.clone(),
+                                        enc: copy(enc.as_slice())?,
                                         cached: Some(n as u32),
                                     });
                                     self.mp.extend_from_slice(&[0xd4, 0x72, 0x60 | slot as u8]);
@@ -303,7 +303,7 @@ impl<'a> Enc<'a> {
                         // BigInts outside the 64-bit range.
                         return Err(crate::error::E_UNSUPPORTED);
                     } else {
-                        let payload_bytes = bigint::to_ext_payload(canon);
+                        let payload_bytes = bigint::to_ext_payload(canon)?;
                         write_ext_data(self.mp, 0x42, &payload_bytes);
                     }
                 }

@@ -11,8 +11,9 @@
 //!   0x200) instead has two raw u32 words (byte length, address in the unpacked
 //!   msgpack buffer) and consumes no bytes from `b`.
 
-use crate::error::{E_ALLOC, E_REC};
+use crate::error::E_REC;
 use crate::shape::ShapeCache;
+use crate::util::reserve;
 use std::collections::HashMap;
 
 pub const T_MASK: u32 = 15;
@@ -56,25 +57,19 @@ pub fn int_payload(w: u32) -> i32 {
 }
 
 pub fn push_word(words: &mut Vec<u32>, w: u32) -> crate::error::R<()> {
-    if words.try_reserve(1).is_err() {
-        return Err(crate::error::E_ALLOC);
-    }
+    reserve(words, 1)?;
     words.push(w);
     Ok(())
 }
 
 pub fn push_f64(f: &mut Vec<f64>, v: f64) -> crate::error::R<()> {
-    if f.try_reserve(1).is_err() {
-        return Err(crate::error::E_ALLOC);
-    }
+    reserve(f, 1)?;
     f.push(v);
     Ok(())
 }
 
 pub fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]) -> crate::error::R<()> {
-    if dst.try_reserve(src.len()).is_err() {
-        return Err(crate::error::E_ALLOC);
-    }
+    reserve(dst, src.len())?;
     dst.extend_from_slice(src);
     Ok(())
 }
@@ -130,9 +125,7 @@ impl SeqDec {
         }
         let bit = 1u32 << idx;
         if self.undo_mask & bit == 0 {
-            if self.undo.try_reserve(1).is_err() {
-                return Err(E_ALLOC);
-            }
+            reserve(&mut self.undo, 1)?;
             let old = self.slots[idx].take();
             self.undo.push((idx, old));
             self.undo_mask |= bit;
@@ -180,9 +173,7 @@ pub struct DictDecFrame {
 
 impl DictDecFrame {
     pub fn set_shared_override(&mut self, idx: usize, shape_id: u32) -> crate::error::R<()> {
-        if self.shared_override.try_reserve(1).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut self.shared_override, 1)?;
         self.shared_override.insert(idx, shape_id);
         Ok(())
     }
@@ -372,6 +363,10 @@ impl Codec {
         for slot in self.dict_enc.slots.iter_mut().flatten() {
             slot.cached = None;
         }
+        for slot in self.dict_dec.own.iter_mut() {
+            *slot = None;
+        }
+        self.dict_dec.shared_override.clear();
     }
 
     /// Reserve `aux` for any shape-key JSON so JS shape lookups cannot grow
@@ -380,9 +375,7 @@ impl Codec {
         let need = self.shapes.max_json_keys;
         if self.aux.capacity() < need {
             self.aux.clear();
-            if self.aux.try_reserve(need).is_err() {
-                return Err(crate::error::E_ALLOC);
-            }
+            reserve(&mut self.aux, need)?;
         }
         Ok(())
     }

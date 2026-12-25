@@ -74,7 +74,7 @@ type Codec struct {
 	closed bool
 }
 
-// New creates a Codec with a fresh WASM instance over the shared compiled
+// initInstance creates a fresh WASM instance over the shared compiled
 // module.
 func (c *Codec) initInstance() error {
 	rt, compiled, err := loadCore()
@@ -97,9 +97,7 @@ func (c *Codec) initInstance() error {
 	c.inCap = 0
 	ret, err := c.call("js_alloc", 72)
 	if err != nil {
-		if c.module != nil {
-			_ = c.dropInstance()
-		}
+		_ = c.dropInstance()
 		return err
 	}
 	if uint32(ret) == 0 {
@@ -114,16 +112,12 @@ func (c *Codec) initInstance() error {
 	}
 	ptr, err := c.writeInput(extKinds)
 	if err != nil {
-		if c.module != nil {
-			_ = c.dropInstance()
-		}
+		_ = c.dropInstance()
 		return err
 	}
 	status, err := c.call("js_ext_set", uint64(ptr), uint64(len(extKinds)))
 	if err != nil {
-		if c.module != nil {
-			_ = c.dropInstance()
-		}
+		_ = c.dropInstance()
 		return err
 	}
 	if uint32(status) != 0 {
@@ -143,8 +137,7 @@ func New() (*Codec, error) {
 	return c, nil
 }
 
-// Close releases the Codec's WASM instance. It is safe to call more than
-// once.
+// dropInstance releases the current WASM instance, if any.
 func (c *Codec) dropInstance() error {
 	mod := c.module
 	c.module = nil
@@ -158,6 +151,8 @@ func (c *Codec) dropInstance() error {
 	return mod.Close(context.Background())
 }
 
+// Close releases the Codec's WASM instance. It is safe to call more than
+// once.
 func (c *Codec) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -304,8 +299,8 @@ func (c *Codec) shapeKeys(id uint32) ([]string, error) {
 // failShapes clears shapes interned by a failed operation so the core cache
 // cannot grow across repeated errors.
 func (c *Codec) failShapes(err error) error {
-	if err == nil {
-		return nil
+	if err == nil || c.module == nil {
+		return err
 	}
 	if _, clearErr := c.call("js_shapes_clear"); clearErr != nil {
 		return errors.Join(err, clearErr)

@@ -21,7 +21,7 @@ use crate::decode::{resolve_slot, DecodeMode};
 use crate::error::*;
 use crate::shape::ShapeCache;
 use crate::tape::*;
-use crate::util::{hdr, put_str};
+use crate::util::{copy, hdr, put_str, reserve};
 use std::mem::MaybeUninit;
 
 pub enum FastOutcome {
@@ -131,9 +131,7 @@ fn finish_map(
         Some(v) => v,
         None => return Err(E_ALLOC),
     };
-    if enc.try_reserve(need).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(enc, need)?;
     hdr(enc, pairs, 0x90, 16, 0, 0xdc);
     enc.extend_from_slice(&keybuf[keys_start..]);
     keybuf.truncate(keys_start);
@@ -177,9 +175,9 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
         bin_refs,
         ..
     } = codec;
-    if w.try_reserve(end + 1).is_err()
-        || f.try_reserve(end / 5 + 2).is_err()
-        || s.try_reserve(end + 33).is_err()
+    if reserve(w, end + 1).is_err()
+        || reserve(f, end / 5 + 2).is_err()
+        || reserve(s, end + 33).is_err()
     {
         // Lower-memory path for large frames: the general decoder grows the
         // lanes incrementally. No lane was modified yet.
@@ -254,9 +252,9 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
     let f_base = f.len();
     let s_base = s.len();
     let b_base = b.len();
-    if w.try_reserve(remaining + 2).is_err()
-        || f.try_reserve(remaining / 5 + 2).is_err()
-        || s.try_reserve(remaining + 33).is_err()
+    if reserve(w, remaining + 2).is_err()
+        || reserve(f, remaining / 5 + 2).is_err()
+        || reserve(s, remaining + 33).is_err()
     {
         return Ok(None);
     }
@@ -479,9 +477,7 @@ fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize,
 /// invalid UTF-8 key that the general decoder must sanitize.
 fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>> {
     let mut keys = Vec::new();
-    if keys.try_reserve(n).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut keys, n)?;
     for _ in 0..n {
         let t = b[q];
         q += 1;
@@ -510,12 +506,7 @@ fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>>
             Ok(s) => s,
             Err(_) => return Ok(None),
         };
-        let mut key = String::new();
-        if key.try_reserve(s.len()).is_err() {
-            return Err(E_ALLOC);
-        }
-        key.push_str(s);
-        keys.push(key);
+        keys.push(copy(s)?);
     }
     Ok(Some(keys))
 }
@@ -725,7 +716,7 @@ unsafe fn fast_loop(
     macro_rules! append_b {
         ($bytes:expr, $token_start:expr) => {{
             let bytes: &[u8] = $bytes;
-            if b.try_reserve(bytes.len()).is_err() {
+            if reserve(b, bytes.len()).is_err() {
                 fallback!($token_start);
             }
             let blen = b.len();
@@ -800,6 +791,78 @@ unsafe fn fast_loop(
                     })
                 );
                 if is_key {
+                    let int_key: Option<i64> = match t {
+                        0..=0x3f => Some(t as i64),
+                        0xe0..=0xff => Some(t as i8 as i64),
+                        0xcc => {
+                            need!(1);
+                            let v = *src.add(p) as i64;
+                            p += 1;
+                            Some(v)
+                        }
+                        0xcd => {
+                            need!(2);
+                            let v = be16(src, p) as i64;
+                            p += 2;
+                            Some(v)
+                        }
+                        0xce => {
+                            need!(4);
+                            let v = be32(src, p) as i64;
+                            p += 4;
+                            Some(v)
+                        }
+                        0xd0 => {
+                            need!(1);
+                            let v = *src.add(p) as i8 as i64;
+                            p += 1;
+                            Some(v)
+                        }
+                        0xd1 => {
+                            need!(2);
+                            let v = be16(src, p) as u16 as i16 as i64;
+                            p += 2;
+                            Some(v)
+                        }
+                        0xd2 => {
+                            need!(4);
+                            let v = be32(src, p) as u32 as i32 as i64;
+                            p += 4;
+                            Some(v)
+                        }
+                        _ => None,
+                    };
+                    if let Some(v) = int_key {
+                        let mut tmp = [0u8; 20];
+                        let mut at = 20usize;
+                        let mut u = v.unsigned_abs() as u32;
+                        loop {
+                            at -= 1;
+                            tmp[at] = b'0' + (u % 10) as u8;
+                            u /= 10;
+                            if u == 0 {
+                                break;
+                            }
+                        }
+                        if v < 0 {
+                            at -= 1;
+                            tmp[at] = b'-';
+                        }
+                        reserve(&mut keybuf, 25)?;
+                        put_str(&mut keybuf, &tmp[at..]);
+                        match frames.last_mut() {
+                            Some(FastFrame::Map {
+                                remaining,
+                                expecting_key,
+                                ..
+                            }) => {
+                                *remaining -= 1;
+                                *expecting_key = false;
+                            }
+                            _ => return Err(E_REC),
+                        }
+                        continue;
+                    }
                     let len = match t {
                         0xa0..=0xbf => (t & 31) as usize,
                         0xd9 => {
@@ -832,9 +895,7 @@ unsafe fn fast_loop(
                         Some(v) => v,
                         None => return Err(E_ALLOC),
                     };
-                    if keybuf.try_reserve(need).is_err() {
-                        return Err(E_ALLOC);
-                    }
+                    reserve(&mut keybuf, need)?;
                     put_str(&mut keybuf, raw);
                     p += len;
                     match frames.last_mut() {
@@ -1183,9 +1244,7 @@ unsafe fn fast_loop(
                     }
                 }
                 if let Some((obj_pos, pairs, keys_start)) = new_map {
-                    if frames.try_reserve(1).is_err() {
-                        return Err(E_ALLOC);
-                    }
+                    reserve(&mut frames, 1)?;
                     frames.push(FastFrame::Map {
                         remaining: (pairs as u64) * 2,
                         expecting_key: true,
@@ -1194,9 +1253,7 @@ unsafe fn fast_loop(
                         keys_start,
                     });
                 } else if add != 0 {
-                    if frames.try_reserve(1).is_err() {
-                        return Err(E_ALLOC);
-                    }
+                    reserve(&mut frames, 1)?;
                     frames.push(FastFrame::Values { remaining: add });
                 }
                 loop {

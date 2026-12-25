@@ -123,6 +123,7 @@ use crate::encode::EncodeMode;
 use crate::error::*;
 use crate::frame;
 use crate::tape::Codec;
+use crate::util::reserve;
 
 static mut CODEC: Option<Codec> = None;
 
@@ -217,7 +218,7 @@ pub extern "C" fn js_lane(kind: u32, used: usize, cap: usize) -> u32 {
         }
         unsafe { v.set_len(used) };
         let target = cap.max(used);
-        if target > v.capacity() && v.try_reserve(target - used).is_err() {
+        if target > v.capacity() && reserve(v, target - used).is_err() {
             return 0;
         }
         v.as_ptr() as u32
@@ -239,10 +240,10 @@ pub extern "C" fn js_tape_prepare(w_len: u32, f_len: u32, s_len: u32, b_len: u32
     c.s.clear();
     c.b.clear();
     c.ascii = true;
-    if c.w.try_reserve(w_len as usize).is_err()
-        || c.f.try_reserve(f_len as usize).is_err()
-        || c.s.try_reserve(s_len as usize).is_err()
-        || c.b.try_reserve(b_len as usize).is_err()
+    if reserve(&mut c.w, w_len as usize).is_err()
+        || reserve(&mut c.f, f_len as usize).is_err()
+        || reserve(&mut c.s, s_len as usize).is_err()
+        || reserve(&mut c.b, b_len as usize).is_err()
     {
         return E_ALLOC;
     }

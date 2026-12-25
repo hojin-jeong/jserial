@@ -345,6 +345,10 @@ impl Codec {
         let res = res
             .map_err(|code| self.code_error(code))
             .and_then(|()| tape_to_value(&self.inner));
+        if res.is_err() {
+            // decode_frame_to_tape may drop an oversized shape cache on error.
+            self.checked_shapes.clear();
+        }
         self.finish_shapes();
         res
     }

@@ -43,9 +43,39 @@ impl FallibleReserve for String {
     }
 }
 
+impl<V: FallibleReserve + ?Sized> FallibleReserve for &mut V {
+    #[inline]
+    fn try_reserve_more(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        (**self).try_reserve_more(additional)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub fn fail_next_reserve() {
+    FAIL_NEXT_RESERVE.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+#[inline]
+fn take_fail_reserve() -> bool {
+    FAIL_NEXT_RESERVE.with(|flag| flag.replace(false))
+}
+
 /// Fallibly reserve room for `additional` more elements/bytes.
 #[inline]
 pub fn reserve<V: FallibleReserve + ?Sized>(v: &mut V, additional: usize) -> R<()> {
+    #[cfg(test)]
+    if take_fail_reserve() {
+        return Err(E_ALLOC);
+    }
     v.try_reserve_more(additional).map_err(|_| E_ALLOC)
 }
 
@@ -75,6 +105,17 @@ impl<T: Copy> FallibleCopy for [T] {
         out.extend_from_slice(self);
         Ok(out)
     }
+}
+
+/// Copy a list of owned keys into a new vector, returning `E_ALLOC` on
+/// allocation failure.
+pub fn copy_strings(src: &[String]) -> R<Vec<String>> {
+    let mut out = Vec::new();
+    reserve(&mut out, src.len())?;
+    for s in src {
+        out.push(copy(s.as_str())?);
+    }
+    Ok(out)
 }
 
 /// Copy a slice or string into a new owned value, returning `E_ALLOC` on

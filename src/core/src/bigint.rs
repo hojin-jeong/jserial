@@ -2,7 +2,7 @@
 //! the tape BIGINT node and JSON integer text. No external bigint crate.
 
 use crate::error::{E_ALLOC, R};
-use crate::util::copy;
+use crate::util::{copy, reserve};
 
 const BASE: u64 = 1_000_000_000;
 const MUL_BLOCK: usize = 18;
@@ -94,25 +94,24 @@ pub fn from_u64(v: u64) -> Vec<u8> {
 /// msgpackr ext 0x42 payload: canonical two's-complement bytes padded at the
 /// front with the sign byte to a multiple of 8 bytes. Matches msgpackr's
 /// 64-bit chunk output for all values below 2^65536.
-pub fn to_ext_payload(canonical: &[u8]) -> Vec<u8> {
+pub fn to_ext_payload(canonical: &[u8]) -> R<Vec<u8>> {
     let sign = if is_negative(canonical) { 0xff } else { 0x00 };
     let rem = canonical.len() % 8;
     if rem == 0 {
-        canonical.to_vec()
+        copy(canonical)
     } else {
         let pad = 8 - rem;
-        let mut out = Vec::with_capacity(canonical.len() + pad);
+        let mut out = Vec::new();
+        reserve(&mut out, canonical.len() + pad)?;
         out.resize(pad, sign);
         out.extend_from_slice(canonical);
-        out
+        Ok(out)
     }
 }
 
 fn alloc_zero(n: usize) -> R<Vec<u32>> {
     let mut v = Vec::new();
-    if v.try_reserve(n).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut v, n)?;
     v.resize(n, 0);
     Ok(v)
 }
@@ -132,9 +131,7 @@ fn mul_school(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
     }
     let n = a.len() + b.len() + 2;
     let mut acc: Vec<u64> = Vec::new();
-    if acc.try_reserve(n).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut acc, n)?;
     acc.resize(n, 0);
     let mut i = 0usize;
     while i < a.len() {
@@ -166,9 +163,7 @@ fn mul_school(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
         i = end;
     }
     let mut out: Vec<u32> = Vec::new();
-    if out.try_reserve(n).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut out, n)?;
     for &v in &acc {
         out.push(v as u32);
     }
@@ -282,9 +277,7 @@ fn mul(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
 /// Convert little-endian base-2^32 limbs into base 1e9 for a short value.
 fn convert_small(a: &[u32]) -> R<Vec<u32>> {
     let mut out: Vec<u32> = Vec::new();
-    if out.try_reserve(a.len() * 2 + 2).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut out, a.len() * 2 + 2)?;
     for &limb in a.iter().rev() {
         let mut carry = limb as u64;
         for o in out.iter_mut() {
@@ -293,9 +286,7 @@ fn convert_small(a: &[u32]) -> R<Vec<u32>> {
             carry = v / BASE;
         }
         while carry > 0 {
-            if out.try_reserve(1).is_err() {
-                return Err(E_ALLOC);
-            }
+            reserve(&mut out, 1)?;
             out.push((carry % BASE) as u32);
             carry /= BASE;
         }
@@ -319,9 +310,8 @@ fn convert(a: &[u32], pows: &[Vec<u32>]) -> R<Vec<u32>> {
     let hi = convert(&a[m..], pows)?;
     let mut prod = mul(&hi, &pows[k])?;
     if prod.len() < lo.len() {
-        if prod.try_reserve(lo.len() - prod.len()).is_err() {
-            return Err(E_ALLOC);
-        }
+        let add = lo.len() - prod.len();
+        reserve(&mut prod, add)?;
         prod.resize(lo.len(), 0);
     }
     let mut carry = 0u64;
@@ -348,9 +338,7 @@ fn convert(a: &[u32], pows: &[Vec<u32>]) -> R<Vec<u32>> {
         idx += 1;
     }
     if carry > 0 {
-        if prod.try_reserve(1).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut prod, 1)?;
         prod.push(carry as u32);
     }
     trim(&mut prod);
@@ -366,9 +354,7 @@ pub fn to_decimal_checked(bytes: &[u8]) -> R<String> {
     let mag_owned: Vec<u8>;
     let mag: &[u8] = if neg {
         let mut m = Vec::new();
-        if m.try_reserve(bytes.len()).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut m, bytes.len())?;
         m.resize(bytes.len(), 0);
         let mut carry = 1u16;
         for i in (0..bytes.len()).rev() {
@@ -395,9 +381,7 @@ pub fn to_decimal_checked(bytes: &[u8]) -> R<String> {
             v = (v << 8) | b as u128;
         }
         let mut out = String::new();
-        if out.try_reserve(41).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut out, 41)?;
         if neg {
             out.push('-');
         }
@@ -418,9 +402,7 @@ pub fn to_decimal_checked(bytes: &[u8]) -> R<String> {
     }
     let nwords = (mag.len() + 3) / 4;
     let mut bin: Vec<u32> = Vec::new();
-    if bin.try_reserve(nwords).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut bin, nwords)?;
     let pad = nwords * 4 - mag.len();
     let mut word: u32 = 0;
     for i in 0..nwords * 4 {
@@ -439,13 +421,9 @@ pub fn to_decimal_checked(bytes: &[u8]) -> R<String> {
     } else {
         let max_k = usize::BITS as usize - 1 - (bin.len() - 1).leading_zeros() as usize;
         let mut pows: Vec<Vec<u32>> = Vec::new();
-        if pows.try_reserve(max_k + 1).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut pows, max_k + 1)?;
         let mut p0: Vec<u32> = Vec::new();
-        if p0.try_reserve(2).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut p0, 2)?;
         p0.extend_from_slice(&[294_967_296, 4]);
         pows.push(p0);
         for k in 0..max_k {
@@ -459,9 +437,7 @@ pub fn to_decimal_checked(bytes: &[u8]) -> R<String> {
         None => return Err(E_ALLOC),
     };
     let mut out = String::new();
-    if out.try_reserve(cap).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut out, cap)?;
     if neg {
         out.push('-');
     }
@@ -510,9 +486,7 @@ fn parse_decimal_limbs(s: &str) -> R<Option<Vec<u32>>> {
     let bytes = s.as_bytes();
     let n = (bytes.len() + 8) / 9;
     let mut limbs: Vec<u32> = Vec::new();
-    if limbs.try_reserve(n).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut limbs, n)?;
     let mut end = bytes.len();
     while end > 0 {
         let start = end.saturating_sub(9);
@@ -536,9 +510,7 @@ fn limbs_to_bytes(mut l: Vec<u32>) -> R<Vec<u8>> {
     trim(&mut l);
     if l.is_empty() {
         let mut z: Vec<u8> = Vec::new();
-        if z.try_reserve(1).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut z, 1)?;
         z.push(0);
         return Ok(z);
     }
@@ -547,9 +519,7 @@ fn limbs_to_bytes(mut l: Vec<u32>) -> R<Vec<u8>> {
         None => return Err(E_ALLOC),
     };
     let mut bytes_le: Vec<u8> = Vec::new();
-    if bytes_le.try_reserve(cap).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut bytes_le, cap)?;
     while !(l.len() == 1 && l[0] == 0) {
         let mut rem: u64 = 0;
         for i in (0..l.len()).rev() {
@@ -583,9 +553,7 @@ fn twos_negate_checked(mag: Vec<u8>) -> R<Vec<u8>> {
     }
     let n = mag.len();
     let mut out: Vec<u8> = Vec::new();
-    if out.try_reserve(n + 1).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut out, n + 1)?;
     out.resize(n, 0);
     let mut carry = 1u16;
     for i in (0..n).rev() {
@@ -632,9 +600,7 @@ pub fn from_decimal_checked(s: &str) -> R<Option<Vec<u8>>> {
     };
     if limbs.len() == 1 && limbs[0] == 0 {
         let mut z: Vec<u8> = Vec::new();
-        if z.try_reserve(1).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut z, 1)?;
         z.push(0);
         return Ok(Some(z));
     }
@@ -645,9 +611,7 @@ pub fn from_decimal_checked(s: &str) -> R<Option<Vec<u8>>> {
         let mut mag = mag;
         if mag[0] & 0x80 != 0 {
             let n = mag.len();
-            if mag.try_reserve(1).is_err() {
-                return Err(E_ALLOC);
-            }
+            reserve(&mut mag, 1)?;
             mag.push(0);
             mag.copy_within(0..n, 1);
             mag[0] = 0;
@@ -716,7 +680,7 @@ mod tests {
         let mut v = vec![0u8; 126];
         v[0] = 1;
         assert_eq!(dec(&v), p1000);
-        assert_eq!(dec(&to_ext_payload(&v)), p1000);
+        assert_eq!(dec(&to_ext_payload(&v).unwrap()), p1000);
         assert_eq!(bytes(p1000), v);
         v[0] = 0xff;
         assert_eq!(dec(&v), format!("-{p1000}"));

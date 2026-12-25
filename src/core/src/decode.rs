@@ -9,6 +9,7 @@ use crate::error::{
 };
 use crate::shape::ShapeCache;
 use crate::tape::*;
+use crate::util::{copy, copy_strings, reserve};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DecodeMode {
@@ -80,23 +81,8 @@ pub(crate) fn define_seq_slot(
             return Ok(());
         }
     }
-    let mut keys: Vec<String> = Vec::new();
-    if keys.try_reserve(sh.keys.len()).is_err() {
-        return Err(E_ALLOC);
-    }
-    for k in &sh.keys {
-        let mut s = String::new();
-        if s.try_reserve(k.len()).is_err() {
-            return Err(E_ALLOC);
-        }
-        s.push_str(k);
-        keys.push(s);
-    }
-    let mut enc = Vec::new();
-    if enc.try_reserve(sh.enc.len()).is_err() {
-        return Err(E_ALLOC);
-    }
-    enc.extend_from_slice(&sh.enc);
+    let keys = copy_strings(&sh.keys)?;
+    let enc = copy(sh.enc.as_slice())?;
     seq_dec.set_slot(
         idx,
         SlotKeys {
@@ -154,42 +140,32 @@ impl<'a> Decoder<'a> {
     }
 
     fn push_word(&mut self, w: u32) -> R<()> {
-        if self.w.try_reserve(1).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut self.w, 1)?;
         self.w.push(w);
         Ok(())
     }
 
     fn push_f64(&mut self, v: f64) -> R<()> {
-        if self.f.try_reserve(1).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut self.f, 1)?;
         self.f.push(v);
         Ok(())
     }
 
     fn append_s(&mut self, bytes: &[u8]) -> R<()> {
-        if self.s.try_reserve(bytes.len()).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut self.s, bytes.len())?;
         self.s.extend_from_slice(bytes);
         Ok(())
     }
 
     fn append_b(&mut self, bytes: &[u8]) -> R<()> {
-        if self.bl.try_reserve(bytes.len()).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut self.bl, bytes.len())?;
         self.bl.extend_from_slice(bytes);
         Ok(())
     }
 
     fn push_frame(&self, stack: &mut Vec<Frame>, f: Frame) -> R<()> {
         let _ = self;
-        if stack.try_reserve(1).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(stack, 1)?;
         stack.push(f);
         Ok(())
     }
@@ -353,9 +329,7 @@ impl<'a> Decoder<'a> {
             let (s, e, units) = self.read_bundle_ref()?;
             let raw = self.b.get(s..e).ok_or(E_EXT)?;
             let (cow, _) = crate::util::sanitize_utf8(raw)?;
-            if self.s.try_reserve(cow.len()).is_err() {
-                return Err(E_ALLOC);
-            }
+            reserve(&mut self.s, cow.len())?;
             self.s.extend_from_slice(&cow);
             return self.push_word(word(STR, units));
         }
@@ -555,9 +529,7 @@ impl<'a> Decoder<'a> {
             return Err(E_EOF);
         }
         let mut keys = Vec::new();
-        if keys.try_reserve(n).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut keys, n)?;
         for _ in 0..n {
             keys.push(self.parse_key_token()?);
         }
@@ -906,22 +878,6 @@ fn i64_key(v: i64) -> R<String> {
     Ok(out)
 }
 
-struct FallibleWriter<'a>(&'a mut Vec<u8>);
-
-impl std::io::Write for FallibleWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.0.try_reserve(buf.len()).is_err() {
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, "alloc"));
-        }
-        self.0.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// JS Number.prototype.toString for map keys: shortest round-trip decimal
 /// digits (via serde_json/ryu) formatted with ECMAScript's fixed/exponent cutoffs.
 fn js_number_string(v: f64) -> R<String> {
@@ -937,8 +893,13 @@ fn js_number_string(v: f64) -> R<String> {
     if v == 0.0 {
         return crate::util::copy("0");
     }
-    let mut raw = Vec::new();
-    serde_json::to_writer(FallibleWriter(&mut raw), &v).map_err(|_| E_ALLOC)?;
+    let mut tmp = [0u8; 32];
+    let left = {
+        let mut cur = &mut tmp[..];
+        serde_json::to_writer(&mut cur, &v).map_err(|_| E_ALLOC)?;
+        cur.len()
+    };
+    let raw = &tmp[..32 - left];
     let neg = raw.first() == Some(&b'-');
     let body = if neg { &raw[1..] } else { &raw[..] };
     let (mant, exp10) = match body.iter().position(|&c| c == b'e' || c == b'E') {
@@ -951,9 +912,7 @@ fn js_number_string(v: f64) -> R<String> {
     };
     let point = mant.iter().position(|&c| c == b'.').unwrap_or(mant.len()) as i32;
     let mut digits: Vec<u8> = Vec::new();
-    if digits.try_reserve(mant.len()).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut digits, mant.len())?;
     for &c in mant {
         if c != b'.' {
             digits.push(c);
@@ -981,9 +940,7 @@ fn js_number_string(v: f64) -> R<String> {
             None => return Err(E_ALLOC),
         };
         let mut out = String::new();
-        if out.try_reserve(cap).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut out, cap)?;
         out.push_str(sign);
         out.push_str(dstr);
         for _ in 0..(n - k) {
@@ -997,9 +954,7 @@ fn js_number_string(v: f64) -> R<String> {
             None => return Err(E_ALLOC),
         };
         let mut out = String::new();
-        if out.try_reserve(cap).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut out, cap)?;
         out.push_str(sign);
         out.push_str(&dstr[..cut]);
         out.push('.');
@@ -1017,9 +972,7 @@ fn js_number_string(v: f64) -> R<String> {
             None => return Err(E_ALLOC),
         };
         let mut out = String::new();
-        if out.try_reserve(cap).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut out, cap)?;
         out.push_str(sign);
         out.push_str("0.");
         for _ in 0..zeros {
@@ -1044,9 +997,7 @@ fn js_number_string(v: f64) -> R<String> {
             None => return Err(E_ALLOC),
         };
         let mut out = String::new();
-        if out.try_reserve(cap).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut out, cap)?;
         out.push_str(sign);
         if k == 1 {
             out.push_str(dstr);
@@ -1108,9 +1059,7 @@ fn decode_root_slow(
         bundle: None,
     };
     let mut stack: Vec<Frame> = Vec::new();
-    if stack.try_reserve(16).is_err() {
-        return Err(E_ALLOC);
-    }
+    reserve(&mut stack, 16)?;
     stack.push(Frame::Values(left));
     loop {
         let action = {
@@ -1158,9 +1107,7 @@ fn decode_root_slow(
                         expecting_key,
                         ..
                     }) => {
-                        if keys.try_reserve(1).is_err() {
-                            return Err(E_ALLOC);
-                        }
+                        reserve(keys, 1)?;
                         keys.push(key);
                         *expecting_key = false;
                     }
@@ -1234,6 +1181,9 @@ pub fn decode_frame_to_tape(codec: &mut Codec, frame: &[u8], mode: DecodeMode) -
     let mut mp = std::mem::take(&mut codec.mp);
     let result = decode_frame_inner(codec, frame, mode, &mut mp);
     codec.mp = mp;
+    if result.is_err() && codec.shapes.is_over() {
+        codec.clear_shapes();
+    }
     result
 }
 
@@ -1299,7 +1249,7 @@ pub fn decode_block_values(codec: &mut Codec, mp: &[u8], start: usize) -> R<(usi
         codec.clear_tape();
         return Err(if tail_error != 0 { tail_error } else { E_EXT });
     }
-    if codec.w.try_reserve(1).is_err() {
+    if reserve(&mut codec.w, 1).is_err() {
         codec.clear_tape();
         return Err(E_ALLOC);
     }
@@ -1334,9 +1284,7 @@ fn decode_frame_inner(
         // Keep the initialized high-water length: LZ4 overwrites every byte of
         // `mp[..s0]`, so only bytes beyond the previous length need zeroing.
         if mp.len() < s0 {
-            if mp.try_reserve(s0 - mp.len()).is_err() {
-                return Err(E_ALLOC);
-            }
+            reserve(mp, s0 - mp.len())?;
             mp.resize(s0, 0);
         }
         let compressed = &frame[header_size..header_size + s1];
@@ -1348,8 +1296,5 @@ fn decode_frame_inner(
         debug_assert_eq!(n, 1);
         Ok(())
     })();
-    if res.is_err() && codec.shapes.is_over() {
-        codec.clear_shapes();
-    }
     res
 }

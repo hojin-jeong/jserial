@@ -66,3 +66,31 @@ fn native_decode_frame_respects_shape_budget() {
     }
     assert!(dec.shapes.shapes.len() <= MAX_SHAPES + 2);
 }
+
+#[test]
+fn block_reservation_failure_skips_block_and_keeps_stream() {
+    let mut blocks = Vec::new();
+    // A block whose output reservation will be failed by the test hook.
+    blocks.extend_from_slice(&(1u32 << 20).to_le_bytes());
+    blocks.extend_from_slice(&1u32.to_le_bytes());
+    blocks.push(0);
+    // A second valid literal block containing the msgpack integer 1.
+    blocks.extend_from_slice(&1u32.to_le_bytes());
+    blocks.extend_from_slice(&2u32.to_le_bytes());
+    blocks.extend_from_slice(&[0x10, 0x01]);
+
+    let mut c = Codec::default();
+    c.recv = blocks.clone();
+    crate::util::fail_next_reserve();
+    assert_eq!(c.block_next_batch(), Err(crate::error::E_ALLOC));
+    assert_eq!(c.block_next_batch(), Ok(1));
+    assert_eq!(c.block_error, 0);
+
+    let mut c = Codec::default();
+    c.recv = blocks;
+    crate::util::fail_next_reserve();
+    assert_eq!(c.block_next_raw(), Err(crate::error::E_ALLOC));
+    assert_eq!(c.block_next_raw(), Ok(crate::BLOCK_VALUE));
+    assert_eq!(c.out_len, 1);
+    assert_eq!(&c.out[c.out_start..c.out_start + c.out_len], &[0x01]);
+}

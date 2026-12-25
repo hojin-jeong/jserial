@@ -7,6 +7,7 @@
 use crate::decode::{decode_frame_to_tape, DecodeMode};
 use crate::error::{E_ALLOC, R};
 use crate::tape::Codec;
+use crate::util::reserve;
 
 pub const FRAME_NEED_MORE: u32 = 0;
 pub const FRAME_VALUE: u32 = 1;
@@ -71,9 +72,7 @@ impl Codec {
             }
             self.frame_pos = 0;
         }
-        if self.frame_recv.try_reserve(src.len()).is_err() {
-            return Err(E_ALLOC);
-        }
+        reserve(&mut self.frame_recv, src.len())?;
         self.frame_recv.extend_from_slice(src);
         Ok(())
     }
@@ -141,7 +140,8 @@ impl Codec {
             }
         };
         if self.mp.len() < s0 {
-            if self.mp.try_reserve(s0 - self.mp.len()).is_err() {
+            let add = s0 - self.mp.len();
+            if reserve(&mut self.mp, add).is_err() {
                 self.frame_recv.clear();
                 self.frame_pos = 0;
                 return Err(E_ALLOC);
@@ -156,7 +156,7 @@ impl Codec {
             return Err(crate::error::E_LZ4);
         }
         self.out.clear();
-        if self.out.try_reserve(total).is_err() {
+        if reserve(&mut self.out, total).is_err() {
             self.frame_recv.clear();
             self.frame_pos = 0;
             return Err(E_ALLOC);

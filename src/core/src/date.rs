@@ -1,6 +1,7 @@
 //! msgpack timestamp (ext 0xff) and ISO-8601 formatting for JSON text.
 
 use crate::error::{E_ALLOC, R};
+use crate::util::reserve;
 
 pub const MAX_DATE_MS: f64 = 8_640_000_000_000_000.0;
 
@@ -89,7 +90,7 @@ pub fn iso_string(ms: f64) -> R<Option<String>> {
     let milli = rem % 1000;
     let (year, month, day) = civil_from_days(days);
     let mut out = String::new();
-    out.try_reserve(40).map_err(|_| E_ALLOC)?;
+    reserve(&mut out, 40)?;
     if (0..=9999).contains(&year) {
         write!(
             out,

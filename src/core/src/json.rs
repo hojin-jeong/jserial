@@ -18,11 +18,7 @@ const SAFE_INT: i64 = 9_007_199_254_740_992; // 2^53
 const MAX_DEPTH: u32 = 512;
 
 fn ensure_vec<T>(v: &mut Vec<T>, n: usize) -> R<()> {
-    if v.try_reserve(n).is_err() {
-        Err(E_ALLOC)
-    } else {
-        Ok(())
-    }
+    reserve(v, n)
 }
 
 #[inline]
@@ -550,9 +546,7 @@ impl<'a> JsonWriter<'a> {
                 if n > MAX_PAYLOAD {
                     return Err(E_TAPE);
                 }
-                if stack.try_reserve(1).is_err() {
-                    return Err(E_ALLOC);
-                }
+                reserve(&mut *stack, 1)?;
                 out_push(&mut self.out, b'[')?;
                 stack.push(JFrame::Arr {
                     left: n as u64,
@@ -563,9 +557,7 @@ impl<'a> JsonWriter<'a> {
                 if self.shapes.shapes.get(n).is_none() {
                     return Err(E_TAPE);
                 }
-                if stack.try_reserve(1).is_err() {
-                    return Err(E_ALLOC);
-                }
+                reserve(&mut *stack, 1)?;
                 out_push(&mut self.out, b'{')?;
                 stack.push(JFrame::Obj {
                     shape: n as u32,
