@@ -23,7 +23,7 @@ Serialize a value to a compressed frame and read it back in Node.js, Bun, a brow
 
 ## Installation
 
-Use Node.js 20 or later, or Bun. The WASM core requires fixed-width WebAssembly SIMD (`simd128`). There is no fallback. If the core cannot load, jserial reports `jserial requires WebAssembly SIMD (simd128)`.
+Use Node.js 20 or later, or Bun. The WASM core requires fixed-width WebAssembly SIMD (`simd128`). There is no fallback. If the core cannot load, jserial reports an error whose message starts with `jserial requires WebAssembly SIMD (simd128)`.
 
 To use the npm release in an application:
 
@@ -61,6 +61,8 @@ const deserialized = serializer.deserialize(serialized);
 if (deserialized instanceof Error) throw deserialized;
 console.log(deserialized); // { hello: 'world' }
 ```
+
+`serialize()` and `deserialize()` return an `Error` for some failures instead of throwing it, so check the result as the examples do. `deserialize()` returns an `Error` for a buffer that is not a `Uint8Array` of at least two bytes, a frame with a bad header, or failed decompression. It throws when the frame needs shared structures that are not loaded, and when the MessagePack data is malformed.
 
 ## Zero-Copy API
 
@@ -111,7 +113,7 @@ const result = serializer.deserialize(serializer.serialize(value));
 console.log(result instanceof CustomClass, result.customData); // true { hello: 'world' }
 ```
 
-Register the same extension on both sides. `write` returns a value for jserial to serialize, and `read` receives that value. Use `pack` and `unpack` instead to work with a custom byte payload. On the default path, `unpack` receives only the payload bytes (`Buffer` or `Uint8Array`); calling its second argument `readAt` throws an error.
+Register the same extension on both sides. `write` returns a value for jserial to serialize, and `read` receives that value. Use `pack` and `unpack` instead to work with a custom byte payload. On the default path, `unpack` receives the payload bytes as its first argument; its second argument, `readAt`, throws if called.
 
 ### When msgpackr loads
 
@@ -119,7 +121,7 @@ The default serializer, dictionaries, and streams don't load `msgpackr`. It load
 
 - Access `defaultPacker`, `dictionaryPacker`, or `JsonSerializer.isNativeAccelerationEnabled`. Accessing `defaultPacker` switches that serializer to msgpackr. Accessing `dictionaryPacker` switches its dictionary methods to the same packer so they share its structures.
 - Set a constructor `options` key other than `copyBuffers`, `mapsAsObjects`, `variableMapSize`, `moreTypes`, or `bundleStrings`, or change one of the last four from its default. Those defaults are `mapsAsObjects: true`, `variableMapSize: false`, `moreTypes: true`, and `bundleStrings: false`. For `BlockFrameStream`, any `packrOptions` key other than `copyBuffers` selects msgpackr.
-- Encode with a `pack` extension or call `this.pack(...)` inside a `write` callback. Registering an extension does not by itself load msgpackr.
+- Encode with a `pack` extension. Registering an extension, or encoding one with a `write` callback, does not load msgpackr.
 
 `serializeTo(packer, value)` and `deserializeTo(packer, bytes)` use your supplied msgpackr packer. Pass `undefined` to use the serializer's regular path instead.
 
@@ -143,7 +145,7 @@ console.log(deserialized); // { hello: 'world' }
 
 ## Stream Framing
 
-For TCP sockets, WebSockets, or other stream-based communication, use `FrameStream` to handle message framing automatically. `FrameStream` defaults to `copyBuffers: true` for decoded binary fields unless `options.copyBuffers` is explicitly set on the `JsonSerializer` instance.
+For TCP sockets, WebSockets, or other stream-based communication, use `FrameStream` to handle message framing automatically. `FrameStream` copies decoded binary fields by default. If `options.copyBuffers` is set on the `JsonSerializer` instance, the stream uses that setting instead.
 
 ### Node.js (Native Streams)
 
@@ -203,6 +205,8 @@ frame.close();
 
 On Node.js streams, `BlockFrameStream` batches messages into LZ4-compressed blocks and shares MessagePack structures across blocks. `write()` serializes the value when called; awaiting it does not guarantee that the block has been sent. Use `flush()` to send any buffered messages now. On a decode error, the underlying stream emits `'error'`, and pending reads are filled with `null` for messages still missing. Later valid blocks remain readable.
 
+If an automatic flush (see `flushInterval`) fails while encoding or compressing a block, the error is not thrown from the timer, and the messages buffered in that block are discarded. The next `write()`, `writeV()`, or `flush()` rejects with the error once. For `write()` and `writeV()`, the value was not buffered, so send it again. Later calls continue normally.
+
 **Wire format**: `[4B decompressed_len (LE)][4B compressed_len (LE)][LZ4(sequential msgpack...)]`
 
 ```javascript
@@ -227,7 +231,7 @@ frame.destroy();
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `blockSize` | `number` | `65536` | Flush threshold in bytes. Smaller = lower latency, less compression. |
+| `blockSize` | `number` | `65536` | Flush threshold in bytes. |
 | `flushInterval` | `number` | `10` | Auto-flush idle timeout (ms). `0` disables timer flushing. |
 | `packrOptions` | `object` | `{}` | `copyBuffers` defaults to `true`. The core handles `copyBuffers`; any other key selects the msgpackr-backed stream and forwards the options to `Packr`/`Unpackr`. |
 
@@ -329,7 +333,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`encode_from` and `decode_to` work with Serde types through JSON. Use `Codec::encode` and `Codec::decode` when you need to preserve types such as Date or Set. `Codec::encode` and `Codec::decode` reject values nested more than 1,024 levels deep. A frame that JavaScript can read may be too deeply nested for Rust. The JSON path has lower limits: `encode_from` rejects JSON nested more than 512 levels, and `decode_to` fails on frames nested 128 or more levels because serde_json limits recursion to 128. A frame with duplicate keys, such as a JavaScript `Map` with keys `1` and `'1'`, decodes to both entries with `Codec::decode`, and encoding that value again fails with a duplicate-key error; `decode_to`, Go `Decode`, and JavaScript keep only the last entry.
+`encode_from` and `decode_to` work with Serde types through JSON. Use `Codec::encode` and `Codec::decode` when you need to preserve types such as Date or Set. `Codec::encode` and `Codec::decode` reject values nested more than 1,024 levels deep. A frame that JavaScript can read may be too deeply nested for Rust. The JSON path has lower limits: `encode_from` rejects JSON nested more than 512 levels, and `decode_to` fails on frames nested 128 or more levels because serde_json limits recursion to 128. A frame with duplicate keys, such as a JavaScript `Map` with keys `1` and `'1'`, decodes to both entries with `Codec::decode`, and encoding that value again fails with a duplicate-key error; `decode_to` into `serde_json::Value`, Go `Decode`, and JavaScript keep only the last entry.
 
 ## Types Across Languages
 
@@ -351,7 +355,7 @@ Exchange plain frames using JavaScript `serialize()` and `deserialize()`, Go `En
 
 - **Integers:** Go `Encode` sends integer types as numbers within the inclusive range `[-2^53, 2^53]` and as BigInt outside it. Go `EncodeJSON` and Rust `encode_from` apply the same rule to integer literals in their JSON input. To send BigInt explicitly, use JavaScript `bigint` (for example, `9007199254740993n`), Go `*big.Int`, or Rust `Value::BigInt`. A JavaScript `number`, Go `float64`, or Rust `Value::Number` cannot recover precision already lost in floating-point conversion.
 - **JSON text:** On decode, valid dates become ISO strings, BigInt becomes an integer literal, Set becomes an array, and binary becomes a base64 string. Invalid dates and non-finite numbers become `null`. `undefined` is omitted from objects and becomes `null` in arrays or at the root. Re-encoding the text does not restore these types; for example, an ISO string is encoded as a string, not a Date. Use the value APIs if your JSON parser would round a large integer.
-- **JS-only types:** When decoding a frame, Go and Rust report an error naming the type for `RegExp`, `Error`, typed arrays other than `Uint8Array`, `ArrayBuffer`, `DataView`, and custom class extensions. Go `Decode` also rejects invalid dates; use valid dates for interoperability.
+- **JS-only types:** When decoding a frame, Go and Rust report an error naming the type for `RegExp`, `Error`, typed arrays other than `Uint8Array`, `ArrayBuffer`, `DataView`, and custom class extensions. Go `Decode` rejects invalid dates with an error, while Rust keeps them as `Date(NaN)`. Use valid dates for interoperability.
 - **Object keys:** Go `Encode` returns an error if replacing invalid UTF-8 makes two map keys equal. `__proto__` is outside the cross-language guarantee. Go and Rust keep it in both the value and JSON APIs. JavaScript decodes it as `__proto_`, as 0.2.8 does. If both keys are in one object, JavaScript keeps the entry written last, without an error.
 
 ## Benchmark
@@ -362,13 +366,59 @@ From the repository, run the following with Node.js 26 and the project's depende
 node bench/readme.mjs
 ```
 
-To compare with an installed copy of 0.2.8, point the same script at that copy's `lib/jserial.js`. The check alternates versions in both native modes, covering English and Korean records, a small object, raw LZ4, `FrameStream`, and `BlockFrameStream`. Run with `--help` to list the case IDs.
+To compare with an installed copy of 0.2.8, point the same script at that copy's `lib/jserial.js`. The copy's directory must also contain `lz4.js`. The check alternates versions in both native modes, covering English and Korean records, a small object, raw LZ4, `FrameStream`, and `BlockFrameStream`. A case fails if jserial takes more than 1/0.97 (about 1.031) times as long as 0.2.8, that is, if it is more than about 3% slower. Run with `--help` to list the case IDs.
 
 ```sh
 node bench/readme.mjs --check --baseline /path/to/jserial-0.2.8/lib/jserial.js
 ```
 
-BENCHMARK_TABLES
+Results from one run of `node bench/readme.mjs` on Node.js v26.15.0:
+
+- Node Version: v26.15.0
+- Benchmark JSON Size: 441,753 bytes (2,450 structured records)
+
+Ratio is the encoded size as a share of the `JSON.stringify` size.
+
+### Node.js (`msgpackr-extract` enabled, `isNativeAccelerationEnabled: true`)
+
+| Library              |      Size |   Ratio |  Serialize | Deserialize |
+| :------------------- | --------: | ------: | ---------: | ----------: |
+| JSON.stringify       |  441,753 B | 100.00% |    0.59 ms |     1.52 ms |
+| Msgpackr             |  179,234 B |  40.57% |    0.90 ms |     0.46 ms |
+| JSON + Gzip          |   40,986 B |   9.28% |    2.76 ms |     1.79 ms |
+| JSON + Brotli        |   15,154 B |   3.43% |  720.64 ms |     1.86 ms |
+| JSON + Zstd (Native) |   19,170 B |   4.34% |    0.94 ms |     1.70 ms |
+| JSON + Inflate       |   40,974 B |   9.28% |    2.60 ms |     1.72 ms |
+| **jserial**          |   64,795 B |  14.67% |    1.04 ms |     0.49 ms |
+| **jserial (view)**   |   64,795 B |  14.67% |    1.02 ms |     0.52 ms |
+
+### Node.js (`msgpackr-extract` disabled, `isNativeAccelerationEnabled: false`)
+
+| Library              |      Size |   Ratio |  Serialize | Deserialize |
+| :------------------- | --------: | ------: | ---------: | ----------: |
+| Msgpackr             |  179,234 B |  40.57% |    0.90 ms |     0.84 ms |
+| **jserial**          |   64,795 B |  14.67% |    1.00 ms |     0.48 ms |
+| **jserial (view)**   |   64,795 B |  14.67% |    1.02 ms |     0.53 ms |
+
+### BlockFrameStream vs FrameStream (1000 msgs)
+
+Measured on Node v26.15.0 (`native=true`):
+
+| Metric | FrameStream | BlockFrameStream |
+| :--- | ---: | ---: |
+| Write (1000 msgs) | 1.06 ms | **0.52 ms** (2.05x faster) |
+| `readV(1000)` | 0.70 ms | **0.24 ms** (2.87x faster) |
+| `read()` × 1000 | 0.78 ms | **0.29 ms** (2.73x faster) |
+| Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
+
+Measured on Node v26.15.0 (`native=false`):
+
+| Metric | FrameStream | BlockFrameStream |
+| :--- | ---: | ---: |
+| Write (1000 msgs) | 1.12 ms | **0.51 ms** (2.22x faster) |
+| `readV(1000)` | 0.80 ms | **0.24 ms** (3.30x faster) |
+| `read()` × 1000 | 0.80 ms | **0.28 ms** (2.81x faster) |
+| Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
 
 ## Optional Zstd API
 
