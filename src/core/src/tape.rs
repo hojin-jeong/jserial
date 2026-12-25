@@ -363,8 +363,15 @@ impl Codec {
         reset_vec(&mut self.b, KEEP);
         self.ascii = true;
         self.shapes.clear();
-        reset_vec(&mut self.mp, KEEP);
-        reset_vec(&mut self.out, KEEP);
+        // LZ4 overwrites `mp`/`out` up to their used length before anyone reads
+        // them, so keep them initialized to avoid zero-filling on the first
+        // decode or compression after a pooled reset.
+        if self.mp.capacity() > KEEP {
+            self.mp = Vec::new();
+        }
+        if self.out.capacity() > KEEP {
+            self.out = Vec::new();
+        }
         self.out_start = 0;
         self.out_len = 0;
         reset_vec(&mut self.json, KEEP);
