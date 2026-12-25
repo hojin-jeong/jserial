@@ -18,8 +18,9 @@
 //! * 6 STR: payload is UTF-16 code units; consumes UTF-8 bytes from `utf8`
 //! * 7 ARR: payload is element count; followed by that many nodes
 //! * 8 OBJ: payload is shape id (`js_shape`/`js_shape_keys`), or
-//!   `WIDE_SHAPE | ordinal` for a JS-host wide record; followed by value
-//!   nodes in key order (the shape's keys, or the matching `WIDE_REC` keys)
+//!   `WIDE_SHAPE | ordinal` for a frame-local `WIDE_REC`, or
+//!   `WIDE_SHAPE | WIDE_SLOT | slot` for a `WIDE_REC_SLOT`; followed by value
+//!   nodes in key order (the shape's keys, or the matching wide record keys)
 //! * 9 BIN: payload is byte length; consumes bytes from `bytes`
 //! * 10 DATE: consumes one f64 (milliseconds since epoch, NaN = invalid Date)
 //! * 11 BIGINT: payload is byte length of big-endian two's-complement bytes;
@@ -42,6 +43,11 @@
 //!     bytes. Later references to the record are `OBJ` nodes with payload
 //!     `WIDE_SHAPE | ordinal`, where the ordinal counts `WIDE_REC` nodes in
 //!     tape order.
+//!   - 0x203 WIDE_REC_SLOT: two raw words (key count, record slot), then key
+//!     `STR` nodes and values as for `WIDE_REC`. The host stores the keys at
+//!     that slot and later references are `OBJ` nodes with payload
+//!     `WIDE_SHAPE | WIDE_SLOT | slot`; sequential streams can reuse a slot
+//!     across blocks and dictionary frames can reuse its constructor cache.
 //! * 14 MAP: payload is pair count; followed by `2 * count` nodes key,value
 //! * 15 EXT: payload is extension type; followed by exactly one value node
 //!   (Set/Error/RegExp/custom extension payload; write extensions encode as
@@ -78,7 +84,7 @@
 //!   `js_frame_next`, `js_frame_next_raw`, `js_block_next_batch`) update it
 //!   before returning, so the host can read lengths without a second `js_sync`
 //!   call. `js_sync(out_ptr)` still works. Asking for it also marks the JS
-//!   host, which enables `TYPED` 0x200 binary references and 0x201/0x202
+//!   host, which enables `TYPED` 0x200 binary references and 0x201/0x202/0x203
 //!   wide maps/records in decoded tape. Go and native Rust never ask for it.
 //! * `js_shapes_clear()` drops the shape cache (live sequential/dictionary
 //!   structures keep their key copies and re-intern cached ids lazily).
@@ -89,6 +95,8 @@
 //!   `0xffffffff` on error.
 //! * `js_shape_keys(id) -> len`: writes JSON key array to `aux`; returns
 //!   `0xffffffff` if the id is not in the cache.
+//! * `js_dict_keys(slot) -> len`: writes the loaded shared structure's key
+//!   array as JSON to `aux`; returns `0xffffffff` when the slot is missing.
 //!
 //! Values:
 //! * `js_ext_set(ptr, 256) -> status` sets the extension decoding kind per
@@ -412,6 +420,19 @@ pub extern "C" fn js_shape_keys(id: u32) -> u32 {
     let c = codec();
     let keys = match c.shapes.shapes.get(id as usize) {
         Some(sh) => &sh.keys,
+        None => return u32::MAX,
+    };
+    if crate::json::encode_json_key_array(keys, &mut c.aux).is_err() {
+        return u32::MAX;
+    }
+    c.aux.len() as u32
+}
+
+#[no_mangle]
+pub extern "C" fn js_dict_keys(slot: u32) -> u32 {
+    let c = codec();
+    let keys = match c.dict.shared.get(slot as usize) {
+        Some(entry) => &entry.keys,
         None => return u32::MAX,
     };
     if crate::json::encode_json_key_array(keys, &mut c.aux).is_err() {

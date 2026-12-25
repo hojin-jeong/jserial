@@ -52,6 +52,16 @@ pub const WIDE_INT_MIN: usize = 32;
 /// followed by the key count, one `STR` per key, then the values. Later uses in
 /// the frame are `OBJ` words with payload `WIDE_SHAPE | ordinal`.
 pub const WIDE_REC: usize = 0x202;
+/// JS host only: a wide record bound to a stable record slot (sequential and
+/// dictionary shared structures). The word is followed by the key count, the
+/// slot index, one `STR` per key, then the values. Later uses are `OBJ` words
+/// with payload `WIDE_SHAPE | WIDE_SLOT | slot`; the host keeps the keys for
+/// that slot so sequential streams can refer to records defined in an earlier
+/// block and dictionary frames can reuse its constructor cache.
+pub const WIDE_REC_SLOT: usize = 0x203;
+/// Payload flag distinguishing a slot-bound wide record from a frame-local
+/// `WIDE_REC` ordinal.
+pub const WIDE_SLOT: u32 = 1 << 26;
 /// Payloads at or above this value in an `OBJ` word are wide-record references;
 /// shape ids stay below it (see `shape::ShapeCache::intern_keys`).
 pub const WIDE_SHAPE: u32 = 1 << 27;

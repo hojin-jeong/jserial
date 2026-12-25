@@ -42,6 +42,11 @@ pub enum FastOutcome {
     },
 }
 
+enum RecordFast {
+    Shape { shape_id: u32, count: u32 },
+    DictWide { slot: usize, count: u32 },
+}
+
 struct Counters {
     wi: usize,
     fi: usize,
@@ -84,18 +89,22 @@ impl SlotTable {
     }
 
     /// Slots for the general decoder, which needs a cached shape for each.
+    /// Only normal-mode record references use these slots; sequential and
+    /// dictionary decoders resolve their own structures, so wide ids can be
+    /// passed through for them.
     fn to_options(
         &self,
         mp: &[u8],
         wide_defs: &[usize],
         shapes: &mut ShapeCache,
+        mode: DecodeMode,
     ) -> R<[Option<u32>; 64]> {
         let mut slots = [None; 64];
         let mut mask = self.mask;
         while mask != 0 {
             let k = mask.trailing_zeros() as usize;
             let mut id = unsafe { self.shape[k].assume_init() };
-            if id >= WIDE_SHAPE {
+            if id >= WIDE_SHAPE && mode == DecodeMode::Normal {
                 let q = *wide_defs.get((id - WIDE_SHAPE) as usize).ok_or(E_REC)?;
                 let (n, _, keys, _) = scan_keys(mp, mp.len(), q).ok_or(E_REC)?;
                 let keys = parse_key_strings(mp, keys, n)?.ok_or(E_REC)?;
@@ -577,6 +586,25 @@ fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>>
     Ok(Some(keys))
 }
 
+/// Copy a key into the tape string lane and return its UTF-16 unit count.
+/// Safety: `dst` is writable for `key.len()` bytes at `*si`; the caller
+/// reserved enough space in the string lane before the fast loop.
+#[inline]
+unsafe fn put_tape_str(key: &str, dst: *mut u8, si: &mut usize) -> R<u32> {
+    let bytes = key.as_bytes();
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(*si), bytes.len());
+    *si += bytes.len();
+    let units = if key.is_ascii() {
+        bytes.len()
+    } else {
+        crate::util::utf16_units(bytes)
+    };
+    if units > MAX_PAYLOAD {
+        return Err(E_TAPE);
+    }
+    Ok(units as u32)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn define_record_fast(
     b: &[u8],
@@ -634,10 +662,11 @@ fn resolve_record_fast(
     dict: &mut DictState,
     dict_dec: &mut DictDecFrame,
     slots: &mut SlotTable,
-) -> R<Option<(u32, u32)>> {
+    bin_refs: bool,
+) -> R<Option<RecordFast>> {
     let idx = (token & 0x3f) as usize;
     if let Some((shape_id, count)) = slots.get(idx) {
-        return Ok(Some((shape_id, count)));
+        return Ok(Some(RecordFast::Shape { shape_id, count }));
     }
     let shape_id = match mode {
         DecodeMode::Normal => return Ok(None),
@@ -649,6 +678,19 @@ fn resolve_record_fast(
                 Some(slot) => slot,
                 None => return Ok(None),
             };
+            if let Some(id) = slot.cached {
+                if id >= WIDE_SHAPE {
+                    let count = slot.keys.len();
+                    if count > MAX_PAYLOAD {
+                        return Err(E_TAPE);
+                    }
+                    slots.set(idx, id, count as u32);
+                    return Ok(Some(RecordFast::Shape {
+                        shape_id: id,
+                        count: count as u32,
+                    }));
+                }
+            }
             resolve_slot(shapes, slot)?
         }
         DecodeMode::Dict => {
@@ -656,6 +698,16 @@ fn resolve_record_fast(
                 if let Some(&id) = dict_dec.shared_override.get(&idx) {
                     id
                 } else if let Some(slot) = dict.shared.get_mut(idx) {
+                    if bin_refs && slot.enc.len() > MAX_KEY_BYTES {
+                        let count = slot.keys.len();
+                        if count > MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        return Ok(Some(RecordFast::DictWide {
+                            slot: idx,
+                            count: count as u32,
+                        }));
+                    }
                     resolve_slot(shapes, slot)?
                 } else if dict.reloaded {
                     return Ok(None);
@@ -680,7 +732,10 @@ fn resolve_record_fast(
         return Err(E_TAPE);
     }
     slots.set(idx, shape_id, count as u32);
-    Ok(Some((shape_id, count as u32)))
+    Ok(Some(RecordFast::Shape {
+        shape_id,
+        count: count as u32,
+    }))
 }
 
 /// Safety: lane pointers are writable for the reservations made in
@@ -777,7 +832,7 @@ unsafe fn fast_loop(
                 return Ok(FastOutcome::Fallback {
                     p: snap.token_start,
                     left: snap.left,
-                    slots: slots.to_options(mp, &wide_defs, shapes)?,
+                    slots: slots.to_options(mp, &wide_defs, shapes, mode)?,
                 });
             }
             c.wi = wi;
@@ -786,7 +841,7 @@ unsafe fn fast_loop(
             return Ok(FastOutcome::Fallback {
                 p: $token_start,
                 left,
-                slots: slots.to_options(mp, &wide_defs, shapes)?,
+                slots: slots.to_options(mp, &wide_defs, shapes, mode)?,
             });
         }};
     }
@@ -993,18 +1048,20 @@ unsafe fn fast_loop(
             } else if t < 0x40 {
                 emit!(((t as u32) << 4) | INT);
             } else if t < 0x80 {
-                let (shape_id, count) = match resolve_record_fast(
-                    t, mode, shapes, seq_dec, dict, dict_dec, &mut slots,
+                match resolve_record_fast(
+                    t, mode, shapes, seq_dec, dict, dict_dec, &mut slots, bin_refs,
                 )? {
-                    Some(v) => v,
-                    None => {
-                        emit!(((t as u32) << 4) | INT);
-                        (u32::MAX, 0)
+                    Some(RecordFast::Shape { shape_id, count }) => {
+                        emit!(word(OBJ, shape_id as usize));
+                        add = count as u64;
                     }
-                };
-                if shape_id != u32::MAX {
-                    emit!(word(OBJ, shape_id as usize));
-                    add = count as u64;
+                    Some(RecordFast::DictWide { slot, count }) => {
+                        let id = WIDE_SHAPE | WIDE_SLOT | slot as u32;
+                        emit!(word(OBJ, id as usize));
+                        slots.set(slot, id, count);
+                        add = count as u64;
+                    }
+                    None => emit!(((t as u32) << 4) | INT),
                 }
             } else {
                 match t {
@@ -1043,7 +1100,7 @@ unsafe fn fast_loop(
                                 emit!(word(MAP, n));
                                 add = (n as u64) * 2;
                             }
-                            DecodeMode::Normal => {
+                            DecodeMode::Normal | DecodeMode::Dict => {
                                 if n > MAX_PAYLOAD {
                                     return Err(E_TAPE);
                                 }
@@ -1077,7 +1134,6 @@ unsafe fn fast_loop(
                                 }
                                 new_map = Some((obj_pos, n, keybuf.len(), wide));
                             }
-                            DecodeMode::Dict => fallback!(token_start),
                         }
                     }
                     0xc0 => emit!(NULL),
@@ -1252,7 +1308,7 @@ unsafe fn fast_loop(
                             Some(keys) => keys,
                             None => fallback!(token_start),
                         };
-                        let (n, _, keys_start, q_end) = keys;
+                        let (n, header_start, keys_start, q_end) = keys;
                         if q_end - q > MAX_KEY_BYTES && bin_refs && mode == DecodeMode::Normal {
                             let (w_def, s_def) = (wi, si);
                             emit!(word(TYPED, WIDE_REC));
@@ -1269,6 +1325,39 @@ unsafe fn fast_loop(
                             let id = WIDE_SHAPE | wide_defs.len() as u32;
                             wide_defs.push(q);
                             slots.set((id_byte & 0x3f) as usize, id, n as u32);
+                            add = n as u64;
+                        } else if q_end - q > MAX_KEY_BYTES
+                            && bin_refs
+                            && mode == DecodeMode::Sequential
+                        {
+                            let idx = (id_byte & 0x3f) as usize;
+                            if idx >= 32 {
+                                fallback!(token_start);
+                            }
+                            let keys = match parse_key_strings(mp, keys_start, n)? {
+                                Some(keys) => keys,
+                                None => fallback!(token_start),
+                            };
+                            let enc = copy(&mp[header_start..q_end])?;
+                            let wide_id = WIDE_SHAPE | WIDE_SLOT | idx as u32;
+                            seq_dec.set_slot(
+                                idx,
+                                SlotKeys {
+                                    keys,
+                                    enc,
+                                    cached: Some(wide_id),
+                                },
+                            )?;
+                            emit!(word(TYPED, WIDE_REC_SLOT));
+                            emit!(n as u32);
+                            emit!(idx as u32);
+                            let keys = &seq_dec.slots[idx].as_ref().ok_or(E_REC)?.keys;
+                            for key in keys {
+                                let units = put_tape_str(key, s0, &mut si)?;
+                                emit!((units << 4) | STR);
+                            }
+                            slots.set(idx, wide_id, n as u32);
+                            p = q_end;
                             add = n as u64;
                         } else {
                             match define_record_fast(

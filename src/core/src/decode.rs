@@ -544,6 +544,33 @@ impl<'a> Decoder<'a> {
         self.push_frame(stack, Frame::Values(key_count as u64))
     }
 
+    /// Emit a sequential wide record definition for keys already held by a
+    /// record slot. Used when the general decoder continues after a fast
+    /// decode fallback and encounters a reference to that slot.
+    fn emit_wide_slot(&mut self, slot: usize, keys: &[String], stack: &mut Vec<Frame>) -> R<()> {
+        let n = keys.len();
+        if n > MAX_PAYLOAD {
+            return Err(E_TAPE);
+        }
+        self.push_word(word(TYPED, WIDE_REC_SLOT))?;
+        self.push_word(n as u32)?;
+        self.push_word(slot as u32)?;
+        for key in keys {
+            let bytes = key.as_bytes();
+            let units = if key.is_ascii() {
+                bytes.len()
+            } else {
+                crate::util::utf16_units(bytes)
+            };
+            if units > MAX_PAYLOAD {
+                return Err(E_TAPE);
+            }
+            self.append_s(bytes)?;
+            self.push_word(word(STR, units))?;
+        }
+        self.push_frame(stack, Frame::Values(n as u64))
+    }
+
     fn define_record(&mut self, id_byte: u8, stack: &mut Vec<Frame>) -> R<()> {
         let keys = self.parse_keys_array()?;
         let key_count = keys.len();
@@ -584,6 +611,12 @@ impl<'a> Decoder<'a> {
                     Some(slot) => slot,
                     None => return self.push_word(word(INT, token as usize)),
                 };
+                if let Some(id) = slot.cached {
+                    if id >= WIDE_SHAPE {
+                        let keys = copy_strings(&slot.keys)?;
+                        return self.emit_wide_slot(idx, &keys, stack);
+                    }
+                }
                 resolve_slot(self.shapes, slot)?
             }
             DecodeMode::Dict => {
