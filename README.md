@@ -298,6 +298,8 @@ func main() {
 
 Use `codec.Marshal(value)` and `codec.Unmarshal(frame, &value)` to work with structs through `encoding/json`.
 
+`EncodeJSON` rejects JSON nested more than 512 levels, the same limit as Rust's `encode_from`.
+
 ## Rust
 
 Use Rust 1.97.1, the repository's pinned toolchain. If you're starting a new application, run `cargo +1.97.1 new my-app` and enter its directory. Add the crate from a local checkout to your `Cargo.toml`. The example also uses `serde_json` for the JSON round trip. This uses the native core and does not require WASM.
@@ -327,7 +329,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`encode_from` and `decode_to` work with Serde types through JSON. Use `Codec::encode` and `Codec::decode` when you need to preserve types such as Date or Set. `Codec::encode` and `Codec::decode` reject values nested more than 1,024 levels deep. A frame that JavaScript can read may be too deeply nested for Rust. The JSON path has lower limits: `encode_from` rejects JSON nested more than 513 levels, and `decode_to` fails on frames nested 128 or more levels because serde_json limits recursion to 128. A frame with duplicate keys, such as a JavaScript `Map` with keys `1` and `'1'`, decodes to both entries with `Codec::decode`, and encoding that value again fails with a duplicate-key error; `decode_to`, Go `Decode`, and JavaScript keep only the last entry.
+`encode_from` and `decode_to` work with Serde types through JSON. Use `Codec::encode` and `Codec::decode` when you need to preserve types such as Date or Set. `Codec::encode` and `Codec::decode` reject values nested more than 1,024 levels deep. A frame that JavaScript can read may be too deeply nested for Rust. The JSON path has lower limits: `encode_from` rejects JSON nested more than 512 levels, and `decode_to` fails on frames nested 128 or more levels because serde_json limits recursion to 128. A frame with duplicate keys, such as a JavaScript `Map` with keys `1` and `'1'`, decodes to both entries with `Codec::decode`, and encoding that value again fails with a duplicate-key error; `decode_to`, Go `Decode`, and JavaScript keep only the last entry.
 
 ## Types Across Languages
 
