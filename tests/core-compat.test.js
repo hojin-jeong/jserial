@@ -7,6 +7,7 @@ const { EventEmitter } = require('node:events')
 const { PassThrough, Writable } = require('node:stream')
 const { spawnSync } = require('node:child_process')
 const LZ4 = require('../lib/lz4')
+const Core = require('../lib/core')
 const Candidate = require('../lib/jserial')
 const {
   withTimeout,
@@ -2175,6 +2176,320 @@ async function testBlockFrameStreamEdgeCases (Old, Candidate) {
   }
 }
 
+async function checkRecoveredBlockWire (Old, Candidate, chunks, expected, context) {
+  const wire = Buffer.concat(chunks)
+  await readBlockWire(Candidate, wire, expected, `${context} candidate read`)
+  await readBlockWire(Old, wire, expected, `${context} old read`)
+}
+
+function installCoreMethod (proto, name, replacement) {
+  const saved = proto[name]
+  proto[name] = replacement
+  return () => {
+    proto[name] = saved
+  }
+}
+
+async function runRecoveredCommit (Old, Candidate, context, mode) {
+  const { sink, chunks } = makeChunkSink()
+  const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  const proto = Core.CoreInstance.prototype
+  try {
+    await withTimeout(writer.write({ drop: 1 }), 5000, `${context} write drop`)
+    const restore = mode === 'trap'
+      ? installCoreMethod(proto, 'seqCommitPending', () => {
+          throw new WebAssembly.RuntimeError(`${context} commit trap`)
+        })
+      : installCoreMethod(proto, 'seqCommitPending', () => ({ status: 1, blockLen: 0 }))
+    let outcome
+    try {
+      outcome = await settleWithTimeout(writer.flush(), 5000, `${context} failed flush`)
+    } finally {
+      restore()
+    }
+    checks++
+    if (mode === 'trap') {
+      check(`${context} rejected`,
+        outcome.state === 'rejected' && outcome.error instanceof WebAssembly.RuntimeError &&
+          outcome.error.message.includes('commit trap'),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+    } else {
+      check(`${context} rejected`,
+        outcome.state === 'rejected' && outcome.error instanceof Error &&
+          outcome.error.message === 'Serialization failed',
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+    }
+    await withTimeout(writer.write({ keep: 2 }), 5000, `${context} write keep`)
+    await withTimeout(writer.flush(), 5000, `${context} flush keep`)
+    await checkRecoveredBlockWire(Old, Candidate, chunks, [{ keep: 2 }], context)
+  } catch (err) {
+    fail(context, err)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function runRecoveredFlush (Old, Candidate, context, mode) {
+  const { sink, chunks } = makeChunkSink()
+  const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  const proto = Core.CoreInstance.prototype
+  try {
+    await withTimeout(writer.write({ drop: 1 }), 5000, `${context} write drop`)
+    const restore = mode === 'trap'
+      ? installCoreMethod(proto, 'seqFlush', () => {
+          throw new WebAssembly.RuntimeError(`${context} flush trap`)
+        })
+      : installCoreMethod(proto, 'seqFlush', () => 1)
+    let outcome
+    try {
+      outcome = await settleWithTimeout(writer.flush(), 5000, `${context} failed flush`)
+    } finally {
+      restore()
+    }
+    checks++
+    if (mode === 'trap') {
+      check(`${context} rejected`,
+        outcome.state === 'rejected' && outcome.error instanceof WebAssembly.RuntimeError &&
+          outcome.error.message.includes('flush trap'),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+    } else {
+      check(`${context} rejected`,
+        outcome.state === 'rejected' && outcome.error instanceof Error &&
+          outcome.error.message === 'LZ4 raw compression failed',
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+    }
+    await withTimeout(writer.write({ keep: 2 }), 5000, `${context} write keep`)
+    await withTimeout(writer.flush(), 5000, `${context} flush keep`)
+    await checkRecoveredBlockWire(Old, Candidate, chunks, [{ keep: 2 }], context)
+  } catch (err) {
+    fail(context, err)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function runRecoveredTimer (Old, Candidate, context, consumeMethod) {
+  const { sink, chunks } = makeChunkSink()
+  const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 10 })
+  const proto = Core.CoreInstance.prototype
+  try {
+    await withTimeout(writer.write({ drop: 1 }), 5000, `${context} write drop`)
+    let called
+    const calledPromise = new Promise((resolve) => { called = resolve })
+    let fired = false
+    const restore = installCoreMethod(proto, 'seqFlush', () => {
+      if (!fired) {
+        fired = true
+        called()
+      }
+      throw new WebAssembly.RuntimeError(`${context} timer trap`)
+    })
+    try {
+      await withTimeout(calledPromise, 5000, `${context} timer`)
+      await new Promise((resolve) => setImmediate(resolve))
+    } finally {
+      restore()
+    }
+    checks++
+    check(`${context} dropped block`, chunks.length === 0, `got ${chunks.length} chunk(s)`)
+    let outcome
+    if (consumeMethod === 'write') {
+      outcome = await settleWithTimeout(writer.write({ ignored: 1 }), 5000, `${context} consume write`)
+    } else if (consumeMethod === 'writeV') {
+      outcome = await settleWithTimeout(writer.writeV([{ ignored: 1 }]), 5000, `${context} consume writeV`)
+    } else {
+      outcome = await settleWithTimeout(writer.flush(), 5000, `${context} consume flush`)
+    }
+    checks++
+    check(`${context} reported once`,
+      outcome.state === 'rejected' && outcome.error instanceof WebAssembly.RuntimeError &&
+        outcome.error.message.includes('timer trap'),
+      outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+    await withTimeout(writer.write({ keep: 2 }), 5000, `${context} write keep`)
+    await withTimeout(writer.flush(), 5000, `${context} flush keep`)
+    await checkRecoveredBlockWire(Old, Candidate, chunks, [{ keep: 2 }], context)
+  } catch (err) {
+    fail(context, err)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function runRecoveredNestedSpare (Old, Candidate, context) {
+  const { sink, chunks } = makeChunkSink()
+  const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  const proto = Core.CoreInstance.prototype
+  let trapped = null
+  let released = false
+  const savedRelease = Core.releaseInstance
+  const restoreEncode = installCoreMethod(proto, 'encodeValues', function () {
+    trapped = this
+    throw new WebAssembly.RuntimeError(`${context} spare trap`)
+  })
+  Core.releaseInstance = function (instance) {
+    if (instance === trapped) released = true
+    return savedRelease.call(this, instance)
+  }
+  try {
+    let nested = null
+    await withTimeout(writer.write({
+      get x () {
+        nested = writer.write('inner')
+        nested.catch(() => {})
+        return 5
+      },
+    }), 5000, `${context} outer write`)
+    restoreEncode()
+    const nestedOutcome = await settleWithTimeout(nested, 5000, `${context} nested`)
+    checks++
+    check(`${context} nested rejected`,
+      nestedOutcome.state === 'rejected' && nestedOutcome.error instanceof WebAssembly.RuntimeError &&
+        nestedOutcome.error.message.includes('spare trap'),
+      nestedOutcome.state === 'rejected' ? valueText(nestedOutcome.error) : `state=${nestedOutcome.state}`)
+    check(`${context} spare dropped`, !released, 'trapped spare core was released to the pool')
+    await withTimeout(writer.write({ after: 1 }), 5000, `${context} write after`)
+    await withTimeout(writer.flush(), 5000, `${context} flush after`)
+    await checkRecoveredBlockWire(Old, Candidate, chunks, [{ x: 5 }, { after: 1 }], context)
+  } catch (err) {
+    fail(context, err)
+  } finally {
+    restoreEncode()
+    Core.releaseInstance = savedRelease
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function runRecoveredNestedAppend (Old, Candidate, context) {
+  const { sink, chunks } = makeChunkSink()
+  const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  const proto = Core.CoreInstance.prototype
+  const restore = installCoreMethod(proto, 'seqAppendRaw', () => {
+    throw new WebAssembly.RuntimeError(`${context} append trap`)
+  })
+  try {
+    let nested = null
+    const outcome = await settleWithTimeout(writer.write({
+      get x () {
+        nested = writer.write('inner')
+        nested.catch(() => {})
+        return 1
+      },
+    }), 5000, `${context} outer write`)
+    checks++
+    check(`${context} outer rejected`,
+      outcome.state === 'rejected' && outcome.error instanceof WebAssembly.RuntimeError &&
+        outcome.error.message.includes('append trap'),
+      outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+    const nestedOutcome = await settleWithTimeout(nested, 5000, `${context} nested`)
+    checks++
+    check(`${context} nested rejected`,
+      nestedOutcome.state === 'rejected' && nestedOutcome.error instanceof WebAssembly.RuntimeError &&
+        nestedOutcome.error.message.includes('append trap'),
+      nestedOutcome.state === 'rejected' ? valueText(nestedOutcome.error) : `state=${nestedOutcome.state}`)
+  } finally {
+    restore()
+  }
+  try {
+    await withTimeout(writer.write({ after: 2 }), 5000, `${context} write after`)
+    await withTimeout(writer.flush(), 5000, `${context} flush after`)
+    await checkRecoveredBlockWire(Old, Candidate, chunks, [{ after: 2 }], context)
+  } catch (err) {
+    fail(`${context} recovery`, err)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function runRecoveredWriteV (Old, Candidate, context, mode) {
+  const { sink, chunks } = makeChunkSink()
+  const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  const proto = Core.CoreInstance.prototype
+  const restore = mode === 'trap'
+    ? installCoreMethod(proto, 'encodeValues', () => {
+        throw new WebAssembly.RuntimeError(`${context} writeV trap`)
+      })
+    : installCoreMethod(proto, 'encodeValues', () => ({ status: 1, over: false }))
+  let outcome
+  try {
+    outcome = await settleWithTimeout(writer.writeV([{ drop: 1 }]), 5000, `${context} writeV`)
+  } finally {
+    restore()
+  }
+  checks++
+  if (mode === 'trap') {
+    check(`${context} rejected`,
+      outcome.state === 'rejected' && outcome.error instanceof WebAssembly.RuntimeError &&
+        outcome.error.message.includes('writeV trap'),
+      outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+  } else {
+    check(`${context} rejected`,
+      outcome.state === 'rejected' && outcome.error instanceof Error &&
+        outcome.error.message === 'Serialization failed',
+      outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+  }
+  try {
+    await withTimeout(writer.write({ keep: 2 }), 5000, `${context} write keep`)
+    await withTimeout(writer.flush(), 5000, `${context} flush keep`)
+    await checkRecoveredBlockWire(Old, Candidate, chunks, [{ keep: 2 }], context)
+  } catch (err) {
+    fail(`${context} recovery`, err)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function runRecoveredAppend (Old, Candidate, context) {
+  const { sink, chunks } = makeChunkSink()
+  const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  const proto = Core.CoreInstance.prototype
+  const restore = installCoreMethod(proto, 'seqAppend', () => {
+    throw new WebAssembly.RuntimeError(`${context} append trap`)
+  })
+  let outcome
+  try {
+    outcome = await settleWithTimeout(writer.write({ drop: 1 }), 5000, `${context} write`)
+  } finally {
+    restore()
+  }
+  checks++
+  check(`${context} rejected`,
+    outcome.state === 'rejected' && outcome.error instanceof WebAssembly.RuntimeError &&
+      outcome.error.message.includes('append trap'),
+    outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+  try {
+    await withTimeout(writer.write({ keep: 2 }), 5000, `${context} write keep`)
+    await withTimeout(writer.flush(), 5000, `${context} flush keep`)
+    await checkRecoveredBlockWire(Old, Candidate, chunks, [{ keep: 2 }], context)
+  } catch (err) {
+    fail(`${context} recovery`, err)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+async function testSendFailureRecovery (Old, Candidate) {
+  const base = 'feature=sendFailureRecovery'
+  await runRecoveredCommit(Old, Candidate, `${base} case=commit-trap`, 'trap')
+  await runRecoveredCommit(Old, Candidate, `${base} case=commit-status`, 'status')
+  await runRecoveredFlush(Old, Candidate, `${base} case=flush-trap`, 'trap')
+  await runRecoveredFlush(Old, Candidate, `${base} case=flush-status`, 'status')
+  for (const method of ['write', 'writeV', 'flush']) {
+    await runRecoveredTimer(Old, Candidate, `${base} case=timer-${method}`, method)
+  }
+  await runRecoveredNestedSpare(Old, Candidate, `${base} case=nested-spare`)
+  await runRecoveredNestedAppend(Old, Candidate, `${base} case=nested-append`)
+  await runRecoveredWriteV(Old, Candidate, `${base} case=writeV-trap`, 'trap')
+  await runRecoveredWriteV(Old, Candidate, `${base} case=writeV-status`, 'status')
+  await runRecoveredAppend(Old, Candidate, `${base} case=append-trap`)
+}
+
 const REJECTED_WRITE_VALUES = {
   getter: () => ({ get g () { throw new Error('write getter boom') } }),
   symbol: () => ({ f: Symbol('write symbol') }),
@@ -2674,6 +2989,67 @@ function testNumericMapKeysAndBundledLengths (Old, Candidate) {
       }
       check(`${context} rejects`, rejected, detail)
     }
+  }
+}
+
+function testIntegerMapKeysAndTruncations (Old, Candidate) {
+  const options = { options: { copyBuffers: true } }
+  const keys = [
+    0, 1, 63, 64, 127, 128, 255, 256, 65535, 65536, 2147483647, 2147483648,
+    4294967295, -1, -128, -129, -32768, -32769, -2147483648,
+  ]
+  const directions = [
+    ['old->new', Old, Candidate],
+    ['new->old', Candidate, Old],
+    ['new->new', Candidate, Candidate],
+  ]
+  for (const key of keys) {
+    for (const shape of ['single', 'collision']) {
+      const value = shape === 'single'
+        ? new Map([[key, 1]])
+        : new Map([[key, 'num'], [String(key), 'str']])
+      const expected = runPair(new Old(options), new Old(options), value)
+      for (const [direction, WriterLib, ReaderLib] of directions) {
+        const context = `feature=integerMapKey key=${key} shape=${shape} direction=${direction}`
+        const actual = runPair(new WriterLib(options), new ReaderLib(options), value)
+        checks++
+        const issue = outcomeDiff(actual, expected)
+        if (issue) fail(context, issue)
+      }
+    }
+  }
+  const malformed = [
+    '81cc', '81cd00', '81ce000000', '81d0', '81d100', '81d2000000',
+    '8101', '81cc05', '81cd0001', '81ce00000001', '81d005', '81d10005',
+    '81d200000005', '81d3', '81cf',
+  ]
+  const oldReader = new Old(options)
+  const newReader = new Candidate(options)
+  try {
+    for (const hex of malformed) {
+      const frame = makeFrame(Buffer.from(hex, 'hex'))
+      const expected = (() => {
+        try {
+          return { stage: 'value', value: oldReader.deserialize(frame) }
+        } catch (err) {
+          return { stage: 'throw', error: err }
+        }
+      })()
+      const actual = (() => {
+        try {
+          return { stage: 'value', value: newReader.deserialize(frame) }
+        } catch (err) {
+          return { stage: 'throw', error: err }
+        }
+      })()
+      checks++
+      const context = `feature=integerMapKeyMalformed payload=${hex}`
+      const issue = outcomeDiff(actual, expected)
+      if (issue) fail(context, issue)
+    }
+  } finally {
+    try { oldReader.destroy() } catch {}
+    try { newReader.destroy() } catch {}
   }
 }
 
@@ -4777,6 +5153,7 @@ async function main () {
   testNativeAccelerationStates()
   await testBlockFrameStreamEdgeCases(Old, Candidate)
   await testBlockFrameStreamRejectedWrite(Old, Candidate)
+  await testSendFailureRecovery(Old, Candidate)
   await testReviewCoreFixes(Old, Candidate)
   testBigIntBoundaries(Old, Candidate)
   await testBigIntBoundaryBlockStreams(Old, Candidate)
@@ -4788,6 +5165,7 @@ async function main () {
   await testOneByteIntegerFrameStreams(Old, Candidate)
   await testOneByteIntegerBlockStreams(Old, Candidate)
   testNumericMapKeysAndBundledLengths(Old, Candidate)
+  testIntegerMapKeysAndTruncations(Old, Candidate)
   if (failures.length > 0) {
     console.error(`FAIL ${failures.length} check(s) failed:`)
     for (const failure of failures) console.error(`- ${failure}`)

@@ -375,6 +375,8 @@ function testBigIntExactnessAndTiming () {
 
     const values = [
       0n, 1n, -1n, 127n, 128n, -128n, -129n, 255n, 256n, -256n,
+      1n << 31n, -(1n << 31n), (1n << 31n) - 1n, -(1n << 31n) - 1n,
+      1n << 53n, -(1n << 53n), (1n << 53n) - 1n, -(1n << 53n) - 1n,
       (1n << 63n) - 1n, 1n << 63n, -(1n << 63n), -(1n << 63n) - 1n,
       (1n << 64n) - 1n, 1n << 64n, -(1n << 64n), -(1n << 64n) - 1n,
       (1n << 128n) - 1n, 1n << 128n, -(1n << 128n), -(1n << 128n) - 1n,
@@ -1477,6 +1479,353 @@ async function testBlockShapeRollback () {
   }
 }
 
+async function testBigIntBoundaryStreams () {
+  const values = [
+    0n, 1n, -1n, 2n ** 31n, -(2n ** 31n), 2n ** 31n - 1n, -(2n ** 31n) - 1n,
+    2n ** 53n, -(2n ** 53n), 2n ** 53n - 1n, -(2n ** 53n) - 1n,
+    2n ** 63n - 1n, 2n ** 63n, -(2n ** 63n),
+    2n ** 64n - 1n,
+  ]
+  const chunks = []
+  const sink = new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
+  const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    for (const value of values) {
+      await withTimeout(writer.write(value), READ_TIMEOUT_MS, 'bigint-stream write')
+    }
+    await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'bigint-stream flush')
+    check('bigint-stream one block', chunks.length === 1, `got ${chunks.length} chunks`)
+    const { values: got, errors } = await readBlockWire(chunks, values.length, 'bigint-stream-read', true)
+    check('bigint-stream count', got.length === values.length, `got ${got.length}/${values.length}`)
+    let mismatches = 0
+    for (let i = 0; i < values.length && i < got.length; i++) {
+      if (got[i] !== values[i]) mismatches++
+    }
+    check('bigint-stream exact', mismatches === 0, `${mismatches} mismatches`)
+    check('bigint-stream errors', errors.length === 0, `got ${errors.length} errors`)
+  } catch (err) {
+    if (!noteTrap('bigint-stream', err)) fail('bigint-stream', err)
+  } finally {
+    try { writer.destroy() } catch {}
+    try { sink.destroy() } catch {}
+  }
+}
+
+function installThrowOnce (method, message) {
+  const proto = Core.CoreInstance.prototype
+  const saved = proto[method]
+  let fired = false
+  proto[method] = function (...args) {
+    if (!fired) {
+      fired = true
+      throw new WebAssembly.RuntimeError(message)
+    }
+    return saved.apply(this, args)
+  }
+  return () => {
+    proto[method] = saved
+  }
+}
+
+async function settlePromise (promise, label) {
+  try {
+    return { state: 'fulfilled', value: await withTimeout(promise, READ_TIMEOUT_MS, label) }
+  } catch (error) {
+    return { state: 'rejected', error }
+  }
+}
+
+async function verifyRecoveredChunks (chunks, expected, context) {
+  const { values, errors } = await readBlockWire(chunks, expected.length, context, true)
+  const ok = values.length === expected.length &&
+    expected.every((value, i) => isDeepStrictEqual(values[i], value)) &&
+    errors.length === 0
+  check(`${context} values`, ok,
+    `got ${values.map(valueText).join(', ')}; errors=${errors.map((e) => e.message).join(', ')}`)
+}
+
+async function testCoreTrapRecovery (namespace) {
+  const serializer = new Json({ options: { copyBuffers: true } })
+  try {
+    let restore = installThrowOnce('encodeValue', 'serializer trap')
+    let outcome
+    try {
+      outcome = await settlePromise(Promise.resolve().then(() => serializer.serialize({ drop: 1 })), 'serializer trap')
+    } finally {
+      restore()
+    }
+    check('serializer trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
+      outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+    const frame = serializer.serialize({ keep: 1, text: 'after trap' })
+    check('serializer after trap', !(frame instanceof Error), valueText(frame))
+    const got = serializer.deserialize(frame)
+    check('serializer after trap decode', isDeepStrictEqual(got, { keep: 1, text: 'after trap' }), valueText(got))
+  } catch (err) {
+    if (!noteTrap('serializer-trap', err)) fail('serializer-trap', err)
+  } finally {
+    try { serializer.destroy() } catch {}
+  }
+
+  const dictNamespace = `${namespace}-trap-dict`
+  try {
+    const dict = new Json({ namespace: dictNamespace })
+    try {
+      const value = { alpha: 1, beta: { gamma: 2 }, text: 'dictionary trap' }
+      const dictFrame = dict.serializeWithDictionary(value)
+      check('dict warm frame', Buffer.isBuffer(dictFrame), valueText(dictFrame))
+      let restore = installThrowOnce('decodeValue', 'dict decode trap')
+      let outcome
+      try {
+        outcome = await settlePromise(Promise.resolve().then(() => dict.deserializeWithDictionary(dictFrame)), 'dict decode trap')
+      } finally {
+        restore()
+      }
+      check('dict decode trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      const decoded = dict.deserializeWithDictionary(dictFrame)
+      check('dict decode after trap', isDeepStrictEqual(decoded, value), valueText(decoded))
+      restore = installThrowOnce('encodeValue', 'dict encode trap')
+      try {
+        outcome = await settlePromise(Promise.resolve().then(() => dict.serializeWithDictionary({ alpha: 2 })), 'dict encode trap')
+      } finally {
+        restore()
+      }
+      check('dict encode trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      const nextFrame = dict.serializeWithDictionary({ alpha: 3 })
+      const next = dict.deserializeWithDictionary(nextFrame)
+      check('dict after encode trap', isDeepStrictEqual(next, { alpha: 3 }), valueText(next))
+    } finally {
+      try { dict.destroy() } catch {}
+    }
+  } catch (err) {
+    if (!noteTrap('dictionary-trap', err)) fail('dictionary-trap', err)
+  } finally {
+    Fs.rmSync(dictionaryDir(dictNamespace), { recursive: true, force: true })
+  }
+
+  {
+    const transport = new PassThrough({ highWaterMark: 1 << 20 })
+    const errors = []
+    transport.on('error', (err) => errors.push(err))
+    const streamSerializer = new Json({ options: { copyBuffers: true } })
+    const stream = Json.createFrameStream(streamSerializer, transport)
+    try {
+      const restore = installThrowOnce('encodeValue', 'frame write trap')
+      let outcome
+      try {
+        outcome = await settlePromise(stream.write({ drop: 1 }), 'frame write trap')
+      } finally {
+        restore()
+      }
+      check('frame write trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      await withTimeout(stream.write({ keep: 2 }), READ_TIMEOUT_MS, 'frame keep write')
+      const keep = await withTimeout(stream.read(), READ_TIMEOUT_MS, 'frame keep read')
+      check('frame after write trap', isDeepStrictEqual(keep, { keep: 2 }), valueText(keep))
+
+      const badFrame = streamSerializer.serialize({ drop: 3 })
+      const restoreRead = installThrowOnce('decodeValue', 'frame read trap')
+      try {
+        transport.write(badFrame)
+        await new Promise((resolve) => setImmediate(resolve))
+      } finally {
+        restoreRead()
+      }
+      check('frame read trap reported', errors.length === 1 && isWasmTrap(errors[0]),
+        `got ${errors.length} errors: ${errors.map(valueText).join(', ')}`)
+      const goodFrame = streamSerializer.serialize({ keep: 4 })
+      transport.write(goodFrame)
+      const afterRead = await withTimeout(stream.read(), READ_TIMEOUT_MS, 'frame after read trap')
+      check('frame after read trap', isDeepStrictEqual(afterRead, { keep: 4 }), valueText(afterRead))
+    } catch (err) {
+      if (!noteTrap('frame-stream-trap', err)) fail('frame-stream-trap', err)
+    } finally {
+      try { transport.destroy() } catch {}
+      try { streamSerializer.destroy() } catch {}
+    }
+  }
+
+  {
+    const chunks = []
+    const sink = new Writable({
+      highWaterMark: 1 << 20,
+      write (chunk, encoding, callback) {
+        chunks.push(Buffer.from(chunk))
+        callback()
+      },
+    })
+    const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+    try {
+      await withTimeout(writer.write({ drop: 1 }), READ_TIMEOUT_MS, 'send commit write')
+      let restore = installThrowOnce('seqCommitPending', 'send commit trap')
+      let outcome
+      try {
+        outcome = await settlePromise(writer.flush(), 'send commit trap')
+      } finally {
+        restore()
+      }
+      check('send commit trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      await withTimeout(writer.write({ keep: 2 }), READ_TIMEOUT_MS, 'send commit keep write')
+      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'send commit keep flush')
+      await verifyRecoveredChunks(chunks, [{ keep: 2 }], 'send-commit-recovery')
+
+      chunks.length = 0
+      await withTimeout(writer.write({ drop: 3 }), READ_TIMEOUT_MS, 'send flush write')
+      restore = installThrowOnce('seqFlush', 'send flush trap')
+      try {
+        outcome = await settlePromise(writer.flush(), 'send flush trap')
+      } finally {
+        restore()
+      }
+      check('send flush trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      await withTimeout(writer.write({ keep: 4 }), READ_TIMEOUT_MS, 'send flush keep write')
+      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'send flush keep flush')
+      await verifyRecoveredChunks(chunks, [{ keep: 4 }], 'send-flush-recovery')
+
+      chunks.length = 0
+      restore = installThrowOnce('encodeValues', 'send writeV trap')
+      try {
+        outcome = await settlePromise(writer.writeV([{ drop: 5 }]), 'send writeV trap')
+      } finally {
+        restore()
+      }
+      check('send writeV trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      await withTimeout(writer.write({ keep: 6 }), READ_TIMEOUT_MS, 'send writeV keep write')
+      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'send writeV keep flush')
+      await verifyRecoveredChunks(chunks, [{ keep: 6 }], 'send-writeV-recovery')
+
+      chunks.length = 0
+      const proto = Core.CoreInstance.prototype
+      const savedEncode = proto.encodeValues
+      proto.encodeValues = function () {
+        return { status: 1, over: false }
+      }
+      try {
+        outcome = await settlePromise(writer.writeV([{ drop: 7 }]), 'send writeV status')
+      } finally {
+        proto.encodeValues = savedEncode
+      }
+      check('send writeV status rejects', outcome.state === 'rejected' && outcome.error instanceof Error &&
+        outcome.error.message === 'Serialization failed',
+      outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      await withTimeout(writer.write({ keep: 8 }), READ_TIMEOUT_MS, 'send writeV status keep write')
+      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'send writeV status keep flush')
+      await verifyRecoveredChunks(chunks, [{ keep: 8 }], 'send-writeV-status-recovery')
+    } catch (err) {
+      if (!noteTrap('send-trap', err)) fail('send-trap', err)
+    } finally {
+      try { writer.destroy() } catch {}
+      try { sink.destroy() } catch {}
+    }
+  }
+
+  {
+    const chunks = []
+    const sink = new Writable({
+      highWaterMark: 1 << 20,
+      write (chunk, encoding, callback) {
+        chunks.push(Buffer.from(chunk))
+        callback()
+      },
+    })
+    const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 10 })
+    const proto = Core.CoreInstance.prototype
+    try {
+      await withTimeout(writer.write({ drop: 9 }), READ_TIMEOUT_MS, 'timer write')
+      let firedResolve
+      const fired = new Promise((resolve) => { firedResolve = resolve })
+      const savedFlush = proto.seqFlush
+      let first = true
+      proto.seqFlush = function (...args) {
+        if (first) {
+          first = false
+          firedResolve()
+          throw new WebAssembly.RuntimeError('timer flush trap')
+        }
+        return savedFlush.apply(this, args)
+      }
+      try {
+        await withTimeout(fired, READ_TIMEOUT_MS, 'timer flush fired')
+        await new Promise((resolve) => setImmediate(resolve))
+      } finally {
+        proto.seqFlush = savedFlush
+      }
+      check('timer trap no chunk', chunks.length === 0, `got ${chunks.length} chunks`)
+      const outcome = await settlePromise(writer.write({ ignored: 10 }), 'timer consume')
+      check('timer error consumed once', outcome.state === 'rejected' && isWasmTrap(outcome.error),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      await withTimeout(writer.write({ keep: 11 }), READ_TIMEOUT_MS, 'timer keep write')
+      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'timer keep flush')
+      await verifyRecoveredChunks(chunks, [{ keep: 11 }], 'timer-recovery')
+    } catch (err) {
+      if (!noteTrap('timer-trap', err)) fail('timer-trap', err)
+    } finally {
+      try { writer.destroy() } catch {}
+      try { sink.destroy() } catch {}
+    }
+  }
+
+  {
+    const chunks = []
+    const sink = new Writable({
+      highWaterMark: 1 << 20,
+      write (chunk, encoding, callback) {
+        chunks.push(Buffer.from(chunk))
+        callback()
+      },
+    })
+    const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+    const proto = Core.CoreInstance.prototype
+    let trapped = null
+    let released = false
+    const savedEncode = proto.encodeValues
+    const savedRelease = Core.releaseInstance
+    proto.encodeValues = function () {
+      trapped = this
+      throw new WebAssembly.RuntimeError('nested spare trap')
+    }
+    Core.releaseInstance = function (instance) {
+      if (instance === trapped) released = true
+      return savedRelease.call(this, instance)
+    }
+    try {
+      let nested = null
+      await withTimeout(writer.write({
+        get x () {
+          nested = writer.write('inner')
+          nested.catch(() => {})
+          return 5
+        },
+      }), READ_TIMEOUT_MS, 'nested spare outer')
+      proto.encodeValues = savedEncode
+      const outcome = await settlePromise(nested, 'nested spare')
+      check('nested spare rejected', outcome.state === 'rejected' && isWasmTrap(outcome.error),
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      check('nested spare dropped', !released, 'trapped spare core was released to the pool')
+      await withTimeout(writer.write({ after: 12 }), READ_TIMEOUT_MS, 'nested spare after')
+      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'nested spare flush')
+      await verifyRecoveredChunks(chunks, [{ x: 5 }, { after: 12 }], 'nested-spare-recovery')
+    } catch (err) {
+      if (!noteTrap('nested-spare', err)) fail('nested-spare', err)
+    } finally {
+      proto.encodeValues = savedEncode
+      Core.releaseInstance = savedRelease
+      try { writer.destroy() } catch {}
+      try { sink.destroy() } catch {}
+    }
+  }
+}
+
 async function runSections (sections) {
   for (const [label, fn] of sections) {
     try {
@@ -1493,10 +1842,12 @@ async function main () {
     await runSections([
       ['memory-bound', testMemoryBound],
       ['bigint-exactness-timing', testBigIntExactnessAndTiming],
+      ['bigint-boundary-streams', testBigIntBoundaryStreams],
       ['corrupt-frames', testCorruptFrames],
       ['fast-loop-malformed-frames', testFastLoopMalformedFrames],
       ['fast-loop-malformed-block-streams', testFastLoopMalformedBlockStreams],
       ['dictionary', () => testDictionary(namespace)],
+      ['core-trap-recovery', () => testCoreTrapRecovery(namespace)],
       ['corrupt-block-streams', testCorruptBlockStreams],
       ['corrupt-frame-stream', testCorruptFrameStream],
       ['frame-stream-resync', testFrameStreamResync],
