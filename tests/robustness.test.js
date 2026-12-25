@@ -423,6 +423,72 @@ function testBigIntExactnessAndTiming () {
   }
 }
 
+async function testBlockLaneCaps () {
+  const makeTransport = () => {
+    const transport = new EventEmitter()
+    const chunks = []
+    const errors = []
+    transport.write = (chunk, cb) => {
+      chunks.push(Buffer.from(chunk))
+      if (cb) queueMicrotask(cb)
+      return true
+    }
+    transport.end = () => {}
+    transport.destroy = () => {}
+    transport.on('error', (err) => errors.push(err))
+    return { transport, chunks, errors }
+  }
+  const runCase = async (label, makeValue, count) => {
+    const out = makeTransport()
+    const writer = Json.createBlockFrameStream(out.transport, { blockSize: 64 << 20, flushInterval: 0 })
+    const values = Array.from({ length: count }, (_, i) => makeValue(i))
+    try {
+      await writer.writeV(values)
+      await writer.flush()
+      const input = makeTransport()
+      trackedInstances.length = 0
+      trackingInstances = true
+      const reader = Json.createBlockFrameStream(input.transport, { blockSize: 64 << 20, flushInterval: 0 })
+      try {
+        const pending = reader.readV(count)
+        for (const chunk of out.chunks) input.transport.emit('data', chunk)
+        const got = await withTimeout(pending, 8000, `${label} large read`)
+        trackingInstances = false
+        let bad = -1
+        for (let i = 0; i < count; i++) {
+          if (got[i] !== values[i]) { bad = i; break }
+        }
+        check(`${label} values`, got.length === count && bad === -1,
+          `got ${got.length}/${count} firstMismatch ${bad}`)
+        check(`${label} stream errors`, input.errors.length === 0,
+          input.errors.map((err) => err.message).join('; '))
+        const mem = trackedInstances.length ? trackedInstances[0].memory.buffer.byteLength : 0
+        check(`${label} wasm cap`, mem > 0 && mem <= 128 * 1024 * 1024, `memory ${mem}`)
+
+        const nextOut = makeTransport()
+        const nextWriter = Json.createBlockFrameStream(nextOut.transport, { blockSize: 1 << 20, flushInterval: 0 })
+        const nextValues = [1, 'ok', { x: 2 }, null]
+        await nextWriter.writeV(nextValues)
+        await nextWriter.flush()
+        const nextPending = reader.readV(nextValues.length)
+        for (const chunk of nextOut.chunks) input.transport.emit('data', chunk)
+        const nextGot = await withTimeout(nextPending, 4000, `${label} continuation`)
+        check(`${label} continuation`, isDeepStrictEqual(nextGot, nextValues),
+          `got ${valueText(nextGot)}`)
+        try { nextWriter.destroy() } catch {}
+      } finally {
+        trackingInstances = false
+        try { reader.destroy() } catch {}
+      }
+    } finally {
+      try { writer.destroy() } catch {}
+    }
+  }
+  await runCase('block-string-lane-cap', (i) => 'abcdefgh' + (1000 + (i % 9000)), 300000)
+  await runCase('block-word-lane-cap', (i) => i & 63, 1500000)
+  await runCase('block-post-word-lane', (i) => 'abcdefgh' + (1000 + (i % 9000)), 300000)
+}
+
 function testMemoryBound () {
   trackedInstances.length = 0
   trackingInstances = true
@@ -2101,6 +2167,7 @@ async function main () {
     const namespace = process.argv[3]
     await runSections([
       ['memory-bound', testMemoryBound],
+      ['block-lane-caps', testBlockLaneCaps],
       ['wide-key-memory-bound', testWideKeyMemoryBound],
       ['bigint-exactness-timing', testBigIntExactnessAndTiming],
       ['bigint-boundary-streams', testBigIntBoundaryStreams],

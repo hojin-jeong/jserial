@@ -5720,6 +5720,148 @@ async function testReviewCoreFixes (Old, Candidate) {
   testReviewFloatLaneGrowth(Old, Candidate)
 }
 
+async function testReviewBlockMixedFastPaths (Old, Candidate) {
+  const scalarRec = Object.fromEntries(Array.from({ length: 16 }, (_, i) => ['f' + i, [0, 200, 70000, -5][i % 4]]))
+  const values = [
+    [Buffer.from('a'), 5, 0, 0, 0, 0],
+    ...Array.from({ length: 20 }, () => 0),
+    'tail',
+    [Buffer.from('a'), 100000, Buffer.alloc(200000)],
+    [1.5, 2.25, 3.5, 'x', null],
+    ['x'.repeat(300), 'short', 'y'.repeat(300), 'tail', 7],
+    [9007199254740993n, -9007199254740993n, 1, 'tail'],
+    [Buffer.alloc(5000, 1), 'tail', 7, Buffer.alloc(4096, 2), null],
+    scalarRec,
+    scalarRec,
+  ]
+  const readAll = async (Reader, wire) => {
+    const receive = new PassThrough({ highWaterMark: 1 << 20 })
+    let sourceError = null
+    receive.on('error', (err) => { if (!sourceError) sourceError = err })
+    const reader = Reader.createBlockFrameStream(receive, { blockSize: 1 << 20, flushInterval: 0 })
+    try {
+      receive.write(wire)
+      if (sourceError) throw sourceError
+      const got = await withTimeout(reader.readV(values.length), 5000, 'block mixed read')
+      if (sourceError) throw sourceError
+      return got
+    } finally {
+      try { reader.destroy && reader.destroy() } catch {}
+      try { receive.destroy() } catch {}
+    }
+  }
+  for (const [direction, Writer, Reader] of [
+    ['old->new', Old, Candidate],
+    ['new->old', Candidate, Old],
+    ['new->new', Candidate, Candidate],
+  ]) {
+    const context = `feature=reviewBlockMixed direction=${direction}`
+    try {
+      const wire = await writeBlockValuesWithOptions(Writer, {}, values)
+      const got = await readAll(Reader, wire)
+      check(`${context} length`, got.length === values.length, `expected ${values.length}, got ${got.length}`)
+      for (let i = 0; i < Math.min(got.length, values.length); i++) {
+        const issue = compareValues(got[i], values[i])
+        check(`${context} value=${i}`, !issue, issue)
+      }
+    } catch (err) {
+      fail(context, `${err.name}: ${err.message}`)
+    }
+  }
+}
+
+async function testReviewSlotGeneration (Candidate) {
+  const keyA = Buffer.alloc(70000, 0x61)
+  const keyB = Buffer.alloc(70000, 0x62)
+  const keyC = Buffer.alloc(70000, 0x63)
+  const keyD = Buffer.alloc(70000, 0x64)
+  const def = (slot, first, second, v1, v2) => Buffer.concat([
+    Buffer.from([0xd4, 0x72, 0x40 | slot, 0x92]),
+    msgpackStr32(first), msgpackStr32(second), Buffer.from([v1, v2]),
+  ])
+  const ref = (slot, v1, v2) => Buffer.from([0x40 | slot, v1, v2])
+  const badRegexExt = Buffer.from([0xd4, 0x78, 0x00, 0x92, 0xa1, 0x5b, 0xa0])
+  const transport = new EventEmitter()
+  transport.write = () => true
+  transport.end = () => {}
+  transport.destroy = () => {}
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const reader = Candidate.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 20))
+  const context = 'feature=reviewSlotGeneration'
+  try {
+    transport.emit('data', makeRawBlock(def(0, keyA, keyB, 1, 2)))
+    await pause()
+    const first = await withTimeout(reader.read(), 5000, `${context} first`)
+    check(`${context} firstKeys`,
+      first && first[keyA.toString()] === 1 && first[keyB.toString()] === 2 && Object.keys(first).length === 2,
+      `got ${valueText(first)}`)
+
+    transport.emit('data', makeRawBlock(Buffer.from([0x92, ...badRegexExt, ...def(0, keyC, keyD, 5, 6)])))
+    await pause()
+    check(`${context} hostError`, errors.length > 0, 'expected invalid RegExp error from block reader')
+    transport.emit('data', makeRawBlock(ref(0, 7, 8)))
+    await pause()
+    const got = await withTimeout(reader.read(), 5000, `${context} ref`)
+    check(`${context} refreshedKeys`,
+      got && got[keyC.toString()] === 7 && got[keyD.toString()] === 8 && Object.keys(got).length === 2,
+      `got ${valueText(got)}`)
+  } catch (err) {
+    fail(context, `${err.name}: ${err.message}`)
+  } finally {
+    try { reader.destroy && reader.destroy() } catch {}
+  }
+}
+
+function testReviewClearPrevious (Candidate) {
+  const nsA = nextNamespace('clearprev-a')
+  const nsB = nextNamespace('clearprev-b')
+  const created = []
+  const make = (namespace) => {
+    const instance = new Candidate({ namespace, options: { copyBuffers: true } })
+    created.push(instance)
+    return instance
+  }
+  const context = 'feature=reviewClearPrevious'
+  const core = Core.createInstance()
+  try {
+    const frameA = make(nsA).serializeWithDictionary({ aa: 1, bb: 2 })
+    const frameB = make(nsB).serializeWithDictionary({ cc: 11, dd: 12 })
+    const frameC = created[1].serializeWithDictionary({ ee: 21, ff: 22 })
+    const frameBC = created[1].serializeWithDictionary([{ ee: 21, ff: 22 }, { cc: 11, dd: 12 }])
+    if ([frameA, frameB, frameC, frameBC].some((frame) => frame instanceof Error || !frame)) {
+      fail(context, 'dictionary serialization failed')
+      return
+    }
+    const pathA = structuresFilePath(nsA)
+    const pathB = structuresFilePath(nsB)
+    if (!pathA || !pathB) {
+      fail(context, 'missing SharedStructures.data')
+      return
+    }
+    const rawA = fs.readFileSync(pathA)
+    const rawB = fs.readFileSync(pathB)
+    check(`${context} loadA`, core.dictLoad(rawA) === 0, 'dictLoad A failed')
+    const first = core.decodeValue(Buffer.from(frameA), true, 'dict')
+    check(`${context} first`, first.status === 0 && !compareValues(first.value, { aa: 1, bb: 2 }),
+      first.status !== 0 ? `status ${first.status}` : compareValues(first.value, { aa: 1, bb: 2 }))
+    check(`${context} loadB`, core.dictLoad(rawB) === 0, 'dictLoad B failed')
+    const got = core.decodeValue(Buffer.from(frameBC), true, 'dict', true)
+    const expected = [{ ee: 21, ff: 22 }, { aa: 11, bb: 12 }]
+    check(`${context} reloaded`,
+      got.status === 0 && !compareValues(got.value, expected),
+      got.status !== 0 ? `status ${got.status}` : compareValues(got.value, expected))
+  } catch (err) {
+    fail(context, `${err.name}: ${err.message}`)
+  } finally {
+    Core.releaseInstance(core)
+    for (const instance of created) { try { instance.destroy && instance.destroy() } catch {} }
+    cleanupNamespace(nsA)
+    cleanupNamespace(nsB)
+  }
+}
+
 // ---- core wide/extension fast paths ----
 
 function syncOutcome (fn) {
@@ -6614,6 +6756,17 @@ function makeWideCases () {
   const backing = Buffer.alloc(12000, 0)
   for (let i = 0; i < backing.length; i++) backing[i] = (i * 29 + 7) & 0xff
   const offset = backing.subarray(17, 17 + 4097)
+  const scalarRec = (breakAt = -1, breakValue = 0) => {
+    const obj = {}
+    const values = [0, 200, 70000, -5]
+    for (let i = 0; i < 16; i++) obj['f' + i] = i === breakAt ? breakValue : values[i % values.length]
+    return obj
+  }
+  const intMapBreak = (at, key) => {
+    const map = new Map()
+    for (let i = 0; i < 32; i++) map.set(i === at ? key : i, i)
+    return map
+  }
   return [
     { name: 'map-int-31', value: intMap(31) },
     { name: 'map-int-32', value: intMap(32) },
@@ -6727,6 +6880,68 @@ function makeWideCases () {
         get bad () { throw new Error('wide binary object boom') },
         tail: Buffer.alloc(4097, 0x88),
       },
+    },
+    {
+      name: 'bin-array-mixed-runs',
+      value: [
+        [100000, new Uint8Array([0x61]), new Uint8Array([0x62, 0x62]), 'tail', null, 7],
+        [new Uint8Array([0x61]), 100000, new Uint8Array([0x62, 0x62]), 'x'.repeat(70000), null, 7],
+        [new Uint8Array([0x61]), new Uint8Array([0x62, 0x62]), null, 'tail', 7],
+        [new Uint8Array([0x61]), null, 0, 0, 0, 1, 7, 'tail'],
+        'outer-tail', 9, null,
+      ],
+    },
+    { name: 'bin-array-bug-a', value: [new Uint8Array([0x61]), 100000, new Uint8Array(200000)] },
+    { name: 'bin-array-bug-b', value: [[new Uint8Array([0x61]), 65536], 'x'.repeat(65533) + '*'] },
+    {
+      name: 'bin-array-bug-c',
+      value: { id: new Uint8Array([0x6b, 0x31]), parts: [new Uint8Array([0x61]), 70000], note: 'n'.repeat(70000 - 3) + '\x05' },
+    },
+    {
+      name: 'bin-ref-mixed',
+      value: [new Uint8Array(5000).fill(1), 'tail', 7, new Uint8Array(4096).fill(2), null, new Uint8Array(4097).fill(3)],
+    },
+    {
+      name: 'bigint-mixed-runs',
+      value: [
+        ['first', 9007199254740993n, -9007199254740993n, 'tail', null],
+        [9007199254740993n, 1, -9007199254740993n, 9007199254740995n, 'tail', 7],
+        [9007199254740993n, -9007199254740993n, 'x', 'tail', 7],
+        [9007199254740993n, -9007199254740993n, 7, 'trailing', null],
+        'outer-tail', 7, null,
+      ],
+    },
+    {
+      name: 'float-mixed-runs',
+      value: [
+        [1, 1.5, 2.25, 'tail', null],
+        [1.5, 2, 2.25, 3.5, 'tail', 7],
+        [1.5, 2.25, 3.5, 3, 'tail', null],
+        [1.5, 2.25, 3.5, 'x', 'trailing', 7],
+        'outer-tail', 7, null,
+      ],
+    },
+    {
+      name: 'scalar-record-mixed',
+      value: [
+        scalarRec(), scalarRec(), scalarRec(0, 'x'), scalarRec(8, 'x'), scalarRec(15, 'x'),
+        scalarRec(), 'tail', 7, null,
+      ],
+    },
+    {
+      name: 'wide-map-mixed',
+      value: [
+        intMapBreak(0, 'k'), intMapBreak(15, 'k'), intMapBreak(31, 'k'), intMap(32),
+        'tail', 7, null,
+      ],
+    },
+    {
+      name: 'wide-record-mixed',
+      value: [{ plain: 1 }, wideOne(1), { plain: 2 }, wideOne(2), { plain: 3 }, wideOne(3), 'tail', 7, null],
+    },
+    {
+      name: 'long-string-mixed',
+      value: ['x'.repeat(300), 'short', 7, 'y'.repeat(300), null, 'z'.repeat(300), 'tail', 1.5],
     },
   ]
 }
@@ -7216,6 +7431,9 @@ async function main () {
   await testBlockFrameStreamRejectedWrite(Old, Candidate)
   await testSendFailureRecovery(Old, Candidate)
   await testReviewCoreFixes(Old, Candidate)
+  await testReviewBlockMixedFastPaths(Old, Candidate)
+  await testReviewSlotGeneration(Candidate)
+  testReviewClearPrevious(Candidate)
   await testWideThresholds(Old, Candidate)
   await testWideDictionaryMatchesOld(Old, Candidate)
   await testWideFirstSeenRecovery(Old, Candidate)
