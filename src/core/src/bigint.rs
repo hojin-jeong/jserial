@@ -2,6 +2,7 @@
 //! the tape BIGINT node and JSON integer text. No external bigint crate.
 
 use crate::error::{E_ALLOC, R};
+use crate::util::copy;
 
 const BASE: u64 = 1_000_000_000;
 const MUL_BLOCK: usize = 18;
@@ -107,15 +108,6 @@ pub fn to_ext_payload(canonical: &[u8]) -> Vec<u8> {
     }
 }
 
-fn small_string(s: &str) -> R<String> {
-    let mut out = String::new();
-    if out.try_reserve(s.len()).is_err() {
-        return Err(E_ALLOC);
-    }
-    out.push_str(s);
-    Ok(out)
-}
-
 fn alloc_zero(n: usize) -> R<Vec<u32>> {
     let mut v = Vec::new();
     if v.try_reserve(n).is_err() {
@@ -178,9 +170,6 @@ fn mul_school(a: &[u32], b: &[u32]) -> R<Vec<u32>> {
         return Err(E_ALLOC);
     }
     for &v in &acc {
-        if v > u32::MAX as u64 {
-            return Err(E_ALLOC);
-        }
         out.push(v as u32);
     }
     trim(&mut out);
@@ -371,7 +360,7 @@ fn convert(a: &[u32], pows: &[Vec<u32>]) -> R<Vec<u32>> {
 /// Decimal text of a canonical two's-complement value, fallibly.
 pub fn to_decimal_checked(bytes: &[u8]) -> R<String> {
     if bytes.is_empty() {
-        return small_string("0");
+        return copy("0");
     }
     let neg = is_negative(bytes);
     let mag_owned: Vec<u8>;
@@ -445,9 +434,6 @@ pub fn to_decimal_checked(bytes: &[u8]) -> R<String> {
     while bin.last() == Some(&0) {
         bin.pop();
     }
-    if bin.is_empty() {
-        return small_string(if neg { "-0" } else { "0" });
-    }
     let limbs = if bin.len() <= CONVERT_LEAF {
         convert_small(&bin)?
     } else {
@@ -468,9 +454,6 @@ pub fn to_decimal_checked(bytes: &[u8]) -> R<String> {
         }
         convert(&bin, &pows)?
     };
-    if limbs.is_empty() {
-        return small_string(if neg { "-0" } else { "0" });
-    }
     let cap = match limbs.len().checked_mul(9).and_then(|v| v.checked_add(1)) {
         Some(v) => v,
         None => return Err(E_ALLOC),
