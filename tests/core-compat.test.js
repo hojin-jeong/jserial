@@ -5362,7 +5362,405 @@ async function rawBlockOutcome (Lib, payload) {
   }
 }
 
+function structuresFilePath (namespace) {
+  for (const root of STORAGE_ROOTS) {
+    const file = path.join(root, namespace, 'SharedStructures.data')
+    if (fs.existsSync(file)) return file
+  }
+  return null
+}
+
+function copyStructuresFile (fromNamespace, toNamespace) {
+  const source = structuresFilePath(fromNamespace)
+  if (!source) throw new Error(`missing SharedStructures.data for ${fromNamespace}`)
+  const root = path.dirname(path.dirname(source))
+  const target = path.join(root, toNamespace, 'SharedStructures.data')
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  fs.copyFileSync(source, target)
+}
+
+function readDictionaryOutcome (out, name, reader, frame) {
+  const outcome = syncOutcome(() => reader.deserializeWithDictionary(frame))
+  if (outcome.stage === 'value' && outcome.value instanceof Error) {
+    out.push({ name, outcome: { stage: 'return-error', error: outcome.value } })
+  } else {
+    out.push({ name, outcome })
+  }
+}
+
+function wideDictionaryReloadScenario (Lib, prefix) {
+  const keyA = 'a'.repeat(70000)
+  const keyB = 'b'.repeat(70000)
+  const keyC = 'c'.repeat(70000)
+  const keyD = 'd'.repeat(70000)
+  const keyE = 'e'.repeat(70000)
+  const keyF = 'f'.repeat(70000)
+  const valueA = { [keyA]: 1, [keyB]: 2 }
+  const valueB = { [keyC]: 11, [keyD]: 12 }
+  const valueC = { [keyE]: 21, [keyF]: 22 }
+  const nsA = nextNamespace(`${prefix}-a`)
+  const nsB = nextNamespace(`${prefix}-b`)
+  const nsN = nextNamespace(`${prefix}-n`)
+  const created = []
+  const make = (options) => {
+    const instance = new Lib(options)
+    created.push(instance)
+    return instance
+  }
+  try {
+    const options = (namespace) => ({ namespace, options: { copyBuffers: true } })
+    const writerA = make(options(nsA))
+    const frameA = writerA.serializeWithDictionary(valueA)
+    if (frameA instanceof Error) return { stage: 'serialize-error', error: frameA }
+    copyStructuresFile(nsA, nsN)
+    const live = make(options(nsN))
+    const reads = []
+    readDictionaryOutcome(reads, 'readA-live', live, frameA)
+    const writerB = make(options(nsB))
+    const frameB = writerB.serializeWithDictionary(valueB)
+    const frameC = writerB.serializeWithDictionary(valueC)
+    const frameBC = writerB.serializeWithDictionary([valueB, valueC])
+    for (const frame of [frameB, frameC, frameBC]) {
+      if (frame instanceof Error) return { stage: 'serialize-error', error: frame }
+    }
+    copyStructuresFile(nsB, nsN)
+    readDictionaryOutcome(reads, 'readBC-live', live, frameBC)
+    readDictionaryOutcome(reads, 'readB-live', live, frameB)
+    copyStructuresFile(nsA, nsN)
+    const fresh = make(options(nsN))
+    readDictionaryOutcome(reads, 'readA-fresh', fresh, frameA)
+    copyStructuresFile(nsB, nsN)
+    readDictionaryOutcome(reads, 'readBC-fresh', fresh, frameBC)
+    readDictionaryOutcome(reads, 'readB-fresh', fresh, frameB)
+    return { stage: 'values', reads }
+  } catch (err) {
+    return { stage: 'throw', error: err }
+  } finally {
+    for (const instance of created) {
+      try { if (typeof instance.destroy === 'function') instance.destroy() } catch {}
+    }
+    cleanupNamespace(nsA)
+    cleanupNamespace(nsB)
+    cleanupNamespace(nsN)
+  }
+}
+
+function testWideDictionaryReload (Old, Candidate) {
+  const expected = wideDictionaryReloadScenario(Old, 'dict-reload-old')
+  const actual = wideDictionaryReloadScenario(Candidate, 'dict-reload-new')
+  const context = 'feature=wideDictionaryReload'
+  checks++
+  if (expected.stage !== 'values' || actual.stage !== 'values') {
+    fail(context, `expected stage values (${expected.stage}${expected.error ? `: ${valueText(expected.error)}` : ''}), got ${actual.stage}${actual.error ? `: ${valueText(actual.error)}` : ''}`)
+    return
+  }
+  if (expected.reads.length !== actual.reads.length) {
+    fail(context, `read count expected ${expected.reads.length}, got ${actual.reads.length}`)
+    return
+  }
+  for (let i = 0; i < expected.reads.length; i++) {
+    checks++
+    const expectedRead = expected.reads[i]
+    const actualRead = actual.reads[i]
+    if (expectedRead.name !== actualRead.name) {
+      fail(`${context} name[${i}]`, `expected ${expectedRead.name}, got ${actualRead.name}`)
+      continue
+    }
+    const issue = outcomeDiff(actualRead.outcome, expectedRead.outcome)
+    if (issue) fail(`${context} ${expectedRead.name}`, issue)
+  }
+}
+
+function sameInstanceDictionaryScenario (Lib, prefix) {
+  const keyA = 'a'.repeat(70000)
+  const keyB = 'b'.repeat(70000)
+  const keyC = 'c'.repeat(70000)
+  const keyD = 'd'.repeat(70000)
+  const keyE = 'e'.repeat(70000)
+  const keyF = 'f'.repeat(70000)
+  const values = [
+    ['A', { [keyA]: 1, [keyB]: 2 }],
+    ['B', { [keyC]: 3, [keyD]: 4 }],
+    ['C', { [keyE]: 5, [keyF]: 6 }],
+  ]
+  const namespace = nextNamespace(`${prefix}-same`)
+  const created = []
+  const make = (options) => {
+    const instance = new Lib(options)
+    created.push(instance)
+    return instance
+  }
+  try {
+    const options = { namespace, options: { copyBuffers: true } }
+    const instance = make(options)
+    const reads = []
+    const frames = []
+    for (const [name, value] of values) {
+      const frame = instance.serializeWithDictionary(value)
+      if (frame instanceof Error) return { stage: 'serialize-error', error: frame }
+      const copy = Buffer.from(frame)
+      frames.push({ name, frame: copy })
+      readDictionaryOutcome(reads, `live-${name}`, instance, copy)
+    }
+    for (const entry of frames) {
+      readDictionaryOutcome(reads, `again-${entry.name}`, instance, entry.frame)
+    }
+    const combined = instance.serializeWithDictionary(values.map((entry) => entry[1]))
+    if (combined instanceof Error) return { stage: 'serialize-error', error: combined }
+    const combinedCopy = Buffer.from(combined)
+    readDictionaryOutcome(reads, 'live-combined', instance, combinedCopy)
+    const fresh = make(options)
+    for (const entry of frames) {
+      readDictionaryOutcome(reads, `fresh-${entry.name}`, fresh, entry.frame)
+    }
+    readDictionaryOutcome(reads, 'fresh-combined', fresh, combinedCopy)
+    return { stage: 'values', reads }
+  } catch (err) {
+    return { stage: 'throw', error: err }
+  } finally {
+    for (const instance of created) {
+      try { if (typeof instance.destroy === 'function') instance.destroy() } catch {}
+    }
+    cleanupNamespace(namespace)
+  }
+}
+
+function testDictionarySameInstance (Old, Candidate) {
+  const expected = sameInstanceDictionaryScenario(Old, 'dict-same-old')
+  const actual = sameInstanceDictionaryScenario(Candidate, 'dict-same-new')
+  const context = 'feature=dictionarySameInstance'
+  checks++
+  if (expected.stage !== 'values' || actual.stage !== 'values') {
+    fail(context, `expected stage values (${expected.stage}${expected.error ? `: ${valueText(expected.error)}` : ''}), got ${actual.stage}${actual.error ? `: ${valueText(actual.error)}` : ''}`)
+    return
+  }
+  if (expected.reads.length !== actual.reads.length) {
+    fail(context, `read count expected ${expected.reads.length}, got ${actual.reads.length}`)
+    return
+  }
+  for (let i = 0; i < expected.reads.length; i++) {
+    checks++
+    const expectedRead = expected.reads[i]
+    const actualRead = actual.reads[i]
+    if (expectedRead.name !== actualRead.name) {
+      fail(`${context} name[${i}]`, `expected ${expectedRead.name}, got ${actualRead.name}`)
+      continue
+    }
+    const issue = outcomeDiff(actualRead.outcome, expectedRead.outcome)
+    if (issue) fail(`${context} ${expectedRead.name}`, issue)
+  }
+}
+
+async function testCoreSlotNamespaces () {
+  const keyA = 'a'.repeat(70000)
+  const keyB = 'b'.repeat(70000)
+  const keyC = 'c'.repeat(70000)
+  const keyD = 'd'.repeat(70000)
+  const dictValue = { [keyA]: 11, [keyB]: 22 }
+  const seqValue = { [keyC]: 33, [keyD]: 44 }
+  const core = Core.createInstance()
+  try {
+    const built = core.encodeValue(dictValue, 'dict')
+    check('feature=coreSlotNamespaces dictEncode', built.status === 0,
+      `encode status ${built.status}`)
+    if (built.status !== 0) return
+    const dictFrame = Buffer.from(core.outView())
+    const dictRead = core.decodeValue(dictFrame, true, 'dict')
+    check('feature=coreSlotNamespaces dictRead',
+      dictRead.status === 0 && !compareValues(dictRead.value, dictValue),
+      dictRead.status !== 0 ? `decode status ${dictRead.status}` : compareValues(dictRead.value, dictValue))
+    const chunks = await writeSequentialBlocks(Candidate, [seqValue])
+    let feedOk = true
+    for (const chunk of chunks) {
+      if (core.blockFeed(chunk) !== 0) feedOk = false
+    }
+    check('feature=coreSlotNamespaces blockFeed', feedOk, 'blockFeed failed')
+    const sink = []
+    let failed = false
+    for (let guard = 0; guard < 10 && sink.length < 1; guard++) {
+      const next = core.blockNextBatch(true, sink)
+      if (next.status !== 0 || next.failed) {
+        failed = true
+        fail('feature=coreSlotNamespaces blockRead', `status=${next.status} failed=${next.failed} error=${valueText(next.error)}`)
+        break
+      }
+      if (next.needMore) break
+    }
+    check('feature=coreSlotNamespaces seqValue', !failed && sink.length === 1 && !compareValues(sink[0], seqValue),
+      failed ? 'block read failed' : sink.length !== 1 ? `expected 1 value, got ${sink.length}` : compareValues(sink[0], seqValue))
+    const dictAgain = core.decodeValue(dictFrame, true, 'dict')
+    check('feature=coreSlotNamespaces dictAgain',
+      dictAgain.status === 0 && !compareValues(dictAgain.value, dictValue),
+      dictAgain.status !== 0 ? `decode status ${dictAgain.status}` : compareValues(dictAgain.value, dictValue))
+  } catch (err) {
+    fail('feature=coreSlotNamespaces', `${err.name}: ${err.message}`)
+  } finally {
+    Core.releaseInstance(core)
+  }
+}
+
+class SequenceThrowExt {
+  constructor (value) {
+    this.value = value
+  }
+}
+
+function registerSequenceThrowExtension (Lib) {
+  if (typeof Lib.addExtension !== 'function') return
+  Lib.addExtension({
+    Class: SequenceThrowExt,
+    type: 50,
+    write (value) {
+      return value.value
+    },
+    read (value) {
+      if (value === 1) throw new Error('boom sequence ext')
+      return new SequenceThrowExt(value)
+    },
+  })
+}
+
+async function rawBlockSequenceOutcome (Lib, payloads, perBlock, context) {
+  const transport = new EventEmitter()
+  transport.write = () => true
+  const errors = []
+  transport.on('error', (err) => errors.push(err && err.message ? err.message : String(err)))
+  const reader = Lib.createBlockFrameStream(transport, { blockSize: 1 << 20, flushInterval: 0 })
+  const values = []
+  try {
+    for (let i = 0; i < payloads.length; i++) {
+      transport.emit('data', makeRawBlock(payloads[i]))
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      for (let j = 0; j < perBlock[i]; j++) {
+        const value = await withTimeout(reader.read(), 2000, `${context} block ${i} read ${j}`)
+        values.push(value)
+      }
+    }
+    return { stage: 'value', value: { values, errors } }
+  } catch (err) {
+    return { stage: 'throw', error: err }
+  } finally {
+    try { reader.destroy() } catch {}
+  }
+}
+
+async function testWideSequentialReload (Old, Candidate) {
+  registerSequenceThrowExtension(Old)
+  registerSequenceThrowExtension(Candidate)
+  const keyA = Buffer.alloc(70000, 0x61)
+  const keyB = Buffer.alloc(70000, 0x62)
+  const keyC = Buffer.alloc(70000, 0x63)
+  const keyD = Buffer.alloc(70000, 0x64)
+  const def = (slot, first, second, value1, value2) => Buffer.concat([
+    Buffer.from([0xd4, 0x72, 0x40 | slot, 0x92]),
+    msgpackStr32(first),
+    msgpackStr32(second),
+    Buffer.from([value1, value2]),
+  ])
+  const ref = (slot, value1, value2) => Buffer.from([0x40 | slot, value1, value2])
+  const throwExt = Buffer.from([0xd4, 0x32, 0x00, 0x01])
+  const cases = [
+    {
+      name: 'unread-def',
+      payloads: [Buffer.concat([throwExt, def(0, keyA, keyB, 1, 2)]), ref(0, 3, 4)],
+      perBlock: [0, 3],
+    },
+    {
+      name: 'redefine-unread',
+      payloads: [
+        Buffer.concat([throwExt, def(0, keyA, keyB, 1, 2)]),
+        Buffer.concat([throwExt, def(0, keyC, keyD, 5, 6)]),
+        ref(0, 7, 8),
+      ],
+      perBlock: [0, 0, 3],
+    },
+    {
+      name: 'def-then-throw',
+      payloads: [Buffer.concat([def(0, keyA, keyB, 1, 2), throwExt]), ref(0, 3, 4)],
+      perBlock: [1, 1],
+    },
+    {
+      name: 'rust-fail-def',
+      payloads: [
+        Buffer.concat([def(0, keyA, keyB, 1, 2), Buffer.from([0xde, 0x00, 0x01])]),
+        ref(0, 3, 4),
+      ],
+      perBlock: [1, 1],
+    },
+    {
+      name: 'rust-fail-redefine',
+      payloads: [
+        def(0, keyA, keyB, 1, 2),
+        Buffer.concat([def(0, keyC, keyD, 5, 6), Buffer.from([0xde, 0x00, 0x01])]),
+        ref(0, 7, 8),
+      ],
+      perBlock: [1, 1, 1],
+    },
+  ]
+  for (const testCase of cases) {
+    const context = `feature=wideSequentialReload case=${testCase.name}`
+    const expected = await rawBlockSequenceOutcome(Old, testCase.payloads, testCase.perBlock, `${context} version=old`)
+    const actual = await rawBlockSequenceOutcome(Candidate, testCase.payloads, testCase.perBlock, `${context} version=new`)
+    checks++
+    const issue = outcomeDiff(actual, expected)
+    if (issue) fail(context, issue)
+  }
+}
+
+async function testWideSequentialSlots (Old, Candidate) {
+  const keyA = Buffer.alloc(70000, 0x61)
+  const keyB = Buffer.alloc(70000, 0x62)
+  const keyC = Buffer.alloc(70000, 0x63)
+  const keyD = Buffer.alloc(70000, 0x64)
+  const def = (slot, first, second, value1, value2) => Buffer.concat([
+    Buffer.from([0xd4, 0x72, 0x40 | slot, 0x92]),
+    msgpackStr32(first),
+    msgpackStr32(second),
+    Buffer.from([value1, value2]),
+  ])
+  const ref = (slot, value1, value2) => Buffer.from([0x40 | slot, value1, value2])
+  const wideSlots = Buffer.concat([
+    Buffer.from([0x94]),
+    def(0, keyA, keyB, 1, 2),
+    def(63, keyC, keyD, 5, 6),
+    ref(0, 3, 4),
+    ref(63, 7, 8),
+  ])
+  const slots64 = (() => {
+    const parts = [0xdc, 0x00, 0x80]
+    for (let i = 0; i < 64; i++) {
+      const c1 = 0x41 + ((i >> 4) & 3)
+      const c2 = 0x41 + (i & 15)
+      parts.push(0xd4, 0x72, 0x40 | i, 0x91, 0xa2, c1, c2, 1)
+    }
+    for (let i = 0; i < 64; i++) parts.push(0x40 | i, 2)
+    return Buffer.from(parts)
+  })()
+  const cases = [
+    { name: 'slots-64', payload: slots64 },
+    { name: 'wide-slots-0-and-63', payload: wideSlots },
+  ]
+  for (const testCase of cases) {
+    const context = `feature=sequentialWideSlots case=${testCase.name}`
+    const frame = makeFrame(testCase.payload)
+    checks++
+    let expected = syncOutcome(() => new Old({ options: { copyBuffers: true } }).deserialize(frame))
+    let actual = syncOutcome(() => new Candidate({ options: { copyBuffers: true } }).deserialize(frame))
+    let issue = outcomeDiff(actual, expected)
+    if (issue) fail(`${context} surface=normal`, issue)
+    checks++
+    expected = await rawBlockOutcome(Old, testCase.payload)
+    actual = await rawBlockOutcome(Candidate, testCase.payload)
+    issue = outcomeDiff(actual, expected)
+    if (issue) fail(`${context} surface=BlockFrameStream`, issue)
+  }
+}
+
 function testDictionaryLiveInstances (Old, Candidate) {
+  const wideKeyA = 'w'.repeat(70000)
+  const wideKeyB = 'x'.repeat(70000)
+  const wideKeyC = 'y'.repeat(70000)
+  const wideKeyD = 'z'.repeat(70000)
   const entries = [
     { name: 'first', value: { a: 1 } },
     { name: 'repeat-first', value: { a: 9 } },
@@ -5372,6 +5770,9 @@ function testDictionaryLiveInstances (Old, Candidate) {
     { name: 'repeat-third', value: { c: 8, d: 'y' } },
     { name: 'nested', value: { e: { f: 1 } } },
     { name: 'mixed', value: [{ a: 11 }, { b: 7 }, { c: 9, d: 'z' }, { e: { f: 2 } }] },
+    { name: 'wide-first', value: { [wideKeyA]: 1, [wideKeyB]: 2 } },
+    { name: 'wide-repeat', value: { [wideKeyA]: 3, [wideKeyB]: 4 } },
+    { name: 'wide-second', value: { [wideKeyC]: 5, [wideKeyD]: 6 } },
   ]
   const pairs = [
     ['old->old', Old, Old],
@@ -5668,7 +6069,36 @@ function makeWideRawCases () {
     msgpackStr32(keyBytes),
     Buffer.from([0xa1, 0x62]),
   ])
+  const unknownIdMap = (keyAt, valueAt) => {
+    const parts = [0xde, 0, 32]
+    for (let i = 0; i < 32; i++) {
+      parts.push(i === keyAt ? 0x40 : i)
+      parts.push(i === valueAt ? 0x40 : i)
+    }
+    return Buffer.from(parts)
+  }
+  const fallbackMap = (() => {
+    const parts = [0xde, 0, 32]
+    for (let i = 0; i < 32; i++) {
+      parts.push(i)
+      if (i === 20) parts.push(0xd4, 0x21, 0x00, 0x01)
+      else parts.push(i)
+    }
+    return Buffer.from(parts)
+  })()
+  const newRecordDef = Buffer.from([
+    0xd4, 0x72, 0x40, 0x92,
+    0xa1, 0x61, 0xa1, 0x62,
+    1, 2,
+  ])
   return [
+    { name: 'wide-map-unknown-id-key', payload: unknownIdMap(0, -1) },
+    { name: 'wide-map-unknown-id-value', payload: unknownIdMap(-1, 0) },
+    { name: 'wide-map-fallback-ext', payload: fallbackMap },
+    {
+      name: 'wide-map-before-record-def',
+      payload: Buffer.concat([Buffer.from([0x92]), unknownIdMap(-1, -1), newRecordDef]),
+    },
     { name: 'wide-map-invalid-key', payload: map32(20, -1) },
     { name: 'wide-map-invalid-value', payload: map32(-1, 20) },
     { name: 'wide-map-invalid-string-first', payload: stringFirst },
@@ -5762,6 +6192,11 @@ async function main () {
   await testSendFailureRecovery(Old, Candidate)
   await testReviewCoreFixes(Old, Candidate)
   await testWideThresholds(Old, Candidate)
+  testWideDictionaryReload(Old, Candidate)
+  testDictionarySameInstance(Old, Candidate)
+  await testCoreSlotNamespaces()
+  await testWideSequentialReload(Old, Candidate)
+  await testWideSequentialSlots(Old, Candidate)
   testDamagedExtensionData()
   await testWideRawFrames(Old, Candidate)
   testBigIntBoundaries(Old, Candidate)

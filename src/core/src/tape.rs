@@ -53,20 +53,41 @@ pub const WIDE_INT_MIN: usize = 32;
 /// the frame are `OBJ` words with payload `WIDE_SHAPE | ordinal`.
 pub const WIDE_REC: usize = 0x202;
 /// JS host only: a wide record bound to a stable record slot (sequential and
-/// dictionary shared structures). The word is followed by the key count, the
-/// slot index, one `STR` per key, then the values. Later uses are `OBJ` words
-/// with payload `WIDE_SHAPE | WIDE_SLOT | slot`; the host keeps the keys for
-/// that slot so sequential streams can refer to records defined in an earlier
-/// block and dictionary frames can reuse its constructor cache.
+/// dictionary shared structures). The word is followed by the key count, one
+/// raw slot word, one `STR` per key, then the values. The slot word carries
+/// the 6-bit slot index and a 19-bit key generation (`slot | gen << 6`).
+/// Later uses are `OBJ` words with payload from `wide_slot_id`; the host
+/// caches keys per namespace/slot/generation so it can refresh stale keys.
 pub const WIDE_REC_SLOT: usize = 0x203;
-/// Payload flag distinguishing a slot-bound wide record from a frame-local
-/// `WIDE_REC` ordinal.
+/// Payload flag marking a slot-bound wide record from a frame-local `WIDE_REC`.
 pub const WIDE_SLOT: u32 = 1 << 26;
+/// Payload flag distinguishing a sequential slot from a dictionary slot.
+pub const WIDE_SEQ: u32 = 1 << 25;
+/// Shift and mask of the key generation packed into wide slot references and
+/// `WIDE_REC_SLOT` raw slot words.
+pub const WIDE_GEN_SHIFT: u32 = 6;
+pub const WIDE_GEN_MASK: u32 = 0x0007_ffff;
 /// Payloads at or above this value in an `OBJ` word are wide-record references;
 /// shape ids stay below it (see `shape::ShapeCache::intern_keys`).
 pub const WIDE_SHAPE: u32 = 1 << 27;
 /// Shortest binary emitted as `BIN_REF`.
 pub const BIN_REF_MIN: usize = 256;
+
+/// `OBJ` payload for a reference to a wide record slot.
+#[inline]
+pub fn wide_slot_id(seq: bool, slot: usize, gen: u32) -> u32 {
+    WIDE_SHAPE
+        | WIDE_SLOT
+        | if seq { WIDE_SEQ } else { 0 }
+        | ((gen & WIDE_GEN_MASK) << WIDE_GEN_SHIFT)
+        | (slot as u32 & 63)
+}
+
+/// Raw slot word following `TYPED WIDE_REC_SLOT`.
+#[inline]
+pub fn wide_slot_word(slot: usize, gen: u32) -> u32 {
+    (slot as u32 & 63) | ((gen & WIDE_GEN_MASK) << WIDE_GEN_SHIFT)
+}
 
 #[inline]
 pub fn word(tag: u32, payload: usize) -> u32 {
@@ -130,48 +151,98 @@ impl Default for SeqEnc {
 
 pub struct SeqDec {
     pub slots: Vec<Option<SlotKeys>>,
-    undo: Vec<(usize, Option<SlotKeys>)>,
-    undo_mask: u32,
+    /// Per-slot key generation, advanced whenever a slot's keys change.
+    pub gens: [u32; 64],
+    undo: Vec<(usize, Option<SlotKeys>, u32)>,
+    /// Completed root index and undo length after it, only for roots that
+    /// changed sequential slots. Used to drop unread roots in a block.
+    root_undo: Vec<(u32, usize)>,
 }
 
 impl Default for SeqDec {
     fn default() -> Self {
         Self {
-            slots: (0..32).map(|_| None).collect(),
+            slots: (0..64).map(|_| None).collect(),
+            gens: [0; 64],
             undo: Vec::new(),
-            undo_mask: 0,
+            root_undo: Vec::new(),
         }
     }
 }
 
 impl SeqDec {
+    /// Install slot keys and return the new key generation for this slot.
     #[inline]
-    pub fn set_slot(&mut self, idx: usize, value: SlotKeys) -> crate::error::R<()> {
-        if idx >= 32 || idx >= self.slots.len() {
+    pub fn set_slot(&mut self, idx: usize, value: SlotKeys) -> crate::error::R<u32> {
+        if idx >= 64 || idx >= self.slots.len() {
             return Err(E_REC);
         }
-        let bit = 1u32 << idx;
-        if self.undo_mask & bit == 0 {
-            reserve(&mut self.undo, 1)?;
-            let old = self.slots[idx].take();
-            self.undo.push((idx, old));
-            self.undo_mask |= bit;
-        }
+        reserve(&mut self.undo, 1)?;
+        let old = self.slots[idx].take();
+        let old_gen = self.gens[idx];
+        self.undo.push((idx, old, old_gen));
         self.slots[idx] = Some(value);
+        self.gens[idx] = self.gens[idx].wrapping_add(1);
+        Ok(self.gens[idx])
+    }
+
+    #[inline]
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Record a root boundary when sequential slots changed while decoding it.
+    #[inline]
+    pub fn note_root(&mut self, root: u32) -> crate::error::R<()> {
+        let len = self.undo.len();
+        let last = self.root_undo.last().map_or(0, |&(_, after)| after);
+        if len != last {
+            reserve(&mut self.root_undo, 1)?;
+            self.root_undo.push((root, len));
+        }
         Ok(())
+    }
+
+    #[inline]
+    pub fn clear_block_undo(&mut self) {
+        self.root_undo.clear();
+    }
+
+    /// Drop slot changes made by roots after `failed_root` in the current block.
+    pub fn abort_after_root(&mut self, failed_root: u32) {
+        let mut keep = 0;
+        while let Some(&(root, after)) = self.root_undo.last() {
+            if root > failed_root {
+                self.root_undo.pop();
+            } else {
+                keep = after;
+                break;
+            }
+        }
+        while self.undo.len() > keep {
+            let (idx, old, old_gen) = self.undo.pop().unwrap();
+            self.slots[idx] = old;
+            self.gens[idx] = old_gen;
+        }
+        self.commit_undo();
+        self.clear_block_undo();
     }
 
     #[inline]
     pub fn commit_undo(&mut self) {
         self.undo.clear();
-        self.undo_mask = 0;
     }
 
     pub fn rollback_undo(&mut self) {
-        while let Some((idx, old)) = self.undo.pop() {
+        self.rollback_undo_to(0);
+    }
+
+    pub fn rollback_undo_to(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let (idx, old, old_gen) = self.undo.pop().unwrap();
             self.slots[idx] = old;
+            self.gens[idx] = old_gen;
         }
-        self.undo_mask = 0;
     }
 }
 
@@ -229,9 +300,48 @@ pub struct DictState {
     /// still unknown are plain integers. Otherwise they ask for a reload: another
     /// instance may have added structures.
     pub reloaded: bool,
+    /// Parallel to `shared`: generation of each slot's keys, changed on load
+    /// and when a writer appends a shared structure.
+    gens: Vec<u32>,
+    next_gen: u32,
 }
 
 impl DictState {
+    /// Give every shared slot a generation, assigning fresh ones to slots the
+    /// writer appended since the last decode. Keeps `gens` aligned with `shared`.
+    pub fn sync_gens(&mut self) -> R<()> {
+        if self.gens.len() > self.shared.len() {
+            self.gens.truncate(self.shared.len());
+        }
+        let add = self.shared.len() - self.gens.len();
+        if add > 0 {
+            reserve(&mut self.gens, add)?;
+            for _ in 0..add {
+                self.next_gen = self.next_gen.wrapping_add(1);
+                self.gens.push(self.next_gen);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reset generations for a newly loaded table. All slots share the new
+    /// table generation; stale host caches have a different slot generation.
+    pub fn reset_gens(&mut self, n: usize) -> R<()> {
+        reserve(&mut self.gens, n)?;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let gen = self.next_gen;
+        self.gens.clear();
+        for _ in 0..n {
+            self.gens.push(gen);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn slot_gen(&self, idx: usize) -> u32 {
+        self.gens.get(idx).copied().unwrap_or(0)
+    }
+
     /// Decode one frame with `shared` as loaded from the host, except that ids
     /// known before the load keep their old keys. msgpackr does the same, which
     /// matters when writers overwrote each other's structures.

@@ -42,10 +42,6 @@ pub enum FastOutcome {
     },
 }
 
-enum RecordFast {
-    Shape { shape_id: u32, count: u32 },
-}
-
 struct Counters {
     wi: usize,
     fi: usize,
@@ -338,6 +334,8 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
     match res {
         Ok(FastOutcome::Done(p)) if p == end && counters.roots > 0 => {
             if counters.roots > 0x3fff_ffff {
+                seq_dec.rollback_undo();
+                seq_dec.clear_block_undo();
                 return Err(E_TAPE);
             }
             unsafe {
@@ -356,6 +354,7 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
             }
             b.truncate(b_base);
             seq_dec.rollback_undo();
+            seq_dec.clear_block_undo();
             Ok(None)
         }
     }
@@ -669,17 +668,14 @@ fn resolve_record_fast(
     dict_dec: &mut DictDecFrame,
     slots: &mut SlotTable,
     bin_refs: bool,
-) -> R<Option<RecordFast>> {
+) -> R<Option<(u32, u32)>> {
     let idx = (token & 0x3f) as usize;
     if let Some((shape_id, count)) = slots.get(idx) {
-        return Ok(Some(RecordFast::Shape { shape_id, count }));
+        return Ok(Some((shape_id, count)));
     }
     let (shape_id, count) = match mode {
         DecodeMode::Normal => return Ok(None),
         DecodeMode::Sequential => {
-            if idx >= 32 {
-                return Ok(None);
-            }
             let slot = match seq_dec.slots[idx].as_mut() {
                 Some(slot) => slot,
                 None => return Ok(None),
@@ -691,35 +687,36 @@ fn resolve_record_fast(
             if let Some(id) = slot.cached {
                 if id >= WIDE_SHAPE {
                     slots.set(idx, id, count as u32);
-                    return Ok(Some(RecordFast::Shape {
-                        shape_id: id,
-                        count: count as u32,
-                    }));
+                    return Ok(Some((id, count as u32)));
                 }
                 if (id as usize) < shapes.shapes.len() && id < WIDE_SHAPE {
                     slots.set(idx, id, count as u32);
-                    return Ok(Some(RecordFast::Shape {
-                        shape_id: id,
-                        count: count as u32,
-                    }));
+                    return Ok(Some((id, count as u32)));
                 }
             }
             (resolve_slot(shapes, slot)?, count)
         }
         DecodeMode::Dict => {
+            // On a reloaded retry the shared table is overlaid with the old
+            // keys for known ids and restored afterwards. Intern the keys into
+            // the shape cache instead of handing out a slot cache reference:
+            // shape keys survive restore with the old-key mapping, and the JS
+            // slot cache is never poisoned with overlay keys.
+            let wide_ok = bin_refs && !dict.reloaded;
+            let gen = dict.slot_gen(idx);
             if idx < 32 {
                 if !dict_dec.shared_override.is_empty() {
                     if let Some(&id) = dict_dec.shared_override.get(&idx) {
                         (id, 0)
                     } else if let Some(slot) = dict.shared.get_mut(idx) {
-                        resolve_dict_record(shapes, slot, idx, bin_refs)?
+                        resolve_dict_record(shapes, slot, idx, gen, wide_ok)?
                     } else if dict.reloaded {
                         return Ok(None);
                     } else {
                         return Err(E_NEED_SHARED);
                     }
                 } else if let Some(slot) = dict.shared.get_mut(idx) {
-                    resolve_dict_record(shapes, slot, idx, bin_refs)?
+                    resolve_dict_record(shapes, slot, idx, gen, wide_ok)?
                 } else if dict.reloaded {
                     return Ok(None);
                 } else {
@@ -749,10 +746,7 @@ fn resolve_record_fast(
         return Err(E_TAPE);
     }
     slots.set(idx, shape_id, count as u32);
-    Ok(Some(RecordFast::Shape {
-        shape_id,
-        count: count as u32,
-    }))
+    Ok(Some((shape_id, count as u32)))
 }
 
 #[inline]
@@ -760,14 +754,15 @@ fn resolve_dict_record(
     shapes: &mut ShapeCache,
     slot: &mut SlotKeys,
     idx: usize,
-    bin_refs: bool,
+    gen: u32,
+    wide_ok: bool,
 ) -> R<(u32, usize)> {
     let count = slot.keys.len();
     if count > MAX_PAYLOAD {
         return Err(E_TAPE);
     }
-    if bin_refs && slot.enc.len() > MAX_KEY_BYTES {
-        return Ok((WIDE_SHAPE | WIDE_SLOT | idx as u32, count));
+    if wide_ok && slot.enc.len() > MAX_KEY_BYTES {
+        return Ok((wide_slot_id(false, idx, gen), count));
     }
     if let Some(id) = slot.cached {
         if (id as usize) < shapes.shapes.len() && id < WIDE_SHAPE {
@@ -861,6 +856,54 @@ unsafe fn fast_loop(
     }
     // Number arrays are common enough to read their leading doubles in a tight
     // loop; the result is the number of elements left for the main loop.
+    // Read the scalar tokens shared by the record field loop, the bypass
+    // before container dispatch, and the main token match. `at` is the number
+    // of token bytes already consumed from `p` (0 or 1).
+    macro_rules! scalar {
+        ($s:expr, $at:expr) => {{
+            let s: u8 = $s;
+            match s {
+                0x00..=0x3f => {
+                    emit!(((s as u32) << 4) | INT);
+                    p += 1 - $at;
+                    true
+                }
+                0xe0..=0xff => {
+                    emit!(((s as i8 as i32 as u32) << 4) | INT);
+                    p += 1 - $at;
+                    true
+                }
+                0xc0 => {
+                    emit!(NULL);
+                    p += 1 - $at;
+                    true
+                }
+                0xc2 => {
+                    emit!(FALSE);
+                    p += 1 - $at;
+                    true
+                }
+                0xc3 => {
+                    emit!(TRUE);
+                    p += 1 - $at;
+                    true
+                }
+                0xca => {
+                    need!(5 - $at);
+                    num!(f32::from_bits(be32(src, p + 1 - $at)) as f64);
+                    p += 5 - $at;
+                    true
+                }
+                0xcb => {
+                    need!(9 - $at);
+                    num_f64!(f64::from_bits(be64(src, p + 1 - $at)));
+                    p += 9 - $at;
+                    true
+                }
+                _ => false,
+            }
+        }};
+    }
     macro_rules! array_items {
         ($n:expr) => {{
             let mut rest: usize = $n;
@@ -989,103 +1032,19 @@ unsafe fn fast_loop(
                                 return Err(E_EOF);
                             }
                             let s = *src.add(p);
-                            match s {
-                                0x00..=0x3f => {
-                                    emit!(((s as u32) << 4) | INT);
-                                    p += 1;
-                                    left -= 1;
-                                    rem -= 1;
-                                }
-                                0xe0..=0xff => {
-                                    emit!(((s as i8 as i32 as u32) << 4) | INT);
-                                    p += 1;
-                                    left -= 1;
-                                    rem -= 1;
-                                }
-                                0xc0 => {
-                                    emit!(NULL);
-                                    p += 1;
-                                    left -= 1;
-                                    rem -= 1;
-                                }
-                                0xc2 => {
-                                    emit!(FALSE);
-                                    p += 1;
-                                    left -= 1;
-                                    rem -= 1;
-                                }
-                                0xc3 => {
-                                    emit!(TRUE);
-                                    p += 1;
-                                    left -= 1;
-                                    rem -= 1;
-                                }
-                                0xca => {
-                                    need!(5);
-                                    num!(f32::from_bits(be32(src, p + 1)) as f64);
-                                    p += 5;
-                                    left -= 1;
-                                    rem -= 1;
-                                }
-                                0xcb => {
-                                    need!(9);
-                                    num_f64!(f64::from_bits(be64(src, p + 1)));
-                                    p += 9;
-                                    left -= 1;
-                                    rem -= 1;
-                                }
-                                _ => break,
+                            if scalar!(s, 0) {
+                                left -= 1;
+                                rem -= 1;
+                            } else {
+                                break;
                             }
                         }
                         continue;
                     }
                 }
-                match t {
-                    0x00..=0x3f => {
-                        emit!(((t as u32) << 4) | INT);
-                        p += 1;
-                        left -= 1;
-                        continue;
-                    }
-                    0xe0..=0xff => {
-                        emit!(((t as i8 as i32 as u32) << 4) | INT);
-                        p += 1;
-                        left -= 1;
-                        continue;
-                    }
-                    0xc0 => {
-                        emit!(NULL);
-                        p += 1;
-                        left -= 1;
-                        continue;
-                    }
-                    0xc2 => {
-                        emit!(FALSE);
-                        p += 1;
-                        left -= 1;
-                        continue;
-                    }
-                    0xc3 => {
-                        emit!(TRUE);
-                        p += 1;
-                        left -= 1;
-                        continue;
-                    }
-                    0xca => {
-                        need!(5);
-                        num!(f32::from_bits(be32(src, p + 1)) as f64);
-                        p += 5;
-                        left -= 1;
-                        continue;
-                    }
-                    0xcb => {
-                        need!(9);
-                        num_f64!(f64::from_bits(be64(src, p + 1)));
-                        p += 9;
-                        left -= 1;
-                        continue;
-                    }
-                    _ => {}
+                if scalar!(t, 0) {
+                    left -= 1;
+                    continue;
                 }
             }
             let token_start = p;
@@ -1229,13 +1188,14 @@ unsafe fn fast_loop(
                     match resolve_record_fast(
                         t, mode, shapes, seq_dec, dict, dict_dec, &mut slots, bin_refs,
                     )? {
-                        Some(RecordFast::Shape { shape_id, count }) => {
+                        Some((shape_id, count)) => {
                             emit!(word(OBJ, shape_id as usize));
                             add = count as u64;
                         }
                         None => emit!(((t as u32) << 4) | INT),
                     }
                 }
+            } else if scalar!(t, 1) {
             } else {
                 match t {
                     0x90..=0x9f => {
@@ -1309,9 +1269,6 @@ unsafe fn fast_loop(
                             }
                         }
                     }
-                    0xc0 => emit!(NULL),
-                    0xc2 => emit!(FALSE),
-                    0xc3 => emit!(TRUE),
                     0xc4 | 0xc5 | 0xc6 => {
                         let len = match t {
                             0xc4 => {
@@ -1393,16 +1350,6 @@ unsafe fn fast_loop(
                         append_b!(&mp[p..p + 8], token_start);
                         p += 8;
                         emit!(word(BIGINT, 8));
-                    }
-                    0xca => {
-                        need!(4);
-                        num!(f32::from_bits(be32(src, p)) as f64);
-                        p += 4;
-                    }
-                    0xcb => {
-                        need!(8);
-                        num_f64!(f64::from_bits(be64(src, p)));
-                        p += 8;
                     }
                     0xd0 => {
                         need!(1);
@@ -1504,26 +1451,26 @@ unsafe fn fast_loop(
                             && mode == DecodeMode::Sequential
                         {
                             let idx = (id_byte & 0x3f) as usize;
-                            if idx >= 32 {
-                                fallback!(token_start);
-                            }
                             let keys = match parse_key_strings(mp, keys_start, n)? {
                                 Some(keys) => keys,
                                 None => fallback!(token_start),
                             };
                             let enc = copy(&mp[header_start..q_end])?;
-                            let wide_id = WIDE_SHAPE | WIDE_SLOT | idx as u32;
-                            seq_dec.set_slot(
+                            let gen = seq_dec.set_slot(
                                 idx,
                                 SlotKeys {
                                     keys,
                                     enc,
-                                    cached: Some(wide_id),
+                                    cached: None,
                                 },
                             )?;
+                            let wide_id = wide_slot_id(true, idx, gen);
+                            if let Some(slot) = seq_dec.slots[idx].as_mut() {
+                                slot.cached = Some(wide_id);
+                            }
                             emit!(word(TYPED, WIDE_REC_SLOT));
                             emit!(n as u32);
-                            emit!(idx as u32);
+                            emit!(wide_slot_word(idx, gen));
                             let keys = &seq_dec.slots[idx].as_ref().ok_or(E_REC)?.keys;
                             for key in keys {
                                 let units = put_tape_str(key, s0, &mut si)?;
@@ -1641,7 +1588,6 @@ unsafe fn fast_loop(
                             }
                         }
                     }
-                    0xe0..=0xff => emit!(((t as i8 as i32 as u32) << 4) | INT),
                     _ => fallback!(token_start),
                 }
             }
@@ -1719,6 +1665,9 @@ unsafe fn fast_loop(
                     };
                 }
             }
+        }
+        if multi {
+            seq_dec.note_root(c.roots)?;
         }
         c.roots = match c.roots.checked_add(1) {
             Some(v) => v,

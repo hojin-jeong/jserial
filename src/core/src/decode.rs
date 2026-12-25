@@ -70,7 +70,7 @@ pub(crate) fn define_seq_slot(
     idx: usize,
     shape_id: u32,
 ) -> R<()> {
-    if idx >= 32 {
+    if idx >= 64 {
         return Err(E_REC);
     }
     let sh = shapes.shapes.get(shape_id as usize).ok_or(E_REC)?;
@@ -91,7 +91,8 @@ pub(crate) fn define_seq_slot(
             enc,
             cached: Some(shape_id),
         },
-    )
+    )?;
+    Ok(())
 }
 
 struct Decoder<'a> {
@@ -398,7 +399,7 @@ impl<'a> Decoder<'a> {
                 let idx = (t & 0x3f) as usize;
                 let undefined = match self.mode {
                     DecodeMode::Normal => self.slots.get(idx).and_then(|s| *s).is_none(),
-                    DecodeMode::Sequential => idx >= 32 || self.seq_dec.slots[idx].is_none(),
+                    DecodeMode::Sequential => idx >= 64 || self.seq_dec.slots[idx].is_none(),
                     DecodeMode::Dict => {
                         if idx < 32 {
                             if (!self.dict_dec.shared_override.is_empty()
@@ -549,14 +550,20 @@ impl<'a> Decoder<'a> {
     /// Emit a sequential wide record definition for keys already held by a
     /// record slot. Used when the general decoder continues after a fast
     /// decode fallback and encounters a reference to that slot.
-    fn emit_wide_slot(&mut self, slot: usize, keys: &[String], stack: &mut Vec<Frame>) -> R<()> {
+    fn emit_wide_slot(
+        &mut self,
+        slot: usize,
+        gen: u32,
+        keys: &[String],
+        stack: &mut Vec<Frame>,
+    ) -> R<()> {
         let n = keys.len();
         if n > MAX_PAYLOAD {
             return Err(E_TAPE);
         }
         self.push_word(word(TYPED, WIDE_REC_SLOT))?;
         self.push_word(n as u32)?;
-        self.push_word(slot as u32)?;
+        self.push_word(wide_slot_word(slot, gen))?;
         for key in keys {
             let bytes = key.as_bytes();
             let units = if key.is_ascii() {
@@ -607,19 +614,25 @@ impl<'a> Decoder<'a> {
                 None => return self.push_word(word(INT, token as usize)),
             },
             DecodeMode::Sequential => {
-                if idx >= 32 {
+                if idx >= 64 {
                     return self.push_word(word(INT, token as usize));
                 }
-                let slot = match self.seq_dec.slots[idx].as_mut() {
-                    Some(slot) => slot,
-                    None => return self.push_word(word(INT, token as usize)),
-                };
-                if let Some(id) = slot.cached {
-                    if id >= WIDE_SHAPE {
-                        let keys = copy_strings(&slot.keys)?;
-                        return self.emit_wide_slot(idx, &keys, stack);
+                let gen = self.seq_dec.gens[idx];
+                let wide_keys = {
+                    let slot = match self.seq_dec.slots[idx].as_mut() {
+                        Some(slot) => slot,
+                        None => return self.push_word(word(INT, token as usize)),
+                    };
+                    if slot.cached.map_or(false, |id| id >= WIDE_SHAPE) {
+                        Some(copy_strings(&slot.keys)?)
+                    } else {
+                        None
                     }
+                };
+                if let Some(keys) = wide_keys {
+                    return self.emit_wide_slot(idx, gen, &keys, stack);
                 }
+                let slot = self.seq_dec.slots[idx].as_mut().unwrap();
                 resolve_slot(self.shapes, slot)?
             }
             DecodeMode::Dict => {
@@ -1238,6 +1251,7 @@ pub fn decode_block_values(codec: &mut Codec, mp: &[u8], start: usize) -> R<(usi
         codec.clear_shapes();
     }
     codec.seq_dec.commit_undo();
+    codec.seq_dec.clear_block_undo();
     if let Some((p, count)) = crate::fast::decode_block_fast(codec, mp, start)? {
         return Ok((p, count, 0));
     }
@@ -1251,10 +1265,11 @@ pub fn decode_block_values(codec: &mut Codec, mp: &[u8], start: usize) -> R<(usi
         let slen = codec.s.len();
         let blen = codec.b.len();
         let value_start = p;
+        let undo_mark = codec.seq_dec.undo_len();
         match decode_root(codec, mp, p, DecodeMode::Sequential) {
             Ok(np) => {
                 if np <= value_start {
-                    codec.seq_dec.rollback_undo();
+                    codec.seq_dec.rollback_undo_to(undo_mark);
                     codec.w.truncate(wlen);
                     codec.f.truncate(flen);
                     codec.s.truncate(slen);
@@ -1262,20 +1277,23 @@ pub fn decode_block_values(codec: &mut Codec, mp: &[u8], start: usize) -> R<(usi
                     tail_error = E_EXT;
                     break;
                 }
-                codec.seq_dec.commit_undo();
+                if let Err(e) = codec.seq_dec.note_root(count) {
+                    codec.seq_dec.rollback_undo();
+                    codec.seq_dec.clear_block_undo();
+                    codec.clear_tape();
+                    return Err(e);
+                }
                 p = np;
                 count += 1;
                 if count > 0x3fff_ffff {
                     codec.seq_dec.rollback_undo();
-                    codec.w.truncate(wlen);
-                    codec.f.truncate(flen);
-                    codec.s.truncate(slen);
-                    codec.b.truncate(blen);
+                    codec.seq_dec.clear_block_undo();
+                    codec.clear_tape();
                     return Err(E_TAPE);
                 }
             }
             Err(e) => {
-                codec.seq_dec.rollback_undo();
+                codec.seq_dec.rollback_undo_to(undo_mark);
                 codec.w.truncate(wlen);
                 codec.f.truncate(flen);
                 codec.s.truncate(slen);
@@ -1286,10 +1304,14 @@ pub fn decode_block_values(codec: &mut Codec, mp: &[u8], start: usize) -> R<(usi
         }
     }
     if count == 0 {
+        codec.seq_dec.rollback_undo();
+        codec.seq_dec.clear_block_undo();
         codec.clear_tape();
         return Err(if tail_error != 0 { tail_error } else { E_EXT });
     }
     if reserve(&mut codec.w, 1).is_err() {
+        codec.seq_dec.rollback_undo();
+        codec.seq_dec.clear_block_undo();
         codec.clear_tape();
         return Err(E_ALLOC);
     }
@@ -1308,6 +1330,7 @@ fn decode_frame_inner(
         codec.clear_shapes();
     }
     if mode == DecodeMode::Dict {
+        codec.dict.sync_gens()?;
         let mut mask = codec.dict_dec.own_mask;
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;

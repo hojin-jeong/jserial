@@ -246,6 +246,40 @@ fn block_stream() -> Vec<u8> {
 }
 
 #[test]
+fn block_reserve_uncommitted_bytes_are_invisible() {
+    let mut block = Vec::new();
+    block.extend_from_slice(&1u32.to_le_bytes());
+    block.extend_from_slice(&2u32.to_le_bytes());
+    block.extend_from_slice(&[0x10, 0x01]);
+    let mut c = Codec::default();
+    let p = c.block_reserve(block.len() + 8).unwrap();
+    assert_eq!(c.recv.len(), 0);
+    assert_eq!(c.block_need(), 8);
+    unsafe {
+        std::ptr::copy_nonoverlapping(block.as_ptr(), p, block.len());
+        std::ptr::write_bytes(p.add(block.len()), 0xff, 8);
+    }
+    assert_eq!(c.recv.len(), 0);
+    assert_eq!(c.block_need(), 8);
+    assert_eq!(c.block_next_batch(), Ok(0));
+    assert_eq!(c.block_next_raw(), Ok(crate::BLOCK_NEED_MORE));
+    unsafe { c.block_commit(block.len()) };
+    assert_eq!(c.recv.len(), block.len());
+    assert_eq!(
+        c.block_need(),
+        0,
+        "len={} pos={} block_len={}",
+        c.recv.len(),
+        c.recv_pos,
+        c.block_len
+    );
+    assert_eq!(c.block_next_batch(), Ok(1));
+    assert_eq!(c.block_error, 0);
+    assert_eq!(c.block_next_batch(), Ok(0));
+    assert_eq!(c.block_need(), 8);
+}
+
+#[test]
 fn block_reservation_failure_skips_block_and_keeps_stream() {
     let mut encoder = NativeCodec::new();
     let clean_value = Value::String("ok".to_string());
