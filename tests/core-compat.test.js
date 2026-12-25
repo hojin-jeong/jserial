@@ -3585,7 +3585,19 @@ function registerReentryExtension (Lib) {
 
 function makeRawBlock (payload) {
   const literal = Buffer.from(payload)
-  const compressed = Buffer.concat([Buffer.from([literal.length << 4]), literal])
+  const head = []
+  if (literal.length < 15) {
+    head.push(literal.length << 4)
+  } else {
+    head.push(0xf0)
+    let rest = literal.length - 15
+    while (rest >= 255) {
+      head.push(255)
+      rest -= 255
+    }
+    head.push(rest)
+  }
+  const compressed = Buffer.concat([Buffer.from(head), literal])
   const header = Buffer.alloc(8)
   header.writeUInt32LE(literal.length, 0)
   header.writeUInt32LE(compressed.length, 4)
@@ -5249,6 +5261,468 @@ async function testReviewCoreFixes (Old, Candidate) {
   testReviewFloatLaneGrowth(Old, Candidate)
 }
 
+// ---- core wide/extension fast paths ----
+
+function syncOutcome (fn) {
+  try {
+    return { stage: 'value', value: fn() }
+  } catch (err) {
+    return { stage: 'throw', error: err }
+  }
+}
+
+function dictionaryOutcome (WriterLib, ReaderLib, namespace, value) {
+  const options = { namespace, options: { copyBuffers: true } }
+  let frame
+  try {
+    frame = new WriterLib(options).serializeWithDictionary(value)
+  } catch (err) {
+    return { stage: 'serialize-throw', error: err }
+  }
+  if (frame instanceof Error) return { stage: 'serialize-return-error', error: frame }
+  try {
+    const got = new ReaderLib(options).deserializeWithDictionary(frame)
+    if (got instanceof Error) return { stage: 'deserialize-return-error', error: got }
+    return { stage: 'value', value: got }
+  } catch (err) {
+    return { stage: 'deserialize-throw', error: err }
+  }
+}
+
+async function frameOutcome (WriterLib, ReaderLib, value, context) {
+  let wire
+  try {
+    wire = await writeFrameValue(WriterLib, value, context)
+  } catch (err) {
+    return { stage: 'write-throw', error: err }
+  }
+  try {
+    return { stage: 'value', value: await readFrameValue(ReaderLib, wire, context) }
+  } catch (err) {
+    return { stage: 'read-throw', error: err }
+  }
+}
+
+async function blockOutcome (WriterLib, ReaderLib, value) {
+  let wire
+  try {
+    wire = await writeBlockWithOptions(WriterLib, {}, value)
+  } catch (err) {
+    return { stage: 'write-throw', error: err }
+  }
+  const read = await readBlockWithOptions(ReaderLib, {}, wire)
+  if (read.error) return { stage: 'read-throw', error: read.error }
+  if (read.value instanceof Error) return { stage: 'read-return-error', error: read.value }
+  return { stage: 'value', value: read.value }
+}
+
+async function rawFrameOutcome (Lib, wire) {
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  let sourceError = null
+  receive.on('error', (err) => { if (!sourceError) sourceError = err })
+  const serializer = new Lib()
+  const stream = Lib.createFrameStream(serializer, receive)
+  try {
+    receive.write(wire)
+    if (sourceError) return { stage: 'throw', error: sourceError }
+    try {
+      const value = await withTimeout(stream.read(), 5000, 'raw FrameStream read')
+      if (sourceError) return { stage: 'throw', error: sourceError }
+      if (value instanceof Error) return { stage: 'throw', error: value }
+      return { stage: 'value', value }
+    } catch (err) {
+      return { stage: 'throw', error: sourceError || err }
+    }
+  } finally {
+    try { stream.destroy && stream.destroy() } catch {}
+    try { serializer.destroy && serializer.destroy() } catch {}
+    try { receive.destroy() } catch {}
+  }
+}
+
+async function rawBlockOutcome (Lib, payload) {
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  const sourceErrors = []
+  receive.on('error', (err) => sourceErrors.push(err))
+  const stream = Lib.createBlockFrameStream(receive, { blockSize: 1 << 20, flushInterval: 0 })
+  try {
+    receive.write(makeRawBlock(payload))
+    await new Promise((resolve) => setImmediate(resolve))
+    receive.write(makeRawBlock([0xa1, 0x62]))
+    try {
+      const value = await withTimeout(stream.read(), 5000, 'raw BlockFrameStream read')
+      if (value instanceof Error) return { stage: 'value', value: [`returned-error:${value.name}`, sourceErrors.length] }
+      return { stage: 'value', value: [value, sourceErrors.length] }
+    } catch (err) {
+      return { stage: 'value', value: [`rejected:${err.name}`, sourceErrors.length] }
+    }
+  } finally {
+    try { stream.destroy && stream.destroy() } catch {}
+    try { receive.destroy() } catch {}
+  }
+}
+
+function testDictionaryLiveInstances (Old, Candidate) {
+  const entries = [
+    { name: 'first', value: { a: 1 } },
+    { name: 'repeat-first', value: { a: 9 } },
+    { name: 'second', value: { b: 2 } },
+    { name: 'new-and-old', value: [{ b: 3 }, { a: 10 }] },
+    { name: 'third', value: { c: 3, d: 'x' } },
+    { name: 'repeat-third', value: { c: 8, d: 'y' } },
+    { name: 'nested', value: { e: { f: 1 } } },
+    { name: 'mixed', value: [{ a: 11 }, { b: 7 }, { c: 9, d: 'z' }, { e: { f: 2 } }] },
+  ]
+  const pairs = [
+    ['old->old', Old, Old],
+    ['old->new', Old, Candidate],
+    ['new->old', Candidate, Old],
+    ['new->new', Candidate, Candidate],
+  ]
+  const readCase = (reader, entry, context) => {
+    checks++
+    try {
+      const got = reader.deserializeWithDictionary(entry.frame)
+      if (got instanceof Error) throw got
+      const issue = compareValues(got, entry.value)
+      if (issue) fail(context, issue)
+    } catch (err) {
+      fail(context, `${err.name}: ${err.message}`)
+    }
+  }
+  for (const [pair, Writer, Reader] of pairs) {
+    let namespace = nextNamespace('dict-live')
+    let context = `feature=dictionaryLive surface=liveReader pair=${pair}`
+    try {
+      const options = { namespace, options: { copyBuffers: true } }
+      const writer = new Writer(options)
+      const reader = new Reader(options)
+      const frames = []
+      for (const entry of entries) {
+        checks++
+        let frame
+        try {
+          frame = writer.serializeWithDictionary(entry.value)
+          if (frame instanceof Error) throw frame
+          frame = Buffer.from(frame)
+        } catch (err) {
+          fail(`${context} case=${entry.name}`, `${err.name}: ${err.message}`)
+          continue
+        }
+        frames.push({ frame, value: entry.value, name: entry.name })
+        let got
+        try {
+          got = reader.deserializeWithDictionary(frame)
+        } catch (err) {
+          fail(`${context} case=${entry.name}`, `${err.name}: ${err.message}`)
+          continue
+        }
+        if (got instanceof Error) {
+          fail(`${context} case=${entry.name}`, valueText(got))
+          continue
+        }
+        const issue = compareValues(got, entry.value)
+        if (issue) fail(`${context} case=${entry.name}`, issue)
+      }
+      const fresh = new Reader(options)
+      for (const entry of frames) readCase(fresh, entry, `${context} fresh case=${entry.name}`)
+    } finally {
+      cleanupNamespace(namespace)
+    }
+    namespace = nextNamespace('dict-two-way')
+    context = `feature=dictionaryLive surface=twoWay pair=${pair}`
+    try {
+      const options = { namespace, options: { copyBuffers: true } }
+      const first = new Writer(options)
+      const second = new Reader(options)
+      const frames = []
+      for (let i = 0; i < entries.length; i++) {
+        checks++
+        const [writer, reader, direction] = i % 2 === 0 ? [first, second, 'a->b'] : [second, first, 'b->a']
+        let frame
+        try {
+          frame = writer.serializeWithDictionary(entries[i].value)
+          if (frame instanceof Error) throw frame
+          frame = Buffer.from(frame)
+        } catch (err) {
+          fail(`${context} case=${entries[i].name} direction=${direction}`, `${err.name}: ${err.message}`)
+          continue
+        }
+        frames.push({ frame, value: entries[i].value, name: entries[i].name })
+        let got
+        try {
+          got = reader.deserializeWithDictionary(frame)
+        } catch (err) {
+          fail(`${context} case=${entries[i].name} direction=${direction}`, `${err.name}: ${err.message}`)
+          continue
+        }
+        if (got instanceof Error) {
+          fail(`${context} case=${entries[i].name} direction=${direction}`, valueText(got))
+          continue
+        }
+        const issue = compareValues(got, entries[i].value)
+        if (issue) fail(`${context} case=${entries[i].name} direction=${direction}`, issue)
+      }
+      for (const [label, Lib] of [['writer', Writer], ['reader', Reader]]) {
+        const fresh = new Lib(options)
+        for (const entry of frames) readCase(fresh, entry, `${context} fresh-${label} case=${entry.name}`)
+      }
+    } finally {
+      cleanupNamespace(namespace)
+    }
+  }
+}
+
+function makeWideCases () {
+  const intMap = (n, start = 0) => new Map(Array.from({ length: n }, (_, i) => [start + i, i]))
+  const stringMap = (n) => new Map(Array.from({ length: n }, (_, i) => ['k' + i, i]))
+  const extMap = intMap(32)
+  extMap.set(20, new SimpleExt(7))
+  const boolFirstMap = new Map([[true, 0], ...Array.from({ length: 31 }, (_, i) => [i, i])])
+  const twoKeys = (len) => ({ ['a'.repeat(len)]: 1, b: 2 })
+  const keyA = 'a'.repeat(70000)
+  const keyB = 'b'.repeat(70000)
+  const wideOne = (i) => ({ [keyA]: i, [keyB]: i + 1 })
+  const wideTwo = (i) => ({ ['c'.repeat(70000)]: i, ['d'.repeat(70000)]: i + 1 })
+  const mixedFields = (i) => ({
+    when: new Date(1790000000123 + i),
+    undef: undefined,
+    set: new Set([1, 'two', i]),
+    big: 2n ** 62n + BigInt(i),
+    re: /ab/gi,
+    err: new TypeError('boom ' + i),
+  })
+  const wideExt = () => ({
+    ['w'.repeat(140000)]: new Date(1790000000123),
+    undef: undefined,
+    set: new Set([1, 2]),
+    big: 12345678901234567890n,
+    re: /x/g,
+    err: new RangeError('wide ext'),
+  })
+  return [
+    { name: 'map-int-31', value: intMap(31) },
+    { name: 'map-int-32', value: intMap(32) },
+    { name: 'map-int-65', value: intMap(65) },
+    { name: 'map-neg-int-32', value: intMap(32, -16) },
+    { name: 'map-large-int-32', value: intMap(32, 134217728) },
+    { name: 'map-string-8191', value: stringMap(8191) },
+    { name: 'map-string-8192', value: stringMap(8192) },
+    { name: 'map-string-8193', value: stringMap(8193) },
+    { name: 'map-bool-first-32', value: boolFirstMap },
+    { name: 'map-ext-value-32', value: extMap },
+    { name: 'record-at-limit', value: twoKeys(131064) },
+    { name: 'record-over-limit', value: twoKeys(131065) },
+    { name: 'record-repeated', value: [wideOne(1), wideOne(2), wideOne(3)] },
+    { name: 'record-two-shapes', value: [wideOne(1), wideTwo(2), wideOne(3), wideTwo(4)] },
+    { name: 'record-two-fallback', value: [wideOne(1), wideTwo(2), new SimpleExt(5), wideOne(3), wideTwo(4)] },
+    { name: 'record-inline-fallback', value: [{ a: 1, b: 2 }, new SimpleExt(5), { a: 3, b: 4 }] },
+    { name: 'record-extensions', value: [mixedFields(1), mixedFields(2)] },
+    { name: 'wide-record-extensions', value: [wideExt(), wideExt()] },
+  ]
+}
+
+async function testWideThresholds (Old, Candidate) {
+  const cases = makeWideCases()
+  const directions = [
+    ['old->new', Old, Candidate],
+    ['new->old', Candidate, Old],
+    ['new->new', Candidate, Candidate],
+  ]
+  for (const testCase of cases) {
+    const base = `feature=wide case=${testCase.name}`
+    const options = { options: { copyBuffers: true } }
+    const expectedNormal = runPair(new Old(options), new Old(options), testCase.value)
+    const expectedFrame = await frameOutcome(Old, Old, testCase.value, `${base} direction=old->old surface=FrameStream`)
+    const expectedBlock = await blockOutcome(Old, Old, testCase.value)
+    const baseNamespace = nextNamespace('wide-dict')
+    let expectedDictionary
+    try {
+      expectedDictionary = dictionaryOutcome(Old, Old, baseNamespace, testCase.value)
+    } finally {
+      cleanupNamespace(baseNamespace)
+    }
+    for (const [direction, WriterLib, ReaderLib] of directions) {
+      const context = `${base} direction=${direction}`
+      checks++
+      const actualNormal = runPair(new WriterLib(options), new ReaderLib(options), testCase.value)
+      let issue = outcomeDiff(actualNormal, expectedNormal)
+      if (issue) fail(`${context} surface=normal`, issue)
+      checks++
+      const actualFrame = await frameOutcome(WriterLib, ReaderLib, testCase.value, `${context} surface=FrameStream`)
+      issue = outcomeDiff(actualFrame, expectedFrame)
+      if (issue) fail(`${context} surface=FrameStream`, issue)
+      checks++
+      const actualBlock = await blockOutcome(WriterLib, ReaderLib, testCase.value)
+      issue = outcomeDiff(actualBlock, expectedBlock)
+      if (issue) fail(`${context} surface=BlockFrameStream`, issue)
+      const namespace = nextNamespace('wide-dict')
+      let actualDictionary
+      try {
+        actualDictionary = dictionaryOutcome(WriterLib, ReaderLib, namespace, testCase.value)
+      } finally {
+        cleanupNamespace(namespace)
+      }
+      checks++
+      issue = outcomeDiff(actualDictionary, expectedDictionary)
+      if (issue) fail(`${context} surface=dictionary`, issue)
+    }
+  }
+}
+
+function testDamagedExtensionData () {
+  const cases = [
+    ['undefined-len0', [0xc7, 0x00, 0x00]],
+    ['undefined-len2', [0xd5, 0x00, 1, 2]],
+    ['date-len0', [0xc7, 0x00, 0xff]],
+    ['date-len1', [0xd4, 0xff, 0x05]],
+    ['date-len2', [0xd5, 0xff, 1, 2]],
+    ['date-len3', [0xc7, 3, 0xff, 1, 2, 3]],
+    ['date-len4', [0xd6, 0xff, 0, 0, 0, 0]],
+    ['date-len5', [0xc7, 5, 0xff, 1, 2, 3, 4, 5]],
+    ['date-len8', [0xd7, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]],
+    ['date-len12', [0xc8, 0, 12, 0xff, ...Array(12).fill(0)]],
+    ['date-len16', [0xd8, 0xff, ...Array(16).fill(7)]],
+    ['bigint-len0', [0xc7, 0x00, 0x42]],
+    ['bigint-len1', [0xd4, 0x42, 0x80]],
+    ['bigint-len8', [0xd7, 0x42, 0, 0, 0, 0, 0, 0, 0, 1]],
+    ['typed-len0', [0xc7, 0x00, 0x74]],
+    ['typed-len1', [0xd4, 0x74, 1]],
+    ['typed-u16', [0xc7, 3, 0x74, 4, 2, 3]],
+    ['set-non-array', [0xd4, 0x73, 0, 0x02]],
+    ['set-empty', [0xd4, 0x73, 0, 0x90]],
+    ['set-array2', [0xd4, 0x73, 0, 0x92, 5, 6]],
+    ['set-array16', [0xd5, 0x73, 0, 0, 0xdc, 0, 2, 5, 6]],
+    ['set-truncated', [0xd4, 0x73, 0, 0x92, 1]],
+    ['set-mismatch', [0xd4, 0x73, 0, 0xdc, 0, 2, 3]],
+    ['unknown-type', [0xd4, 0x99, 0]],
+    ['error-truncated', [0xd4, 0x65, 0]],
+    ['error-int-child', [0xd4, 0x65, 0, 5]],
+    ['regexp-truncated', [0xd4, 0x78, 0]],
+    ['regexp-int-child', [0xd4, 0x78, 0, 5]],
+  ]
+  const marker = [0xd4, 0x21, 0x00, 0x01]
+  const reader = new Candidate({ options: { copyBuffers: true } })
+  try {
+    for (const [name, ext] of cases) {
+      const fastFrame = makeFrame(ext)
+      const generalFrame = makeFrame([0x92, ...marker, ...ext])
+      const fast = syncOutcome(() => reader.deserialize(fastFrame))
+      const general = syncOutcome(() => reader.deserialize(generalFrame))
+      checks++
+      const context = `feature=extensionData case=${name}`
+      if (fast.stage !== general.stage) {
+        fail(context, `stage fast=${fast.stage} general=${general.stage}`)
+        continue
+      }
+      if (fast.stage === 'value') {
+        if (!Array.isArray(general.value) || general.value.length !== 2) {
+          fail(context, `general decoder result shape expected array[2], got ${valueText(general.value)}`)
+          continue
+        }
+        const issue = compareValues(fast.value, general.value[1])
+        if (issue) fail(context, issue)
+      } else {
+        const issue = compareErrors(fast.error, general.error)
+        if (issue) fail(context, issue)
+      }
+    }
+  } finally {
+    try { reader.destroy && reader.destroy() } catch {}
+  }
+}
+
+function msgpackU32 (n) {
+  return Buffer.from([n >>> 24, n >>> 16, n >>> 8, n])
+}
+
+function msgpackStr32 (bytes) {
+  return Buffer.concat([Buffer.from([0xdb]), msgpackU32(bytes.length), bytes])
+}
+
+function makeWideRawCases () {
+  const map32 = (keyAt, valueAt) => {
+    const parts = [0xde, 0, 32]
+    for (let i = 0; i < 32; i++) {
+      if (i === keyAt) parts.push(0xa1, 0xff)
+      else parts.push(i)
+      if (i === valueAt) parts.push(0xa1, 0xff)
+      else parts.push(i)
+    }
+    return Buffer.from(parts)
+  }
+  const stringFirst = (() => {
+    const parts = [0xde, 0x20, 0x00]
+    for (let i = 0; i < 8192; i++) {
+      if (i === 0) parts.push(0xa1, 0xff)
+      else parts.push(i & 63)
+      parts.push(i & 63)
+    }
+    return Buffer.from(parts)
+  })()
+  const longKey = Buffer.alloc(131065, 0x61)
+  const badLongKey = Buffer.alloc(131065, 0x61)
+  badLongKey[131064] = 0xff
+  const recordDef = (keyBytes) => Buffer.concat([
+    Buffer.from([0x92, 0xd4, 0x72, 0x40, 0x92]),
+    msgpackStr32(keyBytes),
+    Buffer.from([0xa1, 0x62]),
+  ])
+  return [
+    { name: 'wide-map-invalid-key', payload: map32(20, -1) },
+    { name: 'wide-map-invalid-value', payload: map32(-1, 20) },
+    { name: 'wide-map-invalid-string-first', payload: stringFirst },
+    { name: 'wide-map-truncated-key', payload: Buffer.from([0xde, 0, 32, 0, 1, 1, 2, 0xa5, 0x61]) },
+    { name: 'wide-map-truncated-value', payload: Buffer.from([0xde, 0, 32, 0, 1, 1, 2, 2, 3]) },
+    { name: 'wide-record-invalid-key', payload: Buffer.concat([recordDef(badLongKey), Buffer.from([1, 2, 0x40, 3, 4])]) },
+    {
+      name: 'wide-record-truncated-keys',
+      payload: Buffer.concat([
+        Buffer.from([0x92, 0xd4, 0x72, 0x40, 0x92, 0xdb]),
+        msgpackU32(131065),
+        Buffer.alloc(70000, 0x61),
+      ]),
+    },
+    { name: 'wide-record-truncated-value', payload: Buffer.concat([recordDef(longKey), Buffer.from([1])]) },
+  ]
+}
+
+async function testWideRawFrames (Old, Candidate) {
+  for (const testCase of makeWideRawCases()) {
+    const frame = makeFrame(testCase.payload)
+    const context = `feature=wideRaw case=${testCase.name}`
+    checks++
+    let issue = (() => {
+      const expected = syncOutcome(() => new Old({ options: { copyBuffers: true } }).deserialize(frame))
+      const actual = syncOutcome(() => new Candidate({ options: { copyBuffers: true } }).deserialize(frame))
+      return outcomeDiff(actual, expected)
+    })()
+    if (issue) fail(`${context} surface=normal`, issue)
+    checks++
+    const expectedFrame = await rawFrameOutcome(Old, frame)
+    const actualFrame = await rawFrameOutcome(Candidate, frame)
+    issue = outcomeDiff(actualFrame, expectedFrame)
+    if (issue) fail(`${context} surface=FrameStream`, issue)
+    checks++
+    const expectedBlock = await rawBlockOutcome(Old, testCase.payload)
+    const actualBlock = await rawBlockOutcome(Candidate, testCase.payload)
+    issue = outcomeDiff(actualBlock, expectedBlock)
+    if (issue) fail(`${context} surface=BlockFrameStream`, issue)
+    const oldNamespace = nextNamespace('wide-raw')
+    const newNamespace = nextNamespace('wide-raw')
+    try {
+      checks++
+      const expectedDictionary = syncOutcome(() => new Old({ namespace: oldNamespace }).deserializeWithDictionary(frame))
+      const actualDictionary = syncOutcome(() => new Candidate({ namespace: newNamespace }).deserializeWithDictionary(frame))
+      issue = outcomeDiff(actualDictionary, expectedDictionary)
+      if (issue) fail(`${context} surface=dictionary`, issue)
+    } finally {
+      cleanupNamespace(oldNamespace)
+      cleanupNamespace(newNamespace)
+    }
+  }
+}
+
 async function main () {
   process.exitCode = 1
   if (!process.env.JSERIAL_OLD) {
@@ -5272,6 +5746,7 @@ async function main () {
   runNested(Candidate)
   testDictionaryInProcess(Old, Candidate)
   testDictionaryAcrossProcesses(Old, Candidate)
+  testDictionaryLiveInstances(Old, Candidate)
   testJsonSerializerOptions(Old, Candidate)
   testCopyBuffersAlias(Old, Candidate)
   await testCopyBuffersExactMemory(Old, Candidate)
@@ -5286,6 +5761,9 @@ async function main () {
   await testBlockFrameStreamRejectedWrite(Old, Candidate)
   await testSendFailureRecovery(Old, Candidate)
   await testReviewCoreFixes(Old, Candidate)
+  await testWideThresholds(Old, Candidate)
+  testDamagedExtensionData()
+  await testWideRawFrames(Old, Candidate)
   testBigIntBoundaries(Old, Candidate)
   await testBigIntBoundaryBlockStreams(Old, Candidate)
   testBinaryReferences(Old, Candidate)

@@ -1169,6 +1169,45 @@ function cleanupAllSync () {
   }
 }
 
+function testDictionaryLiveReader (Candidate, oldClasses, createdNamespaces, nextNamespace) {
+  const values = [
+    { name: 'first', value: { a: 1 } },
+    { name: 'second', value: { b: 2 } },
+    { name: 'third', value: { c: 3, d: 'x' } },
+    { name: 'repeat-first', value: { a: 9 } },
+    { name: 'nested', value: { e: { f: 1 } } },
+    { name: 'repeat-second', value: { b: 7 } },
+    { name: 'mixed', value: { a: 10, c: 11, d: 'y', e: { f: 2 } } },
+  ]
+  for (const version of ['0.1.16', '0.1.17']) {
+    const Writer = oldClasses[version]
+    const namespace = nextNamespace('dict-live')
+    createdNamespaces.add(namespace)
+    const context = `feature=dictionary version=${version} direction=${version}->${CANDIDATE} writer=${version} reader=${CANDIDATE} surface=liveReader`
+    try {
+      const writer = new Writer({ namespace })
+      const reader = new Candidate({ namespace })
+      for (const entry of values) {
+        const caseContext = `${context} case=${entry.name}`
+        let frame
+        try {
+          frame = writer.serializeWithDictionary(entry.value)
+        } catch (err) {
+          fail(caseContext, err)
+        }
+        if (!(frame instanceof Uint8Array)) {
+          fail(caseContext, `serializeWithDictionary failed: ${frame && frame.message ? frame.message : String(frame)}`)
+        }
+        const got = reader.deserializeWithDictionary(frame)
+        assertValues(got, entry.value, caseContext)
+        count('dictionary', `${version}->live-${CANDIDATE}`, 1)
+      }
+    } finally {
+      cleanupNamespace(cleanupState.storageRoot, namespace, createdNamespaces)
+    }
+  }
+}
+
 // --- worker process mode ---------------------------------------------------
 
 function checkDictionaryFrames (serializer, frames, cases, prefix, failures) {
@@ -1258,6 +1297,7 @@ async function main () {
     await testBlockFrameStreams(Candidate, oldClasses)
     await testOneByteIntegerFrames(Candidate, oldClasses)
     await testDictionary(storageRoot, createdNamespaces, nextNamespace)
+    testDictionaryLiveReader(Candidate, oldClasses, createdNamespaces, nextNamespace)
   } finally {
     cleanupAllSync()
   }

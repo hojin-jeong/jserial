@@ -1465,8 +1465,9 @@ async function testBlockShapeRollback () {
       `rejected ${rejected}/2000 unexpected ${unexpected}`)
     await writer.write(5)
     await writer.flush()
-    const entries = core && core.shapeRoot && core.shapeRoot.m ? core.shapeRoot.m.size : -1
-    check('shape-rollback trie', entries >= 0 && entries <= 1, `shapeRoot.m.size=${entries}`)
+    const root = core && core.shapeRoot
+    const entries = root ? (root.m ? root.m.size : (root.n !== undefined ? 1 : 0)) : -1
+    check('shape-rollback trie', entries >= 0 && entries <= 1, `shapeRoot children=${entries}`)
     const { values } = await readBlockWire(chunks, 2, 'shape-rollback-read')
     check('shape-rollback values', values.length === 2 &&
       isDeepStrictEqual(values[0], { keep: 1 }) && values[1] === 5,
