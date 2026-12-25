@@ -808,20 +808,19 @@ fn resolve_record_fast(
             // shape keys survive restore with the old-key mapping, and the JS
             // slot cache is never poisoned with overlay keys.
             let wide_ok = bin_refs && !dict.reloaded;
-            let gen = dict.slot_gen(idx);
             if idx < 32 {
                 if !dict_dec.shared_override.is_empty() {
                     if let Some(&id) = dict_dec.shared_override.get(&idx) {
                         (id, 0)
                     } else if let Some(slot) = dict.shared.get_mut(idx) {
-                        resolve_dict_record(shapes, slot, idx, gen, wide_ok)?
+                        resolve_dict_record(shapes, slot, idx, wide_ok)?
                     } else if dict.reloaded {
                         return Ok(None);
                     } else {
                         return Err(E_NEED_SHARED);
                     }
                 } else if let Some(slot) = dict.shared.get_mut(idx) {
-                    resolve_dict_record(shapes, slot, idx, gen, wide_ok)?
+                    resolve_dict_record(shapes, slot, idx, wide_ok)?
                 } else if dict.reloaded {
                     return Ok(None);
                 } else {
@@ -859,7 +858,6 @@ fn resolve_dict_record(
     shapes: &mut ShapeCache,
     slot: &mut SlotKeys,
     idx: usize,
-    gen: u32,
     wide_ok: bool,
 ) -> R<(u32, usize)> {
     let count = crate::decode::slot_count(slot);
@@ -867,7 +865,7 @@ fn resolve_dict_record(
         return Err(E_TAPE);
     }
     if wide_ok && slot.enc.len() > MAX_KEY_BYTES {
-        return Ok((wide_slot_id(false, idx, gen), count));
+        return Ok((wide_slot_id(false, idx, 0), count));
     }
     if let Some(id) = slot.cached {
         if (id as usize) < shapes.shapes.len() && id < WIDE_SHAPE {
@@ -1103,7 +1101,7 @@ unsafe fn fast_loop<const LIMITED: bool>(
                             q += 2;
                             v
                         }
-                        _ => {
+                        0xc6 => {
                             if end - q < 4 {
                                 ok = false;
                                 break;
@@ -1111,6 +1109,10 @@ unsafe fn fast_loop<const LIMITED: bool>(
                             let v = be32(src, q) as usize;
                             q += 4;
                             v
+                        }
+                        _ => {
+                            ok = false;
+                            break;
                         }
                     };
                     if len > MAX_PAYLOAD || len > end - q {
@@ -1145,7 +1147,7 @@ unsafe fn fast_loop<const LIMITED: bool>(
     macro_rules! try_big_array {
         ($n:expr) => {{
             let n: usize = $n;
-            let mut ok = n > 0 && p < end && *src.add(p) == 0xd3;
+            let mut ok = bin_refs && n > 0 && p < end && *src.add(p) == 0xd3;
             if ok {
                 let mut q = p;
                 for _ in 0..n {
@@ -1455,7 +1457,7 @@ unsafe fn fast_loop<const LIMITED: bool>(
                         }
                     }
                     let mut raw = false;
-                    if shape_id < WIDE_SHAPE && count >= 16 {
+                    if bin_refs && shape_id < WIDE_SHAPE && count >= 16 {
                         if let Some(q) = scan_scalar_record(src, p, end, count as usize)? {
                             emit!(word(TYPED, SCALAR_REC));
                             emit!(shape_id);

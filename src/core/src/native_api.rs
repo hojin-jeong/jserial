@@ -1,7 +1,10 @@
 use crate::decode::DecodeMode;
 use crate::encode::EncodeMode;
 use crate::shape::MAX_SHAPES;
-use crate::tape::{word, Codec, F64, OBJ};
+use crate::tape::{
+    word, Codec, ARR, BIG_ARR, BIN_ARR, BIN_HOST, BIN_REF, EXT, F64, LONG_STR, MAP, OBJ,
+    SCALAR_REC, SET, STR_BYTES, TYPED, WIDE_MAP, WIDE_REC, WIDE_REC_SLOT, WIDE_SHAPE,
+};
 use crate::{Codec as NativeCodec, Error, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -170,6 +173,235 @@ fn lz4_frame(mp: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(comp.len() as u32).to_be_bytes());
     out.extend_from_slice(&comp);
     out
+}
+
+#[derive(Default)]
+struct JsTapeTokens {
+    typed: Vec<usize>,
+    wide_obj: bool,
+}
+
+fn js_tape_node(
+    words: &[u32],
+    shapes: &crate::shape::ShapeCache,
+    idx: &mut usize,
+    tokens: &mut JsTapeTokens,
+) {
+    if tokens.wide_obj {
+        return;
+    }
+    assert!(*idx < words.len(), "tape overrun");
+    let w = words[*idx];
+    *idx += 1;
+    match w & 15 {
+        TYPED => {
+            let code = (w >> 4) as usize;
+            if (0x200..=0x209).contains(&code) {
+                tokens.typed.push(code);
+            }
+            match code {
+                BIN_REF | BIG_ARR | SCALAR_REC | LONG_STR => *idx += 2,
+                STR_BYTES | BIN_HOST => *idx += 1,
+                BIN_ARR => {
+                    let n = words[*idx] as usize;
+                    *idx += 1 + 2 * n;
+                }
+                WIDE_MAP => {
+                    let n = words[*idx] as usize;
+                    *idx += 1;
+                    for _ in 0..2 * n {
+                        js_tape_node(words, shapes, idx, tokens);
+                    }
+                }
+                WIDE_REC | WIDE_REC_SLOT => {
+                    let n = words[*idx] as usize;
+                    *idx += 1;
+                    if code == WIDE_REC_SLOT {
+                        *idx += 1;
+                    }
+                    *idx += n;
+                    for _ in 0..n {
+                        js_tape_node(words, shapes, idx, tokens);
+                    }
+                }
+                _ => *idx += 1,
+            }
+        }
+        OBJ => {
+            let id = (w >> 4) as usize;
+            if id >= WIDE_SHAPE as usize {
+                tokens.wide_obj = true;
+                return;
+            }
+            let count = shapes
+                .shapes
+                .get(id)
+                .map(|shape| shape.keys.len())
+                .unwrap_or_else(|| panic!("unknown shape id {id} in tape"));
+            for _ in 0..count {
+                js_tape_node(words, shapes, idx, tokens);
+            }
+        }
+        ARR | SET => {
+            let n = (w >> 4) as usize;
+            for _ in 0..n {
+                js_tape_node(words, shapes, idx, tokens);
+            }
+        }
+        MAP => {
+            let n = (w >> 4) as usize;
+            for _ in 0..2 * n {
+                js_tape_node(words, shapes, idx, tokens);
+            }
+        }
+        EXT => js_tape_node(words, shapes, idx, tokens),
+        _ => {}
+    }
+}
+
+#[test]
+fn js_only_tape_tokens_are_gated_when_bin_refs_is_disabled() {
+    let record_def = |keys: &[Vec<u8>], values: &[u8]| -> Vec<u8> {
+        let mut out = vec![0xd4, 0x72, 0x40];
+        if keys.len() <= 15 {
+            out.push(0x90 | keys.len() as u8);
+        } else {
+            out.push(0xdc);
+            out.extend_from_slice(&(keys.len() as u16).to_be_bytes());
+        }
+        for key in keys {
+            if key.len() <= 31 {
+                out.push(0xa0 | key.len() as u8);
+            } else if key.len() <= 255 {
+                out.push(0xd9);
+                out.push(key.len() as u8);
+            } else {
+                out.push(0xdb);
+                out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+            }
+            out.extend_from_slice(key);
+        }
+        out.extend_from_slice(values);
+        out
+    };
+
+    let mut triggers: Vec<(&str, Vec<u8>)> = vec![
+        ("bin_ref", vec![0xc4, 0x01, 0x61]),
+        ("bin_arr", vec![0x92, 0xc4, 0x01, 0x61, 0xc4, 0x01, 0x62]),
+        (
+            "big_arr",
+            vec![
+                0x92, 0xd3, 0, 0, 0, 0, 0, 0, 0, 1, 0xd3, 0, 0, 0, 0, 0, 0, 0, 2,
+            ],
+        ),
+        ("long_str", {
+            let mut m = vec![0xda, 0x01, 0x00];
+            m.extend_from_slice(&[b'a'; 256]);
+            m
+        }),
+        ("wide_map", {
+            let mut m = vec![0xde, 0x00, 0x20];
+            for i in 0..32u8 {
+                m.push(i);
+                m.push(i + 32);
+            }
+            m
+        }),
+        (
+            "wide_rec",
+            record_def(&[b"a".to_vec(), b"b".to_vec()], &[1, 2]),
+        ),
+        ("wide_ref", {
+            let keys = vec![vec![b'a'; 70000], vec![b'b'; 70000]];
+            let mut m = vec![0x92];
+            m.extend_from_slice(&record_def(&keys, &[1, 2]));
+            m.extend_from_slice(&[0x40, 3, 4]);
+            m
+        }),
+        ("scalar_rec", {
+            let keys: Vec<Vec<u8>> = (0..16).map(|i| format!("k{i}").into_bytes()).collect();
+            let values0: Vec<u8> = (0..16).collect();
+            let values1: Vec<u8> = (16..32).collect();
+            let mut m = vec![0x92];
+            m.extend_from_slice(&record_def(&keys, &values0));
+            m.push(0x40);
+            m.extend_from_slice(&values1);
+            m
+        }),
+    ];
+    triggers.sort_by_key(|(name, _)| *name);
+
+    for mode in [DecodeMode::Normal, DecodeMode::Sequential, DecodeMode::Dict] {
+        let mode_name = match mode {
+            DecodeMode::Normal => "Normal",
+            DecodeMode::Sequential => "Sequential",
+            DecodeMode::Dict => "Dict",
+        };
+        for (name, mp) in &triggers {
+            let frame = lz4_frame(mp);
+            let mut on = Codec::default();
+            if matches!(mode, DecodeMode::Sequential) && *name == "scalar_rec" {
+                on.bin_refs = false;
+                on.decode_frame(&frame, mode)
+                    .unwrap_or_else(|e| panic!("{name} mode={mode_name} preload: {e:?}"));
+            }
+            on.bin_refs = true;
+            on.decode_frame(&frame, mode)
+                .unwrap_or_else(|e| panic!("{name} mode={mode_name} bin_refs=true: {e:?}"));
+            let mut on_tokens = JsTapeTokens::default();
+            let mut idx = 0;
+            js_tape_node(&on.w, &on.shapes, &mut idx, &mut on_tokens);
+            let expected: Vec<usize> = match (*name, matches!(mode, DecodeMode::Sequential)) {
+                ("bin_ref", _) => vec![BIN_REF],
+                ("bin_arr", _) => vec![BIN_ARR],
+                ("big_arr", _) => vec![BIG_ARR],
+                ("long_str", _) => vec![LONG_STR],
+                ("wide_map", true) => vec![],
+                ("wide_map", false) => vec![WIDE_MAP],
+                ("wide_rec", true) => vec![WIDE_REC_SLOT],
+                ("wide_rec", false) => vec![WIDE_REC],
+                ("wide_ref", true) => vec![WIDE_REC_SLOT],
+                ("wide_ref", false) => vec![WIDE_REC],
+                ("scalar_rec", true) => vec![SCALAR_REC],
+                ("scalar_rec", false) => vec![WIDE_REC, SCALAR_REC],
+                _ => panic!("unknown trigger {name}"),
+            };
+            for code in expected {
+                assert!(
+                    on_tokens.typed.contains(&code),
+                    "{name} mode={mode_name} bin_refs=true missing typed {code:#x}; got {:x?}",
+                    on_tokens.typed
+                );
+            }
+            assert_eq!(
+                on_tokens.wide_obj,
+                *name == "wide_ref",
+                "{name} mode={mode_name} bin_refs=true wide_obj"
+            );
+
+            let mut off = Codec::default();
+            assert!(!off.bin_refs);
+            off.decode_frame(&frame, mode)
+                .unwrap_or_else(|e| panic!("{name} mode={mode_name} bin_refs=false: {e:?}"));
+            let mut off_tokens = JsTapeTokens::default();
+            let mut idx = 0;
+            js_tape_node(&off.w, &off.shapes, &mut idx, &mut off_tokens);
+            assert_eq!(idx, off.w.len(), "{name} mode={mode_name} tape parse");
+            assert!(
+                off_tokens.typed.is_empty() && !off_tokens.wide_obj,
+                "{name} mode={mode_name} bin_refs=false emitted JS-only tape: typed={:x?} wide={}",
+                off_tokens.typed,
+                off_tokens.wide_obj
+            );
+            for writer_only in [STR_BYTES, BIN_HOST] {
+                assert!(
+                    !on_tokens.typed.contains(&writer_only)
+                        && !off_tokens.typed.contains(&writer_only),
+                    "{name} mode={mode_name} decode emitted writer-only token {writer_only:#x}"
+                );
+            }
+        }
+    }
 }
 
 fn sweep_decode_failure(name: &str, frame: &[u8], clean_frame: &[u8], clean_value: &Value) {

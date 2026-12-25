@@ -1370,7 +1370,6 @@ fn decode_frame_inner(
         codec.clear_shapes();
     }
     if mode == DecodeMode::Dict {
-        codec.dict.sync_gens()?;
         let mut mask = codec.dict_dec.own_mask;
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;

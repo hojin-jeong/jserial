@@ -234,7 +234,6 @@ impl InnerCodec {
         for (idx, slot) in slots.iter().enumerate() {
             by_enc.insert(copy(slot.enc.as_slice())?, idx);
         }
-        self.dict.reset_gens(n)?;
         self.dict.previous = std::mem::replace(&mut self.dict.shared, slots);
         self.dict.by_enc = by_enc;
         self.dict_changed = false;

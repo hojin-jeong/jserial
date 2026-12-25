@@ -324,48 +324,9 @@ pub struct DictState {
     /// still unknown are plain integers. Otherwise they ask for a reload: another
     /// instance may have added structures.
     pub reloaded: bool,
-    /// Parallel to `shared`: generation of each slot's keys, changed on load
-    /// and when a writer appends a shared structure.
-    gens: Vec<u32>,
-    next_gen: u32,
 }
 
 impl DictState {
-    /// Give every shared slot a generation, assigning fresh ones to slots the
-    /// writer appended since the last decode. Keeps `gens` aligned with `shared`.
-    pub fn sync_gens(&mut self) -> R<()> {
-        if self.gens.len() > self.shared.len() {
-            self.gens.truncate(self.shared.len());
-        }
-        let add = self.shared.len() - self.gens.len();
-        if add > 0 {
-            reserve(&mut self.gens, add)?;
-            for _ in 0..add {
-                self.next_gen = self.next_gen.wrapping_add(1);
-                self.gens.push(self.next_gen);
-            }
-        }
-        Ok(())
-    }
-
-    /// Reset generations for a newly loaded table. All slots share the new
-    /// table generation; stale host caches have a different slot generation.
-    pub fn reset_gens(&mut self, n: usize) -> R<()> {
-        reserve(&mut self.gens, n)?;
-        self.next_gen = self.next_gen.wrapping_add(1);
-        let gen = self.next_gen;
-        self.gens.clear();
-        for _ in 0..n {
-            self.gens.push(gen);
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub fn slot_gen(&self, idx: usize) -> u32 {
-        self.gens.get(idx).copied().unwrap_or(0)
-    }
-
     /// Decode one frame with `shared` as loaded from the host, except that ids
     /// known before the load keep their old keys. msgpackr does the same, which
     /// matters when writers overwrote each other's structures.
