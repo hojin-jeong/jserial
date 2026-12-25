@@ -450,6 +450,12 @@ impl<'a> Enc<'a> {
                     let end = self.bi.checked_add(n).ok_or(E_TAPE)?;
                     let raw = self.b.get(self.bi..end).ok_or(E_TAPE)?;
                     self.bi = end;
+                    if n == 8 {
+                        // Already the big-endian i64 payload.
+                        self.mp.push(0xd3);
+                        self.mp.extend_from_slice(raw);
+                        continue;
+                    }
                     let canon = bigint::canonical(raw);
                     if let Some(v) = bigint::to_i64(canon) {
                         self.mp.push(0xd3);
@@ -512,7 +518,6 @@ impl<'a> Enc<'a> {
                         let seq_direct = self.mode == EncodeMode::Sequential
                             && self.shapes.shapes.len() >= crate::shape::MAX_SHAPES;
                         if self.mode == EncodeMode::Normal || seq_direct {
-                            let start = self.mp.len();
                             let slot = if seq_direct {
                                 let s = self.seq_enc.next & 31;
                                 self.seq_enc.next = (s + 1) & 31;
@@ -534,14 +539,12 @@ impl<'a> Enc<'a> {
                                 self.si = end;
                             }
                             if seq_direct {
-                                let enc = &self.mp[start + 3..];
-                                install_slot(
-                                    &mut self.seq_enc.slots,
-                                    &mut self.seq_enc.by_enc,
-                                    slot,
-                                    enc,
-                                    u32::MAX,
-                                )?;
+                                // The slot now holds a definition nobody looks up.
+                                if let Some(old) = self.seq_enc.slots[slot].take() {
+                                    if self.seq_enc.by_enc.get(&old.enc) == Some(&slot) {
+                                        self.seq_enc.by_enc.remove(&old.enc);
+                                    }
+                                }
                                 self.shapes.over = true;
                             }
                             pending = pending.checked_add(key_count).ok_or(E_TAPE)?;

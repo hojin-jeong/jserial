@@ -6129,6 +6129,90 @@ function testDictionarySameInstance (Old, Candidate) {
   compareDictionaryScenarios('feature=dictionarySameInstance', expected, actual)
 }
 
+function testDictionaryFailedWriteFreshReaders (Old, Candidate) {
+  const context = 'feature=dictionaryFailedWrite'
+  const namespace = nextNamespace('dict-failed-write')
+  const created = []
+  const savedCreate = Core.createInstance
+  const savedRelease = Core.releaseInstance
+  let failCompress = false
+  try {
+    Core.createInstance = function (...args) {
+      const core = savedCreate.apply(this, args)
+      const original = core.exp
+      const wrapped = {}
+      for (const key of Object.keys(original)) {
+        if (key === 'js_encode_finish') {
+          wrapped[key] = function (...callArgs) {
+            if (failCompress) {
+              failCompress = false
+              return 12
+            }
+            return original[key](...callArgs)
+          }
+        } else {
+          wrapped[key] = original[key]
+        }
+      }
+      core.exp = wrapped
+      return core
+    }
+    const make = (Lib) => {
+      const instance = new Lib({ namespace, options: { copyBuffers: true } })
+      created.push(instance)
+      return instance
+    }
+    const writer = make(Candidate)
+    const seed = writer.serializeWithDictionary({ id: 1, name: 'x' })
+    checks++
+    if (seed instanceof Error) {
+      fail(`${context} seed`, seed.message)
+      return
+    }
+    failCompress = true
+    let failed
+    try {
+      failed = writer.serializeWithDictionary({ title: 't', blob: Buffer.alloc(5000) })
+    } catch (err) {
+      failed = err
+    }
+    checks++
+    if (!(failed instanceof Error)) {
+      fail(`${context} failed-write`, `expected an Error, got ${valueText(failed)}`)
+      return
+    }
+    const next = writer.serializeWithDictionary({ title: 'small', blob: 7 })
+    checks++
+    if (next instanceof Error) {
+      fail(`${context} small-write`, next.message)
+      return
+    }
+    const frame = Buffer.from(next)
+    for (const [label, Lib] of [['new', Candidate], ['old', Old]]) {
+      const reader = make(Lib)
+      checks++
+      try {
+        const got = reader.deserializeWithDictionary(frame)
+        if (got instanceof Error) {
+          fail(`${context} fresh-${label}`, got.message)
+          continue
+        }
+        const issue = compareValues(got, { title: 'small', blob: 7 })
+        if (issue) fail(`${context} fresh-${label}`, issue)
+      } catch (err) {
+        fail(`${context} fresh-${label}`, `${err.name}: ${err.message}`)
+      }
+    }
+  } finally {
+    Core.createInstance = savedCreate
+    if (savedRelease !== undefined) Core.releaseInstance = savedRelease
+    for (const instance of created) {
+      try { if (typeof instance.destroy === 'function') instance.destroy() } catch {}
+    }
+    cleanupNamespace(namespace)
+  }
+}
+
 function testDictionaryFullStructures (Old, Candidate) {
   const mk = (i) => {
     const o = {}
@@ -7012,6 +7096,49 @@ function makeWideCases () {
         'outer-tail',
       ],
     },
+    {
+      name: 'surrogate-keys-and-strings',
+      value: [
+        ...Array.from({ length: 16 }, () => 'p'.repeat(255)),
+        { joinKeyOne: 1, joinKeyTwo: 'v', '': 2 },
+        '\ud800', '\udc00',
+        {
+          ['\ud800start']: '\ud800',
+          ['end\udc00']: '\udc00',
+          ['\ud800']: 1,
+          ['\udc00']: 2,
+          ['😀']: 3,
+          '': 4,
+        },
+        'a'.repeat(255) + '\ud800', '\udc00' + 'b'.repeat(255),
+        'c'.repeat(256) + '\ud800', '\udc00' + 'd'.repeat(256),
+        'e'.repeat(257) + '\ud800', '\udc00' + 'f'.repeat(257),
+        { ['q'.repeat(255)]: '\ud800', ['r'.repeat(256)]: '\udc00', ['s'.repeat(257)]: '\ud800\udc00' },
+        '\ud800', { safeBetween: 1, '': 2 }, '\udc00',
+        '\ud800', { ['\udc00lowKey']: 1, ['high\ud800key']: 2 }, '\udc00',
+        { ['\ud800']: '\udc00' }, { ['\udc00']: '\ud800' },
+        ...Array.from({ length: 16 }, () => 'q'.repeat(255)),
+        { joinAfterShort: 1 },
+        ...Array.from({ length: 17 }, () => 'r'.repeat(255)),
+        { afterJoinLimit: 1 },
+        '\ud800', 'x'.repeat(254) + '\udc00', 'y'.repeat(255) + '\udc00', 'z'.repeat(256) + '\udc00',
+      ],
+    },
+    {
+      name: 'record-recurring-key-sets',
+      value: (() => {
+        const kinds = 260
+        const values = []
+        for (let i = 0; i < kinds; i++) values.push({ ['a' + i]: i, ['b' + i]: i % 7 })
+        for (let i = 0; i < kinds; i++) {
+          for (let r = 0; r < 4; r++) values.push({ ['a' + i]: i + r, ['b' + i]: r })
+        }
+        for (let i = 0; i < kinds; i++) {
+          for (let r = 0; r < 10; r++) values.push({ ['a' + i]: 100 + r, ['b' + i]: r })
+        }
+        return values
+      })(),
+    },
   ]
 }
 
@@ -7425,6 +7552,235 @@ function makeWideRawCases () {
   ]
 }
 
+function mpArrayHeader (n) {
+  if (n < 16) return Buffer.from([0x90 | n])
+  if (n < 0x10000) return Buffer.from([0xdc, n >>> 8, n & 0xff])
+  return Buffer.from([0xdd, n >>> 24, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff])
+}
+
+function mpString (text) {
+  const bytes = Buffer.from(text, 'utf8')
+  if (bytes.length < 32) return Buffer.concat([Buffer.from([0xa0 | bytes.length]), bytes])
+  if (bytes.length < 0x100) return Buffer.concat([Buffer.from([0xd9, bytes.length]), bytes])
+  if (bytes.length < 0x10000) return Buffer.concat([Buffer.from([0xda, bytes.length >>> 8, bytes.length & 0xff]), bytes])
+  return Buffer.concat([Buffer.from([0xdb]), msgpackU32(bytes.length), bytes])
+}
+
+function mpRecordDefinition (keys, values) {
+  return Buffer.concat([
+    Buffer.from([0xd4, 0x72, 0x40]),
+    mpArrayHeader(keys.length),
+    ...keys.map(mpString),
+    ...values,
+  ])
+}
+
+function rawRepeatedValues (keyCount, salt) {
+  const out = Buffer.alloc(keyCount + 1)
+  out[0] = 0xa1
+  out[1] = 0x76
+  for (let j = 1; j < keyCount; j++) {
+    out[1 + j] = j === keyCount - 1 ? (salt % 31) + 1 : ((j - 1) % 31) + 1
+  }
+  return out
+}
+
+function rawRepeatedPayload (keys, refs) {
+  const values = new Array(31)
+  const valuesFor = (salt) => {
+    const s = salt % 31
+    if (values[s] === undefined) values[s] = rawRepeatedValues(keys.length, s)
+    return values[s]
+  }
+  const parts = [
+    Buffer.concat([
+      mpArrayHeader(refs + 1),
+      Buffer.from([0xd4, 0x72, 0x40]),
+      mpArrayHeader(keys.length),
+      ...keys.map(mpString),
+    ]),
+    valuesFor(0),
+  ]
+  const refToken = Buffer.from([0x40])
+  for (let i = 0; i < refs; i++) parts.push(refToken, valuesFor(i + 1))
+  return Buffer.concat(parts)
+}
+
+function checkRawRepeatedRecords (actual, keys, refs, context) {
+  checks++
+  if (!Array.isArray(actual) || actual.length !== refs + 1) {
+    fail(context, `expected array of ${refs + 1}, got ${Array.isArray(actual) ? actual.length : valueText(actual)}`)
+    return
+  }
+  const sanitized = keys.map((key) => key === '__proto__' ? '__proto_' : key)
+  const count = keys.length
+  for (let i = 0; i < actual.length; i++) {
+    const obj = actual[i]
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      fail(`${context} item=${i}`, `expected object, got ${valueText(obj)}`)
+      return
+    }
+    if (Object.getPrototypeOf(obj) !== Object.prototype) {
+      fail(`${context} item=${i}`, 'unexpected prototype')
+      return
+    }
+    const own = Object.keys(obj)
+    if (own.length !== count) {
+      fail(`${context} item=${i}`, `expected ${count} keys, got ${own.length}`)
+      return
+    }
+    for (let j = 0; j < count; j++) {
+      if (own[j] !== sanitized[j]) {
+        fail(`${context} item=${i} key=${j}`, `expected key length ${sanitized[j].length}, got length ${own[j].length}`)
+        return
+      }
+      const expected = j === 0 ? 'v' : j === count - 1 ? (i % 31) + 1 : ((j - 1) % 31) + 1
+      if (obj[sanitized[j]] !== expected) {
+        fail(`${context} item=${i} key=${j}`, `expected value ${expected}, got ${valueText(obj[sanitized[j]])}`)
+        return
+      }
+    }
+  }
+}
+
+function checkHugeRecord (actual, keys, values, context) {
+  checks++
+  if (!actual || typeof actual !== 'object' || Array.isArray(actual)) {
+    fail(context, `expected object, got ${valueText(actual)}`)
+    return
+  }
+  const own = Object.keys(actual)
+  if (own.length !== keys.length) {
+    fail(context, `expected ${keys.length} keys, got ${own.length}`)
+    return
+  }
+  for (let i = 0; i < keys.length; i++) {
+    if (own[i] !== keys[i]) {
+      fail(context, `key ${i} length expected ${keys[i].length}, got ${own[i].length}`)
+      return
+    }
+    if (actual[keys[i]] !== values[i]) {
+      fail(context, `key ${i} expected ${valueText(values[i])}, got ${valueText(actual[keys[i]])}`)
+      return
+    }
+  }
+}
+
+async function testConstructorTiers (Old, Candidate) {
+  const keys17 = ['__proto__', ...Array.from({ length: 16 }, (_, i) => 'k' + i)]
+  const keys257 = ['__proto__', ...Array.from({ length: 256 }, (_, i) => 'k' + i)]
+  const keyA = 'a'.repeat(70000)
+  const keyB = 'b'.repeat(70000)
+  const wideKeys = ['__proto__', keyA, keyB]
+  const wideKeys17 = ['__proto__', 'g'.repeat(140000), ...Array.from({ length: 15 }, (_, i) => 'w' + i)]
+  const wideKeys257 = ['__proto__', ...Array.from({ length: 255 }, (_, i) => 'k' + i), 'L'.repeat(131073)]
+  const decodeFrame = (Lib, frame) => {
+    const serializer = new Lib({ options: { copyBuffers: true } })
+    try {
+      return syncOutcome(() => serializer.deserialize(frame))
+    } finally {
+      try { serializer.destroy() } catch {}
+    }
+  }
+  for (const testCase of [
+    { name: 'shape-below16', keys: keys17, refs: 10 },
+    { name: 'shape-between', keys: keys17, refs: 100 },
+    { name: 'shape-above', keys: keys17, refs: 8300 },
+    { name: 'shape-keys257-below16', keys: keys257, refs: 10 },
+    { name: 'shape-keys257-between', keys: keys257, refs: 100 },
+    { name: 'wide-below16', keys: wideKeys, refs: 9 },
+    { name: 'wide-between', keys: wideKeys, refs: 99 },
+    { name: 'wide-above', keys: wideKeys, refs: 8300 },
+    { name: 'wide-keys17', keys: wideKeys17, refs: 100 },
+    { name: 'wide-keys257', keys: wideKeys257, refs: 20 },
+  ]) {
+    const frame = makeFrame(rawRepeatedPayload(testCase.keys, testCase.refs))
+    for (const [label, Lib] of [['old', Old], ['new', Candidate]]) {
+      const context = `feature=constructorTier case=${testCase.name} surface=normal version=${label}`
+      const outcome = decodeFrame(Lib, frame)
+      checks++
+      if (outcome.stage !== 'value') {
+        fail(context, `${outcome.error && outcome.error.name}: ${outcome.error && outcome.error.message}`)
+      } else {
+        checkRawRepeatedRecords(outcome.value, testCase.keys, testCase.refs, context)
+      }
+    }
+  }
+  for (const testCase of [
+    { name: 'slot-below16', keys: wideKeys, refs: 9 },
+    { name: 'slot-between', keys: wideKeys, refs: 99 },
+    { name: 'slot-above', keys: wideKeys, refs: 8300 },
+    { name: 'slot-keys17', keys: wideKeys17, refs: 100 },
+    { name: 'slot-keys257', keys: wideKeys257, refs: 20 },
+  ]) {
+    const payload = rawRepeatedPayload(testCase.keys, testCase.refs)
+    for (const [label, Lib] of [['old', Old], ['new', Candidate]]) {
+      const context = `feature=constructorTier case=${testCase.name} surface=slots version=${label}`
+      const outcome = await rawBlockOutcome(Lib, payload)
+      checks++
+      if (outcome.stage !== 'value' || !Array.isArray(outcome.value) || outcome.value[1] !== 0) {
+        fail(context, outcome.stage === 'value'
+          ? `unexpected block outcome ${outcome.value && outcome.value[1]}`
+          : `${outcome.error && outcome.error.name}: ${outcome.error && outcome.error.message}`)
+      } else {
+        checkRawRepeatedRecords(outcome.value[0], testCase.keys, testCase.refs, context)
+      }
+    }
+  }
+
+  const keyC = 'c'.repeat(70000)
+  const keyD = 'd'.repeat(70000)
+  const nestedCD = mpRecordDefinition([keyC, keyD], [Buffer.from([5, 6])])
+  const outerAB = mpRecordDefinition([keyA, keyB], [nestedCD, Buffer.from([20])])
+  const nestedAB = mpRecordDefinition([keyA, keyB], [Buffer.from([12, 13])])
+  const outerCD = mpRecordDefinition([keyC, keyD], [nestedAB, Buffer.from([30])])
+  const parts = [mpArrayHeader(24), mpRecordDefinition([keyA, keyB], [Buffer.from([1, 2])])]
+  for (let i = 0; i < 17; i++) parts.push(Buffer.from([0x40, 3 + (i & 3), 7]))
+  parts.push(outerAB, Buffer.from([0x40, 7, 9]), Buffer.from([0x40, 10, 11]))
+  parts.push(outerCD, Buffer.from([0x40, 14, 15]), Buffer.from([0x40, 16, 17]))
+  const redefinitionPayload = Buffer.concat(parts)
+  for (const [label, Lib] of [['old', Old], ['new', Candidate]]) {
+    const context = `feature=constructorTier case=slot-nested-redefinition version=${label}`
+    const outcome = await rawBlockOutcome(Lib, redefinitionPayload)
+    checks++
+    if (outcome.stage !== 'value' || !Array.isArray(outcome.value) || outcome.value[1] !== 0) {
+      fail(context, outcome.stage === 'value'
+        ? `unexpected block outcome ${outcome.value && outcome.value[1]}`
+        : `${outcome.error && outcome.error.name}: ${outcome.error && outcome.error.message}`)
+      continue
+    }
+    const actual = outcome.value[0]
+    if (!Array.isArray(actual) || actual.length !== 24) {
+      fail(context, `expected array of 24, got ${Array.isArray(actual) ? actual.length : valueText(actual)}`)
+      continue
+    }
+    checkHugeRecord(actual[0], [keyA, keyB], [1, 2], `${context} item=0`)
+    for (let i = 0; i < 17; i++) {
+      checkHugeRecord(actual[1 + i], [keyA, keyB], [3 + (i & 3), 7], `${context} item=${1 + i}`)
+    }
+    const outerOne = actual[18]
+    checks++
+    if (!outerOne || !outerOne[keyA] || !outerOne[keyB]) {
+      fail(`${context} item=18`, 'missing outer values')
+    } else {
+      checkHugeRecord(outerOne[keyA], [keyC, keyD], [5, 6], `${context} item=18 nested`)
+      checkHugeRecord(outerOne, [keyA, keyB], [outerOne[keyA], 20], `${context} item=18`)
+    }
+    checkHugeRecord(actual[19], [keyC, keyD], [7, 9], `${context} item=19`)
+    checkHugeRecord(actual[20], [keyC, keyD], [10, 11], `${context} item=20`)
+    const outerTwo = actual[21]
+    checks++
+    if (!outerTwo || !outerTwo[keyC] || !outerTwo[keyD]) {
+      fail(`${context} item=21`, 'missing outer values')
+    } else {
+      checkHugeRecord(outerTwo[keyC], [keyA, keyB], [12, 13], `${context} item=21 nested`)
+      checkHugeRecord(outerTwo, [keyC, keyD], [outerTwo[keyC], 30], `${context} item=21`)
+    }
+    checkHugeRecord(actual[22], [keyA, keyB], [14, 15], `${context} item=22`)
+    checkHugeRecord(actual[23], [keyA, keyB], [16, 17], `${context} item=23`)
+  }
+}
+
 async function testWideRawFrames (Old, Candidate) {
   for (const testCase of makeWideRawCases()) {
     const frame = makeFrame(testCase.payload)
@@ -7508,6 +7864,7 @@ async function main () {
   await testWideFirstSeenRecovery(Old, Candidate)
   testWideDictionaryReload(Old, Candidate)
   testDictionarySameInstance(Old, Candidate)
+  testDictionaryFailedWriteFreshReaders(Old, Candidate)
   testDictionaryFullStructures(Old, Candidate)
   await testCoreSlotNamespaces()
   await testWideSequentialReload(Old, Candidate)
@@ -7516,6 +7873,7 @@ async function main () {
   await testHostBinaryWriteSources(Candidate, Old)
   await testHostBinaryDeferredCopies(Old, Candidate)
   testDamagedExtensionData()
+  await testConstructorTiers(Old, Candidate)
   await testWideRawFrames(Old, Candidate)
   testBigIntBoundaries(Old, Candidate)
   await testBigIntBoundaryBlockStreams(Old, Candidate)

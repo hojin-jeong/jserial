@@ -31,7 +31,7 @@ use crate::bigint;
 use crate::date;
 use crate::decode::{resolve_slot, DecodeMode};
 use crate::error::*;
-use crate::shape::{ShapeCache, MAX_KEY_BYTES, MAX_SHAPES};
+use crate::shape::{ShapeCache, MAX_KEY_BYTES};
 use crate::tape::*;
 use crate::util::{copy, hdr, put_str, reserve};
 use std::mem::MaybeUninit;
@@ -643,9 +643,7 @@ fn promote_wide(
         wide_shapes[ord] = id;
         return Ok(Some(id));
     }
-    if shapes.shapes.len() >= MAX_SHAPES
-        || shapes.key_bytes.saturating_add(raw.len()) > MAX_KEY_BYTES
-    {
+    if !shapes.has_room(raw.len()) {
         wide_shapes[ord] = WIDE_PROMOTE_OFF;
         return Ok(None);
     }
@@ -664,9 +662,7 @@ fn promote_seq_slot(shapes: &mut ShapeCache, slot: &mut SlotKeys) -> R<Option<u3
         slot.cached = Some(id);
         return Ok(Some(id));
     }
-    if shapes.shapes.len() >= MAX_SHAPES
-        || shapes.key_bytes.saturating_add(slot.enc.len()) > MAX_KEY_BYTES
-    {
+    if !shapes.has_room(slot.enc.len()) {
         return Ok(None);
     }
     crate::decode::slot_materialize(slot)?;
@@ -1714,8 +1710,7 @@ unsafe fn fast_loop<const LIMITED: bool>(
                         let promote = !known
                             && bin_refs
                             && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
-                            && shapes.shapes.len() < MAX_SHAPES
-                            && shapes.key_bytes.saturating_add(raw.len()) <= MAX_KEY_BYTES
+                            && shapes.has_room(raw.len())
                             && shapes.seen_wide_record(raw);
                         let mut handled = false;
                         if known || promote {

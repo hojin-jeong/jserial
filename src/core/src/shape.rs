@@ -7,6 +7,9 @@ use std::collections::HashMap;
 /// Drop all shapes once either limit is exceeded between top-level calls.
 pub const MAX_SHAPES: usize = 256;
 pub const MAX_KEY_BYTES: usize = 131_072;
+/// Uncached record definitions a full cache may refuse before it is dropped, so
+/// it follows the data without being rebuilt for every call.
+const MAX_REFUSED: u32 = 4096;
 
 #[derive(Default)]
 pub struct Shape {
@@ -29,6 +32,7 @@ pub struct ShapeCache {
     pub max_json_keys: usize,
     pub epoch: u32,
     pub over: bool,
+    refused: u32,
     /// Last shape id seen per `quick_hash`, to skip the hash map for repeated keys.
     recent: [u32; RECENT],
     /// Hashes of recently seen inline wide record definitions, so a key set
@@ -67,6 +71,7 @@ impl Default for ShapeCache {
             max_json_keys: 0,
             epoch: 0,
             over: false,
+            refused: 0,
             recent: [u32::MAX; RECENT],
             wide_recent: [0; WIDE_RECENT],
             wide_next: 0,
@@ -169,8 +174,18 @@ impl ShapeCache {
         self.shapes.len() > MAX_SHAPES || self.key_bytes > MAX_KEY_BYTES
     }
 
+    /// Whether a definition of `len` bytes still fits; counts refusals.
+    #[inline]
+    pub fn has_room(&mut self, len: usize) -> bool {
+        if self.shapes.len() < MAX_SHAPES && self.key_bytes.saturating_add(len) <= MAX_KEY_BYTES {
+            return true;
+        }
+        self.refused = self.refused.saturating_add(1);
+        false
+    }
+
     pub fn mark_over(&mut self) {
-        if self.is_over() {
+        if self.is_over() || self.refused >= MAX_REFUSED {
             self.over = true;
         }
     }
@@ -182,8 +197,72 @@ impl ShapeCache {
         self.max_json_keys = 0;
         self.epoch = 0;
         self.over = false;
+        self.refused = 0;
         self.recent = [u32::MAX; RECENT];
         self.wide_next = 0;
         self.wide_len = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_cache() -> ShapeCache {
+        let mut cache = ShapeCache::default();
+        for i in 0..MAX_SHAPES {
+            let id = cache.intern_keys(vec![format!("k{i}")]).unwrap();
+            assert_eq!(id as usize, i);
+        }
+        cache
+    }
+
+    #[test]
+    fn refused_definitions_drop_between_calls_and_refill() {
+        let mut cache = full_cache();
+        assert!(!cache.is_over());
+        for _ in 0..MAX_REFUSED - 1 {
+            assert!(!cache.has_room(16));
+        }
+        assert_eq!(cache.shapes.len(), MAX_SHAPES);
+        assert!(!cache.over);
+        cache.mark_over();
+        assert!(
+            !cache.over,
+            "refusals below the limit must not drop the cache"
+        );
+
+        assert!(!cache.has_room(16));
+        assert!(
+            !cache.over,
+            "has_room must not latch over in the middle of a call"
+        );
+        cache.mark_over();
+        assert!(
+            cache.over,
+            "the refused definition must drop the cache between calls"
+        );
+
+        cache.clear();
+        assert!(!cache.over);
+        assert!(cache.has_room(16));
+        let id = cache.intern_keys(vec!["k0".to_string()]).unwrap();
+        assert_eq!(
+            id, 0,
+            "a shape repeated after the drop must start from the first use again"
+        );
+    }
+
+    #[test]
+    fn key_bytes_limit_refuses_and_marks_over() {
+        let mut cache = ShapeCache::default();
+        cache.intern_keys(vec!["x".repeat(MAX_KEY_BYTES)]).unwrap();
+        assert!(cache.key_bytes > MAX_KEY_BYTES);
+        assert!(!cache.has_room(1));
+        cache.mark_over();
+        assert!(cache.over);
+        cache.clear();
+        assert!(!cache.is_over());
+        assert!(cache.has_room(1));
     }
 }
