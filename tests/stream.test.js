@@ -7,10 +7,12 @@ const net = require('node:net')
 const path = require('node:path')
 const { PassThrough } = require('node:stream')
 
+const Core = require('../lib/core')
 const JsonSerializer = require('../lib/jserial')
 const LZ4 = require('../lib/lz4')
 const BaseFrameProcessor = require('../lib/stream')
 const BrowserPlatform = require('../lib/platform/browser')
+const { installExportTrap } = require('./core-helpers')
 
 const withTimeout = (promise, ms, label) => {
   let timer
@@ -99,6 +101,278 @@ function testBaseFrameProcessor () {
   }, RangeError)
 
   ser.destroy()
+}
+
+function assertSameValue (actual, expected, label) {
+  assert.strictEqual(actual.id, expected.id, label)
+  if (expected.data) {
+    assert.ok(Buffer.from(actual.data).equals(expected.data), `${label} binary mismatch`)
+  } else {
+    assert.strictEqual(actual.s, expected.s, label)
+  }
+}
+
+function testFrameProcessorIdleCoreReuse () {
+  const ser = new JsonSerializer()
+  try {
+    const frames = [
+      ser.serialize({ a: 1, text: 'idle-a' }),
+      ser.serialize({ b: 2, text: 'idle-b' })
+    ]
+    const savedReset = Core.CoreInstance.prototype.reset
+    let resets = 0
+    Core.CoreInstance.prototype.reset = function (...args) {
+      resets++
+      return savedReset.apply(this, args)
+    }
+    try {
+      const proc = new BaseFrameProcessor(ser)
+      assert.deepStrictEqual(proc.processChunk(frames[0]), [{ a: 1, text: 'idle-a' }])
+      resets = 0
+      assert.deepStrictEqual(proc.processChunk(frames[1]), [{ b: 2, text: 'idle-b' }])
+      assert.strictEqual(resets, 0, 'receive core handed over without a reset')
+      resets = 0
+      assert.deepStrictEqual(new BaseFrameProcessor(ser).processChunk(frames[0]), [{ a: 1, text: 'idle-a' }])
+      assert.strictEqual(resets, 0, 'idle receive core is shared across processors')
+    } finally {
+      Core.CoreInstance.prototype.reset = savedReset
+    }
+  } finally {
+    ser.destroy()
+  }
+}
+
+function testFrameProcessorErrorRecovery () {
+  for (const raw of [false, true]) {
+    const ser = raw ? new JsonSerializer({ options: { copyBuffers: false } }) : new JsonSerializer()
+    try {
+      const frame = ser.serialize({ ok: 'after-error' })
+      const corrupt = Buffer.from([1, 1, 10, 1, 0xff])
+      const proc = new BaseFrameProcessor(ser)
+      assert.throws(() => proc.processChunk(corrupt), /Decompression failed/)
+      assert.deepStrictEqual(proc.processChunk(frame), [{ ok: 'after-error' }])
+      assert.throws(() => proc.processChunk(corrupt), /Decompression failed/)
+      assert.deepStrictEqual(new BaseFrameProcessor(ser).processChunk(frame), [{ ok: 'after-error' }])
+    } finally {
+      ser.destroy()
+    }
+  }
+}
+
+function testFrameProcessorTrapRecovery () {
+  const ser = new JsonSerializer()
+  try {
+    const first = ser.serialize({ drop: 1 })
+    const second = ser.serialize({ keep: 2 })
+    // Hold the shared idle core on a partial frame so the trapped path uses a
+    // core created through Core.createInstance and wrapped by the trap.
+    const holder = new BaseFrameProcessor(ser)
+    assert.deepStrictEqual(holder.processChunk(first.subarray(0, 1)), [])
+    const trap = installExportTrap(Core, 'js_frame_next', 'frame next trap')
+    try {
+      const proc = new BaseFrameProcessor(ser)
+      trap.arm()
+      assert.throws(() => proc.processChunk(first),
+        (err) => err instanceof WebAssembly.RuntimeError && err.message.includes('frame next trap'))
+      assert.strictEqual(trap.fired, true)
+      assert.strictEqual(trap.reuses, 0)
+      assert.strictEqual(trap.releasedDead, 0)
+      assert.deepStrictEqual(proc.processChunk(second), [{ keep: 2 }])
+      assert.strictEqual(trap.reuses, 0)
+      assert.strictEqual(trap.releasedDead, 0)
+    } finally {
+      trap.restore()
+    }
+    holder.processChunk(first.subarray(1))
+  } finally {
+    ser.destroy()
+  }
+}
+
+function testFrameProcessorInterleavedStreams () {
+  const encoder = new JsonSerializer()
+  const values = [
+    { id: 1, data: deterministicBytes(150000, 'interleave-big') },
+    { id: 2, s: 'other' }
+  ]
+  const frames = values.map((v) => encoder.serialize(v))
+  const cut = frames[0].length >> 1
+  const cut2 = cut + (frames[0].length >> 2)
+  for (const raw of [false, true]) {
+    const ser = raw ? new JsonSerializer({ options: { copyBuffers: false } }) : new JsonSerializer()
+    try {
+      const p1 = new BaseFrameProcessor(ser)
+      const p2 = new BaseFrameProcessor(ser)
+      assert.deepStrictEqual(p1.processChunk(frames[0].subarray(0, cut)), [])
+      for (let i = 0; i < 2; i++) {
+        const got = p2.processChunk(frames[1])
+        assert.strictEqual(got.length, 1)
+        assertSameValue(got[0], values[1], `interleave p2 #${i}`)
+      }
+      assert.deepStrictEqual(p1.processChunk(frames[0].subarray(cut, cut2)), [])
+      const got2 = p2.processChunk(frames[1])
+      assertSameValue(got2[0], values[1], 'interleave p2 #2')
+      const got1 = p1.processChunk(frames[0].subarray(cut2))
+      assert.strictEqual(got1.length, 1)
+      assertSameValue(got1[0], values[0], 'interleave p1')
+      for (let i = 0; i < 4; i++) {
+        const a = p1.processChunk(frames[1])
+        const b = p2.processChunk(frames[1])
+        assertSameValue(a[0], values[1], `alternate p1 #${i}`)
+        assertSameValue(b[0], values[1], `alternate p2 #${i}`)
+      }
+    } finally {
+      ser.destroy()
+    }
+  }
+  encoder.destroy()
+}
+
+function testPooledCoreMemoryLimit () {
+  const ser = new JsonSerializer()
+  const seen = []
+  const savedFramePending = Core.CoreInstance.prototype.framePending
+  Core.CoreInstance.prototype.framePending = function (...args) {
+    seen.push(this)
+    return savedFramePending.apply(this, args)
+  }
+  try {
+    const big = ser.serialize({ data: Buffer.alloc(17 * 1024 * 1024, 0x5a) })
+    const small = ser.serialize({ a: 1 })
+    const proc = new BaseFrameProcessor(ser)
+    const gotBig = proc.processChunk(big)
+    assert.strictEqual(gotBig.length, 1)
+    assert.strictEqual(gotBig[0].data.length, 17 * 1024 * 1024)
+    assert.ok(seen[0].memory.buffer.byteLength > Core.MAX_POOLED_MEMORY,
+      'big frame should grow the receive core past the pool limit')
+    assert.deepStrictEqual(proc.processChunk(small), [{ a: 1 }])
+    assert.notStrictEqual(seen[1], seen[0], 'oversized receive core must not be kept')
+    assert.ok(seen[1].memory.buffer.byteLength <= Core.MAX_POOLED_MEMORY)
+  } finally {
+    Core.CoreInstance.prototype.framePending = savedFramePending
+    ser.destroy()
+  }
+  const core = Core.createInstance()
+  core.writeInput(new Uint8Array(17 * 1024 * 1024))
+  assert.ok(core.memory.buffer.byteLength > Core.MAX_POOLED_MEMORY)
+  Core.releaseInstance(core)
+  const next = Core.createInstance()
+  assert.notStrictEqual(next, core, 'releaseInstance drops oversized cores')
+  assert.ok(next.memory.buffer.byteLength <= Core.MAX_POOLED_MEMORY)
+}
+
+function testFrameProcessorSplitAroundComplete () {
+  const encoder = new JsonSerializer()
+  const values = [
+    { id: 1, s: 'first' },
+    { id: 2, data: deterministicBytes(120000, 'split-2') },
+    { id: 3, s: 'third' },
+    { id: 4, data: deterministicBytes(70000, 'split-4') }
+  ]
+  const frames = values.map((v) => encoder.serialize(v))
+  for (const raw of [false, true]) {
+    const ser = raw ? new JsonSerializer({ options: { copyBuffers: false } }) : new JsonSerializer()
+    try {
+      const proc = new BaseFrameProcessor(ser)
+      const out = []
+      // Complete frame followed by a partial header
+      out.push(...proc.processChunk(Buffer.concat([frames[0], frames[1].subarray(0, 2)])))
+      assert.strictEqual(out.length, 1)
+      assertSameValue(out[0], values[0], 'split first')
+      // Continue the partial header
+      assert.deepStrictEqual(proc.processChunk(frames[1].subarray(2, 10)), [])
+      // Rest of frame 1 plus a complete frame 2
+      out.push(...proc.processChunk(Buffer.concat([frames[1].subarray(10), frames[2]])))
+      assert.strictEqual(out.length, 3)
+      assertSameValue(out[1], values[1], 'split second')
+      assertSameValue(out[2], values[2], 'split third')
+      // Split frame 3 in the middle of its payload
+      const half = frames[3].length >> 1
+      assert.deepStrictEqual(proc.processChunk(frames[3].subarray(0, half)), [])
+      const tail = proc.processChunk(frames[3].subarray(half))
+      assert.strictEqual(tail.length, 1)
+      assertSameValue(tail[0], values[3], 'split fourth')
+    } finally {
+      ser.destroy()
+    }
+  }
+  encoder.destroy()
+}
+
+function testFrameProcessorReentrant () {
+  class ReentrantExt {
+    constructor (value) {
+      this.value = value
+    }
+  }
+  let proc = null
+  let nested = null
+  let nestedResult = null
+  JsonSerializer.addExtension({
+    Class: ReentrantExt,
+    type: 77,
+    write: (value) => value.value,
+    read: (value) => {
+      if (nested) {
+        nestedResult = proc.processChunk(nested)
+        nested.fill(0xaa)
+        nested = null
+      }
+      return new ReentrantExt(value)
+    }
+  })
+  const encoder = new JsonSerializer()
+  const frames = [
+    encoder.serialize(new ReentrantExt('a')),
+    encoder.serialize({ tag: 'b' }),
+    encoder.serialize({ tag: 'c' })
+  ]
+  for (const raw of [false, true]) {
+    const ser = raw ? new JsonSerializer({ options: { copyBuffers: false } }) : new JsonSerializer()
+    try {
+      proc = new BaseFrameProcessor(ser)
+      nested = new Uint8Array(frames[2])
+      nestedResult = null
+      const out = proc.processChunk(Buffer.concat([frames[0], frames[1]]))
+      assert.deepStrictEqual(nestedResult, [], 'nested chunk is queued while decoding')
+      assert.strictEqual(out.length, 3)
+      assert.ok(out[0] instanceof ReentrantExt)
+      assert.strictEqual(out[0].value, 'a')
+      assert.deepStrictEqual(out[1], { tag: 'b' })
+      assert.deepStrictEqual(out[2], { tag: 'c' })
+    } finally {
+      ser.destroy()
+    }
+  }
+  encoder.destroy()
+}
+
+async function testNodeFrameStreamReuseListener () {
+  const encoder = new JsonSerializer()
+  const decoder = new JsonSerializer()
+  try {
+    const pt = new PassThrough({ highWaterMark: 1024 * 1024 })
+    const fs = JsonSerializer.createFrameStream(encoder, pt)
+    const chunks = []
+    pt.on('data', (chunk) => {
+      // Reuse the shared serializer synchronously before writeV returns.
+      encoder.serialize({ overwrite: 9, text: 'y'.repeat(500) })
+      chunks.push(Buffer.from(chunk))
+    })
+    const values = [
+      { id: 1, data: deterministicBytes(80000, 'protect-1') },
+      { id: 2, data: deterministicBytes(100000, 'protect-2') }
+    ]
+    await fs.writeV(values)
+    const wire = Buffer.concat(chunks)
+    const got = new BaseFrameProcessor(decoder).processChunk(wire)
+    assert.strictEqual(got.length, 2)
+    for (let i = 0; i < values.length; i++) assertSameValue(got[i], values[i], `writeV large[${i}]`)
+    pt.destroy()
+  } finally {
+    encoder.destroy()
+    decoder.destroy()
+  }
 }
 
 async function testNodeFrameStream () {
@@ -470,7 +744,15 @@ function testBrowserNoBuffer () {
 async function main () {
   await testLz4Simd()
   testBaseFrameProcessor()
+  testFrameProcessorIdleCoreReuse()
+  testFrameProcessorErrorRecovery()
+  testFrameProcessorTrapRecovery()
+  testFrameProcessorInterleavedStreams()
+  testPooledCoreMemoryLimit()
+  testFrameProcessorSplitAroundComplete()
+  testFrameProcessorReentrant()
   await testNodeFrameStream()
+  await testNodeFrameStreamReuseListener()
   await testNodeBlockFrameStream()
   await testTcpLoopbackSockets()
   await testBrowserFrameStream()

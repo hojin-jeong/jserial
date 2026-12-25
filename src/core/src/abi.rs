@@ -133,6 +133,7 @@
 //!   `js_frame_next(max) -> result` / `js_frame_next_raw(max) -> result`
 //!   return 0 = need more, 2 = too large, 1 = value/raw frame (raw bytes in
 //!   `out`), or `0x100 | error` (FLAG_SHAPES_OVER may be OR'd with 1).
+//!   `js_frame_pending() -> len` reports bytes buffered in an incomplete frame.
 
 use crate::decode::DecodeMode;
 use crate::encode::EncodeMode;
@@ -691,6 +692,17 @@ pub extern "C" fn js_frame_next(max_data: usize) -> u32 {
     };
     sync_static(c);
     res
+}
+
+#[no_mangle]
+pub extern "C" fn js_frame_pending() -> u32 {
+    let c = codec();
+    let n = c.frame_pending();
+    if n > u32::MAX as usize {
+        u32::MAX
+    } else {
+        n as u32
+    }
 }
 
 #[no_mangle]

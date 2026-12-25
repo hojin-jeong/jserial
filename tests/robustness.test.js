@@ -1569,6 +1569,12 @@ async function trapFrameStream (trap, label, message, secondValue, options) {
   } finally {
     try { setup.destroy() } catch {}
   }
+  // Hold the shared idle frame core on a partial frame so the processor under
+  // test acquires a core created through Core.createInstance and is wrapped by
+  // the installed export trap.
+  const holderSer = new Json()
+  const holder = new BaseFrameProcessor(holderSer)
+  holder.processChunk(firstFrame.subarray(0, 1))
   const transport = new EventEmitter()
   transport.write = () => true
   transport.destroy = () => {}

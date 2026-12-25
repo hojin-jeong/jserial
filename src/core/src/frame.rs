@@ -60,6 +60,11 @@ pub fn header_status(buf: &[u8], offset: usize, max_data: usize) -> u32 {
 }
 
 impl Codec {
+    /// Bytes buffered in an incomplete frame.
+    pub fn frame_pending(&self) -> usize {
+        self.frame_recv.len().saturating_sub(self.frame_pos)
+    }
+
     /// Append incoming FrameStream bytes, compacting consumed frames once.
     pub fn frame_feed(&mut self, src: &[u8]) -> R<()> {
         if self.frame_pos > 0 {
