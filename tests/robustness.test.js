@@ -1801,7 +1801,7 @@ async function testCoreTrapRecovery (namespace) {
     },
     {
       label: 'trap-frame-feed',
-      exportName: 'js_frame_feed',
+      exportName: 'js_frame_reserve',
       message: 'frame feed trap',
       run: (trap, label, message) => trapFrameStream(trap, label, message, { keep: 6 }, undefined),
     },

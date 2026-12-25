@@ -129,11 +129,13 @@
 //!   current block or skipped payload, following its 64 MiB limit and header
 //!   skip rules); 0 when a complete block is already buffered. Allocates
 //!   nothing and does not consume input.
-//! * `js_frame_feed(ptr, len) -> status` appends stream bytes;
-//!   `js_frame_next(max) -> result` / `js_frame_next_raw(max) -> result`
-//!   return 0 = need more, 2 = too large, 1 = value/raw frame (raw bytes in
-//!   `out`), or `0x100 | error` (FLAG_SHAPES_OVER may be OR'd with 1).
-//!   `js_frame_pending() -> len` reports bytes buffered in an incomplete frame.
+//! * `js_frame_reserve(len) -> ptr` reserves `len` more receive bytes and
+//!   returns their address (0 on allocation failure); the host writes the bytes
+//!   there and calls `js_frame_commit(len)`. `js_frame_next(max) -> result` /
+//!   `js_frame_next_raw(max) -> result` return 0 = need more, 2 = too large,
+//!   1 = value/raw frame (raw bytes in `out`), or `0x100 | error`
+//!   (FLAG_SHAPES_OVER may be OR'd with 1). `js_frame_pending() -> len`
+//!   reports bytes buffered in an incomplete frame.
 
 use crate::decode::DecodeMode;
 use crate::encode::EncodeMode;
@@ -648,19 +650,16 @@ pub extern "C" fn js_frame_header(
 }
 
 #[no_mangle]
-pub extern "C" fn js_frame_feed(ptr: *const u8, len: usize) -> u32 {
-    if ptr.is_null() && len > 0 {
-        return E_EOF;
-    }
-    let bytes = if len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(ptr, len) }
-    };
-    match codec().frame_feed(bytes) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+pub extern "C" fn js_frame_reserve(len: usize) -> *mut u8 {
+    codec().frame_begin(len)
+}
+
+#[no_mangle]
+pub extern "C" fn js_frame_commit(len: usize) -> u32 {
+    // Safety: the host writes exactly `len` bytes at the pointer returned by
+    // `js_frame_reserve(len)` before calling this.
+    unsafe { codec().frame_commit(len) };
+    0
 }
 
 #[no_mangle]

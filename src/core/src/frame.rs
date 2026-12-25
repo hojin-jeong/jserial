@@ -65,21 +65,33 @@ impl Codec {
         self.frame_recv.len().saturating_sub(self.frame_pos)
     }
 
-    /// Append incoming FrameStream bytes, compacting consumed frames once.
-    pub fn frame_feed(&mut self, src: &[u8]) -> R<()> {
+    /// Drop consumed frames, reserve `len` bytes for the next chunk and return
+    /// the destination pointer (null when allocation fails).
+    pub fn frame_begin(&mut self, len: usize) -> *mut u8 {
         if self.frame_pos > 0 {
-            let len = self.frame_recv.len();
-            if self.frame_pos >= len {
+            let total = self.frame_recv.len();
+            if self.frame_pos >= total {
                 self.frame_recv.clear();
             } else {
                 self.frame_recv.copy_within(self.frame_pos.., 0);
-                self.frame_recv.truncate(len - self.frame_pos);
+                self.frame_recv.truncate(total - self.frame_pos);
             }
             self.frame_pos = 0;
         }
-        reserve(&mut self.frame_recv, src.len())?;
-        self.frame_recv.extend_from_slice(src);
-        Ok(())
+        if reserve(&mut self.frame_recv, len).is_err() {
+            return std::ptr::null_mut();
+        }
+        let at = self.frame_recv.len();
+        // Safety: `reserve` guarantees `len` spare bytes starting at `at`.
+        unsafe { self.frame_recv.as_mut_ptr().add(at) }
+    }
+
+    /// Mark `len` bytes written through the pointer from `frame_begin` as received.
+    ///
+    /// Safety: `len` must not exceed the reservation returned by `frame_begin`.
+    pub unsafe fn frame_commit(&mut self, len: usize) {
+        let end = self.frame_recv.len() + len;
+        self.frame_recv.set_len(end);
     }
 
     /// Extract and decode one complete frame from `frame_recv`.
