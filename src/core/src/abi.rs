@@ -45,6 +45,11 @@
 //!   - 0x203 STR_BYTES (JS-host writer only): the raw word is the UTF-8 byte
 //!     length; it consumes that many bytes from `s` instead of `b` and
 //!     encodes a msgpack str without scanning the string for its end.
+//!   - 0x204 BIN_HOST (JS-host writer only): the raw word is the binary byte
+//!     length; it consumes no lane bytes, leaves an uninitialized payload hole
+//!     in the encoder output, and records the hole in `aux` as
+//!     `[target u32 LE][count u32 LE][offset u32 LE, len u32 LE]...`. The host
+//!     fills every hole before any output read/compression.
 //! * 14 MAP: payload is pair count; followed by `2 * count` nodes key,value
 //! * 15 EXT: payload is extension type; followed by exactly one value node
 //!   (Set/Error/RegExp/custom extension payload; write extensions encode as
@@ -101,6 +106,10 @@
 //!   types (undefined, BigInt, Date, Set, typed arrays, RegExp, Error) ignore
 //!   the table. Hosts without extension callbacks set every kind to 3.
 //! * `js_encode() -> status`: tape -> jserial frame in `out` (normal records).
+//!   A successful call with BIN_HOST holes adds `FLAG_HOST_BINS` (0x40000000)
+//!   and leaves the frame uncompressed; the host fills `aux` holes, then calls
+//!   `js_encode_finish() -> status` to compress it. `js_encode_with_dict()`
+//!   follows the same protocol.
 //! * `js_decode(ptr, len) -> status`: jserial frame -> tape; a custom extension
 //!   with kind 3 returns E_UNSUPPORTED and `js_subtype()` = `0x100 | type`.
 //! * `js_encode_json(ptr, len) -> status`: JSON text -> jserial frame in `out`.
@@ -146,6 +155,8 @@ use crate::error::*;
 use crate::frame;
 use crate::tape::Codec;
 use crate::util::reserve;
+
+const FLAG_HOST_BINS: u32 = 0x4000_0000;
 
 static mut CODEC: Option<Codec> = None;
 
@@ -195,21 +206,6 @@ pub extern "C" fn js_alloc(size: usize) -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn js_free(ptr: *mut u8, size: usize) {
     wfree(ptr, size)
-}
-
-fn finish(res: R<()>) -> u32 {
-    match res {
-        Ok(()) => {
-            let c = codec();
-            c.shapes.mark_over();
-            if c.shapes.over {
-                FLAG_SHAPES_OVER
-            } else {
-                0
-            }
-        }
-        Err(e) => e,
-    }
 }
 
 #[inline]
@@ -428,7 +424,20 @@ pub extern "C" fn js_encode() -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    finish(c.encode_frame(EncodeMode::Normal).map(|_| ()))
+    let res = c.encode_frame(EncodeMode::Normal).map(|_| ());
+    let status = finish_sync(c, res);
+    if status & 0x7fff_ffff == 0 && !c.aux.is_empty() {
+        status | FLAG_HOST_BINS
+    } else {
+        status
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn js_encode_finish() -> u32 {
+    let c = codec();
+    let res = c.finish_encode_frame();
+    finish_sync(c, res)
 }
 
 #[no_mangle]
@@ -439,7 +448,12 @@ pub extern "C" fn js_encode_with_dict() -> u32 {
     let res = c.encode_frame(EncodeMode::Dict).map(|changed| {
         c.dict_changed = changed;
     });
-    finish(res)
+    let status = finish_sync(c, res);
+    if status & 0x7fff_ffff == 0 && !c.aux.is_empty() {
+        status | FLAG_HOST_BINS
+    } else {
+        status
+    }
 }
 
 #[no_mangle]
@@ -482,7 +496,8 @@ pub extern "C" fn js_seq_pack() -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    finish(c.seq_pack(EncodeMode::Sequential).map(|_| ()))
+    let res = c.seq_pack(EncodeMode::Sequential).map(|_| ());
+    finish_sync(c, res)
 }
 
 #[no_mangle]
@@ -490,7 +505,8 @@ pub extern "C" fn js_seq_pack_many() -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    finish(c.seq_pack_many().map(|_| ()))
+    let res = c.seq_pack_many().map(|_| ());
+    finish_sync(c, res)
 }
 
 #[no_mangle]

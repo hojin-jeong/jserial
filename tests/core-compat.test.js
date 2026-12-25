@@ -1228,6 +1228,184 @@ async function readFrameValue (ReaderLib, wire, context) {
   }
 }
 
+async function testHostBinaryWriteSources (Candidate, Old) {
+  const backing = Buffer.alloc(18000, 0)
+  for (let i = 0; i < backing.length; i++) backing[i] = (i * 53 + 11) & 0xff
+  const snapshot = Buffer.from(backing)
+  const below = backing.subarray(13, 13 + 4095)
+  const first = backing.subarray(101, 101 + 4096)
+  const second = backing.subarray(5003, 5003 + 4097)
+  const value = {
+    short: below,
+    first,
+    second,
+    shared: [first, 'middle', second, below],
+    nested: { again: second, tail: first },
+  }
+  const verify = (label, got) => {
+    checks++
+    if (!Buffer.from(got.short).equals(Buffer.from(below)) ||
+        !Buffer.from(got.first).equals(Buffer.from(first)) ||
+        !Buffer.from(got.second).equals(Buffer.from(second)) ||
+        !Buffer.from(got.shared[0]).equals(Buffer.from(first)) ||
+        !Buffer.from(got.shared[2]).equals(Buffer.from(second)) ||
+        !Buffer.from(got.nested.again).equals(Buffer.from(second)) ||
+        !Buffer.from(got.nested.tail).equals(Buffer.from(first))) {
+      fail(`feature=hostBinary ${label}`, 'decoded binary content differs from source views')
+    }
+  }
+  const unchanged = (label) => {
+    checks++
+    if (!backing.equals(snapshot)) fail(`feature=hostBinary ${label}`, 'serialization mutated source binary bytes')
+  }
+  const writer = new Candidate()
+  try {
+    const wire = writer.serialize(value)
+    if (wire instanceof Error) throw wire
+    unchanged('surface=normal')
+    verify('surface=normal', writer.deserialize(wire))
+
+    let failure = null
+    try {
+      writer.serialize({ head: first, get bad () { throw new Error('host binary boom') }, tail: second })
+    } catch (err) {
+      failure = err
+    }
+    checks++
+    if (!failure || failure.message !== 'host binary boom') {
+      fail('feature=hostBinary surface=normal-error', failure ? `unexpected error ${failure.message}` : 'expected error was not thrown')
+    }
+    unchanged('surface=normal-error')
+    const recovered = writer.serialize({ head: first, tail: second })
+    if (recovered instanceof Error) throw recovered
+    const recoveredValue = writer.deserialize(recovered)
+    checks++
+    if (!Buffer.from(recoveredValue.head).equals(Buffer.from(first)) ||
+        !Buffer.from(recoveredValue.tail).equals(Buffer.from(second))) {
+      fail('feature=hostBinary surface=normal-recovered', 'decoded binary content differs after rejected write')
+    }
+
+    const frameWire = await writeFrameValue(Candidate, value, 'host binary FrameStream')
+    unchanged('surface=FrameStream')
+    verify('surface=FrameStream', await readFrameValue(Candidate, frameWire, 'host binary FrameStream read'))
+
+    const firstWire = await writeBlockWithOptions(Candidate, {}, value)
+    unchanged('surface=BlockFrameStream')
+    const firstRead = await readBlockWithOptions(Candidate, {}, firstWire)
+    if (firstRead.error) throw firstRead.error
+    const secondWire = await writeBlockWithOptions(Candidate, {}, value)
+    unchanged('surface=BlockFrameStream-again')
+    const secondRead = await readBlockWithOptions(Candidate, {}, secondWire)
+    if (secondRead.error) throw secondRead.error
+    checks++
+    const blockIssue = compareValues(secondRead.value, firstRead.value)
+    if (blockIssue) fail('feature=hostBinary surface=BlockFrameStream', blockIssue)
+
+    const ns = nextNamespace('host-bin')
+    const dict = new Candidate({ namespace: ns, options: { copyBuffers: true } })
+    try {
+      const dictWire = dict.serializeWithDictionary(value)
+      if (dictWire instanceof Error) throw dictWire
+      unchanged('surface=dictionary')
+      verify('surface=dictionary', dict.deserializeWithDictionary(dictWire))
+      const oldReader = new Old({ namespace: ns, options: { copyBuffers: true } })
+      try {
+        verify('surface=dictionary-candidate-to-old', oldReader.deserializeWithDictionary(dictWire))
+      } finally {
+        try { oldReader.destroy() } catch {}
+      }
+      let dictFailure = null
+      try {
+        dict.serializeWithDictionary({ head: first, get bad () { throw new Error('host binary dict boom') }, tail: second })
+      } catch (err) {
+        dictFailure = err
+      }
+      checks++
+      if (!dictFailure || dictFailure.message !== 'host binary dict boom') {
+        fail('feature=hostBinary surface=dictionary-error', dictFailure ? `unexpected error ${dictFailure.message}` : 'expected error was not thrown')
+      }
+      unchanged('surface=dictionary-error')
+      const dictRecovered = dict.serializeWithDictionary(value)
+      if (dictRecovered instanceof Error) throw dictRecovered
+      verify('surface=dictionary-recovered', dict.deserializeWithDictionary(dictRecovered))
+    } finally {
+      try { dict.destroy() } catch {}
+      cleanupNamespace(ns)
+    }
+    {
+      const chunks = []
+      const sink = new Writable({
+        highWaterMark: 1 << 20,
+        write (chunk, encoding, callback) {
+          chunks.push(Buffer.from(chunk))
+          callback()
+        },
+      })
+      sink.on('error', () => {})
+      const block = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+      const expected = [{ v: 'base' }]
+      try {
+        await block.write({ v: 'base' })
+        let singleFailure = null
+        try {
+          await block.write({ head: first, get bad () { throw new Error('block binary boom') }, tail: second })
+        } catch (err) {
+          singleFailure = err
+        }
+        checks++
+        if (!singleFailure || singleFailure.message !== 'block binary boom') {
+          fail('feature=hostBinary surface=BlockFrameStream-error', singleFailure ? `unexpected error ${singleFailure.message}` : 'expected error was not thrown')
+        }
+        unchanged('surface=BlockFrameStream-error')
+        const after = { v: 'after', b: second }
+        await block.write(after)
+        expected.push(after)
+        let batchFailure = null
+        const good = { v: 'good', b: second }
+        try {
+          await block.writeV([
+            good,
+            { v: 'bad', list: [first, { get bad () { throw new Error('block binary writeV boom') } }] },
+          ])
+        } catch (err) {
+          batchFailure = err
+        }
+        checks++
+        if (!batchFailure || batchFailure.message !== 'block binary writeV boom') {
+          fail('feature=hostBinary surface=BlockFrameStream-writeV-error', batchFailure ? `unexpected error ${batchFailure.message}` : 'expected error was not thrown')
+        }
+        unchanged('surface=BlockFrameStream-writeV-error')
+        expected.push(good)
+        const after2 = { v: 'after2', b: first }
+        await block.write(after2)
+        expected.push(after2)
+        await block.flush()
+      } finally {
+        try { block.destroy() } catch {}
+        try { sink.destroy() } catch {}
+      }
+      unchanged('surface=BlockFrameStream-recovered')
+      const read = await readBlockSequenceWithOptions(Candidate, {}, chunks, [expected], 'host binary block rollback')
+      if (read.error) throw read.error
+    }
+    const oldNs = nextNamespace('host-bin-old')
+    const oldDict = new Old({ namespace: oldNs, options: { copyBuffers: true } })
+    const newReader = new Candidate({ namespace: oldNs, options: { copyBuffers: true } })
+    try {
+      const oldWire = oldDict.serializeWithDictionary(value)
+      if (oldWire instanceof Error) throw oldWire
+      unchanged('surface=dictionary-old-write')
+      verify('surface=dictionary-old-to-candidate', newReader.deserializeWithDictionary(oldWire))
+    } finally {
+      try { oldDict.destroy() } catch {}
+      try { newReader.destroy() } catch {}
+      cleanupNamespace(oldNs)
+    }
+  } finally {
+    try { writer.destroy() } catch {}
+  }
+}
+
 async function testCopyBuffersExactMemory (Old, Candidate) {
   const sizes = [4, 100, 20000, 100000]
   const directions = [
@@ -2666,6 +2844,14 @@ const REJECTED_WRITE_VALUES = {
   }),
   setPrefix: () => ({
     set: new Set([1, 2, 3, true, null, undefined, { get g () { throw new Error('write set prefix boom') } }, 4]),
+  }),
+  binPrefix: () => ({
+    list: [
+      Buffer.alloc(5000, 0x11),
+      Buffer.alloc(4096, 0x22),
+      { get g () { throw new Error('write binary prefix boom') } },
+      Buffer.alloc(4097, 0x33),
+    ],
   }),
 }
 
@@ -5583,6 +5769,84 @@ function makeWideCases () {
   ]
 }
 
+function makeHostBinaryWideCases () {
+  const backing = Buffer.alloc(12000, 0)
+  for (let i = 0; i < backing.length; i++) backing[i] = (i * 29 + 7) & 0xff
+  const offset = backing.subarray(17, 17 + 4097)
+  return [
+    {
+      name: 'binary-threshold',
+      value: {
+        empty: Buffer.alloc(0),
+        one: Buffer.alloc(1, 0x01),
+        below: Buffer.alloc(4095, 0x02),
+        at: Buffer.alloc(4096, 0x03),
+        above: Buffer.alloc(4097, 0x04),
+        offset,
+        nested: { list: [offset, 'x', Buffer.alloc(4095, 0x05), Buffer.alloc(4096, 0x06)] },
+      },
+    },
+    {
+      name: 'binary-many',
+      value: Array.from({ length: 64 }, (_, i) => Buffer.alloc(4095 + (i % 3), i)),
+    },
+    {
+      name: 'binary-map',
+      value: new Map([
+        ['short', Buffer.alloc(4097, 0x11)],
+        ['long', Buffer.alloc(5000, 0x22)],
+        ['offset', { b: offset }],
+      ]),
+    },
+    {
+      name: 'binary-array-error',
+      value: [
+        Buffer.alloc(4097, 0x44),
+        Buffer.alloc(4095, 0x55),
+        { get bad () { throw new Error('wide binary boom') } },
+        Buffer.alloc(4096, 0x66),
+      ],
+    },
+    {
+      name: 'binary-object-error',
+      value: {
+        head: Buffer.alloc(5000, 0x77),
+        get bad () { throw new Error('wide binary object boom') },
+        tail: Buffer.alloc(4097, 0x88),
+      },
+    },
+  ]
+}
+
+async function testHostBinaryWide (Old, Candidate) {
+  const options = { options: { copyBuffers: true } }
+  for (const testCase of makeHostBinaryWideCases()) {
+    const base = `feature=hostBinaryWide case=${testCase.name}`
+    const expectedNormal = runPair(new Old(options), new Old(options), testCase.value)
+    const expectedFrame = await frameOutcome(Old, Old, testCase.value, `${base} direction=old->old surface=FrameStream`)
+    const expectedBlock = await blockOutcome(Old, Old, testCase.value)
+    for (const [direction, WriterLib, ReaderLib] of [
+      ['old->new', Old, Candidate],
+      ['new->old', Candidate, Old],
+      ['new->new', Candidate, Candidate],
+    ]) {
+      const context = `${base} direction=${direction}`
+      checks++
+      let issue = outcomeDiff(runPair(new WriterLib(options), new ReaderLib(options), testCase.value), expectedNormal)
+      if (issue) fail(`${context} surface=normal`, issue)
+      checks++
+      issue = outcomeDiff(
+        await frameOutcome(WriterLib, ReaderLib, testCase.value, `${context} surface=FrameStream`),
+        expectedFrame
+      )
+      if (issue) fail(`${context} surface=FrameStream`, issue)
+      checks++
+      issue = outcomeDiff(await blockOutcome(WriterLib, ReaderLib, testCase.value), expectedBlock)
+      if (issue) fail(`${context} surface=BlockFrameStream`, issue)
+    }
+  }
+}
+
 async function testWideThresholds (Old, Candidate) {
   const cases = makeWideCases()
   const directions = [
@@ -5823,6 +6087,8 @@ async function main () {
   await testSendFailureRecovery(Old, Candidate)
   await testReviewCoreFixes(Old, Candidate)
   await testWideThresholds(Old, Candidate)
+  await testHostBinaryWide(Old, Candidate)
+  await testHostBinaryWriteSources(Candidate, Old)
   testDamagedExtensionData()
   await testWideRawFrames(Old, Candidate)
   testBigIntBoundaries(Old, Candidate)

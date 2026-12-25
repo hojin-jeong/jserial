@@ -57,6 +57,7 @@ struct Enc<'a> {
     dict: &'a mut DictState,
     dict_enc: &'a mut DictEncFrame,
     mp: &'a mut Vec<u8>,
+    aux: &'a mut Vec<u8>,
     ep: u32,
     owner: [u32; 64],
     nrec: usize,
@@ -80,6 +81,7 @@ impl<'a> Enc<'a> {
         dict: &'a mut DictState,
         dict_enc: &'a mut DictEncFrame,
         mp: &'a mut Vec<u8>,
+        aux: &'a mut Vec<u8>,
     ) -> Self {
         let ep = if mode == EncodeMode::Normal {
             shapes.epoch = shapes.epoch.wrapping_add(1);
@@ -112,6 +114,7 @@ impl<'a> Enc<'a> {
             dict,
             dict_enc,
             mp,
+            aux,
             ep,
             owner: [u32::MAX; 64],
             nrec: 0,
@@ -120,6 +123,20 @@ impl<'a> Enc<'a> {
             bi: 0,
             changed_shared: false,
         }
+    }
+
+    fn record_hole(&mut self, offset: usize, len: usize) -> R<()> {
+        if offset > u32::MAX as usize || len > u32::MAX as usize {
+            return Err(E_TAPE);
+        }
+        if self.aux.is_empty() {
+            reserve(self.aux, 8)?;
+            self.aux.resize(8, 0);
+        }
+        reserve(self.aux, 8)?;
+        self.aux.extend_from_slice(&(offset as u32).to_le_bytes());
+        self.aux.extend_from_slice(&(len as u32).to_le_bytes());
+        Ok(())
     }
 
     /// Encode one preorder subtree starting at word index `start` with
@@ -342,6 +359,22 @@ impl<'a> Enc<'a> {
                         self.si = end;
                         continue;
                     }
+                    if n == BIN_HOST {
+                        let len = raw_len as usize;
+                        if len > MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        hdr(self.mp, len, 0, 0, 0xc4, 0xc5);
+                        let offset = self.mp.len();
+                        reserve(self.mp, len)?;
+                        self.record_hole(offset, len)?;
+                        // Safety: the hole bytes are written by the host before
+                        // the encoder output is read or compressed.
+                        unsafe {
+                            self.mp.set_len(offset + len);
+                        }
+                        continue;
+                    }
                     let len = raw_len as usize;
                     let code = n;
                     let end = self.bi.checked_add(len).ok_or(E_TAPE)?;
@@ -426,19 +459,31 @@ pub fn encode_tape(codec: &mut Codec, mode: EncodeMode) -> R<bool> {
         seq_enc,
         dict,
         dict_enc,
+        aux,
         ..
     } = codec;
     mp.clear();
+    aux.clear();
     let w: &[u32] = w;
     let f: &[f64] = f;
     let s: &[u8] = s;
     let b: &[u8] = b;
-    let mut enc = Enc::new(w, f, s, b, ascii, mode, shapes, seq_enc, dict, dict_enc, mp);
+    let mut enc = Enc::new(
+        w, f, s, b, ascii, mode, shapes, seq_enc, dict, dict_enc, mp, aux,
+    );
     let end = enc.encode_subtree(0, 1)?;
     if end != w.len() || enc.fi != f.len() || enc.si != s.len() || enc.bi != b.len() {
         return Err(E_TAPE);
     }
-    Ok(enc.changed_shared)
+    let changed_shared = enc.changed_shared;
+    drop(enc);
+    if !aux.is_empty() {
+        let target = mp.as_ptr() as usize as u32;
+        let count = ((aux.len() - 8) / 8) as u32;
+        aux[0..4].copy_from_slice(&target.to_le_bytes());
+        aux[4..8].copy_from_slice(&count.to_le_bytes());
+    }
+    Ok(changed_shared)
 }
 
 /// Encode a tape whose root is an ARR of sequential values, appending each
@@ -455,8 +500,10 @@ pub fn encode_tape_many(codec: &mut Codec) -> R<u32> {
         dict,
         dict_enc,
         block,
+        aux,
         ..
     } = codec;
+    aux.clear();
     let first = *w.first().ok_or(E_TAPE)?;
     if first & T_MASK != ARR {
         return Err(E_TAPE);
@@ -487,15 +534,18 @@ pub fn encode_tape_many(codec: &mut Codec) -> R<u32> {
         dict,
         dict_enc,
         block,
+        aux,
     );
     let mut i = 1usize;
     let mut failure = None;
     for _ in 0..count {
         let before = enc.mp.len();
+        let aux_before = enc.aux.len();
         match enc.encode_subtree(i, 1) {
             Ok(next) => i = next,
             Err(e) => {
                 enc.mp.truncate(before);
+                enc.aux.truncate(aux_before);
                 failure = Some(e);
                 break;
             }
@@ -509,9 +559,18 @@ pub fn encode_tape_many(codec: &mut Codec) -> R<u32> {
     {
         failure = Some(E_TAPE);
     }
-    if let Some(e) = failure {
+    if failure.is_some() {
         // Later writes must re-emit record definitions for a clean stream.
         *enc.seq_enc = SeqEnc::default();
+    }
+    drop(enc);
+    if !aux.is_empty() {
+        let target = block.as_ptr() as usize as u32;
+        let count = ((aux.len() - 8) / 8) as u32;
+        aux[0..4].copy_from_slice(&target.to_le_bytes());
+        aux[4..8].copy_from_slice(&count.to_le_bytes());
+    }
+    if let Some(e) = failure {
         return Err(e);
     }
     Ok(count as u32)

@@ -44,6 +44,10 @@ pub const BIN_REF: usize = 0x200;
 /// following raw u32 word is its byte length; it consumes that many bytes from
 /// `s` instead of `b`.
 pub const STR_BYTES: usize = 0x203;
+/// JS-host writer only: a binary payload written directly into the encoder
+/// output. The following raw u32 word is its byte length; it consumes no lane
+/// bytes. The encoder records a hole descriptor in `aux` for the host to fill.
+pub const BIN_HOST: usize = 0x204;
 /// JS host only: a normal-mode map whose keys stay on the tape. The word is
 /// followed by the pair count, then key (`STR`, `INT` or `F64`) and value of
 /// each pair.

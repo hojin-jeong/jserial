@@ -70,11 +70,30 @@ impl InnerCodec {
     }
 
     /// Encode the current tape lanes into a jserial frame in `self.out`.
-    /// Returns whether dictionary encoding added shared structures.
+    /// Returns whether dictionary encoding added shared structures. When the
+    /// tape has host-filled binary holes, `aux` lists them and the frame is
+    /// left uncompressed until `finish_encode_frame`.
     pub fn encode_frame(&mut self, mode: EncodeMode) -> R<bool> {
         let changed = encode_tape(self, mode)?;
+        if !self.aux.is_empty() {
+            self.out_len = 0;
+            return Ok(changed);
+        }
         match self.compress_mp_frame() {
             Ok(()) => Ok(changed),
+            Err(e) => {
+                self.out_len = 0;
+                Err(e)
+            }
+        }
+    }
+
+    /// Compress a frame left pending by `encode_frame` after the host filled
+    /// its binary holes.
+    pub fn finish_encode_frame(&mut self) -> R<()> {
+        self.aux.clear();
+        match self.compress_mp_frame() {
+            Ok(()) => Ok(()),
             Err(e) => {
                 self.out_len = 0;
                 Err(e)
@@ -210,6 +229,9 @@ impl InnerCodec {
         };
         let res = (|| {
             encode_tape(self, mode)?;
+            if !self.aux.is_empty() {
+                return Err(E_TAPE);
+            }
             reserve(&mut self.block, self.mp.len())?;
             self.block.extend_from_slice(&self.mp);
             Ok(self.block.len())
