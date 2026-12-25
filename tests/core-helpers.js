@@ -143,6 +143,95 @@ async function expectStreamEnd (reader, source, getSourceError, context) {
   return null
 }
 
+function installExportTrap (Core, exportName, message) {
+  const savedCreate = Core.createInstance
+  const savedRelease = Core.releaseInstance
+  const byCore = new WeakMap()
+  const records = []
+  let armed = false
+  let fired = false
+  let reuses = 0
+  let releasedDead = 0
+  let restored = false
+  let fireResolve
+  const firePromise = new Promise((resolve) => { fireResolve = resolve })
+
+  function wrapCore (core) {
+    if (byCore.has(core)) return
+    const original = core.exp
+    if (typeof original[exportName] !== 'function') {
+      throw new Error(`missing core export ${exportName}`)
+    }
+    const state = { dead: false }
+    const exp = {}
+    for (const key of Object.keys(original)) {
+      const value = original[key]
+      if (typeof value !== 'function') {
+        exp[key] = value
+        continue
+      }
+      exp[key] = function (...args) {
+        if (state.dead) {
+          if (key === 'js_shapes_clear' || key === 'js_free') return value(...args)
+          reuses++
+          throw new WebAssembly.RuntimeError(`trapped core reused via ${key}`)
+        }
+        if (armed && key === exportName) {
+          armed = false
+          fired = true
+          state.dead = true
+          if (fireResolve) {
+            const resolve = fireResolve
+            fireResolve = null
+            resolve()
+          }
+          throw new WebAssembly.RuntimeError(message)
+        }
+        return value(...args)
+      }
+    }
+    core.exp = exp
+    const record = { core, original, state }
+    byCore.set(core, record)
+    records.push(record)
+  }
+
+  Core.createInstance = function (...args) {
+    const core = savedCreate.apply(this, args)
+    wrapCore(core)
+    return core
+  }
+  if (typeof savedRelease === 'function') {
+    Core.releaseInstance = function (core) {
+      const record = byCore.get(core)
+      if (record && record.state.dead) releasedDead++
+      return savedRelease.apply(this, arguments)
+    }
+  }
+
+  return {
+    arm () {
+      armed = true
+    },
+    whenFired () {
+      return firePromise
+    },
+    restore () {
+      if (restored) return
+      restored = true
+      Core.createInstance = savedCreate
+      Core.releaseInstance = savedRelease
+      for (const record of records) {
+        record.core.exp = record.original
+      }
+      records.length = 0
+    },
+    get fired () { return fired },
+    get reuses () { return reuses },
+    get releasedDead () { return releasedDead },
+  }
+}
+
 function createReporter () {
   const failures = []
   let checks = 0
@@ -170,5 +259,6 @@ module.exports = {
   expectedDecodedError,
   compareErrors,
   expectStreamEnd,
+  installExportTrap,
   createReporter,
 }

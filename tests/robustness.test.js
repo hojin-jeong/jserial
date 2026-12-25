@@ -10,6 +10,8 @@ const { isDeepStrictEqual } = require('node:util')
 
 const Core = require('../lib/core')
 const LZ4 = require('../lib/lz4')
+const BaseFrameProcessor = require('../lib/stream')
+const { installExportTrap } = require('./core-helpers')
 
 // Observe WASM memory only during the bounded-memory workload.
 const originalCreateInstance = Core.createInstance
@@ -1517,29 +1519,34 @@ async function testBigIntBoundaryStreams () {
   }
 }
 
-function installThrowOnce (method, message) {
-  const proto = Core.CoreInstance.prototype
-  const saved = proto[method]
-  let fired = false
-  proto[method] = function (...args) {
-    if (!fired) {
-      fired = true
-      this.trapped = true
-      throw new WebAssembly.RuntimeError(message)
-    }
-    return saved.apply(this, args)
-  }
-  return () => {
-    proto[method] = saved
-  }
-}
-
 async function settlePromise (promise, label) {
   try {
     return { state: 'fulfilled', value: await withTimeout(promise, READ_TIMEOUT_MS, label) }
   } catch (error) {
-    return { state: 'rejected', error }
+    const state = error instanceof Error && error.message.includes(`${label} timed out after`)
+      ? 'timeout'
+      : 'rejected'
+    return { state, error }
   }
+}
+
+async function expectTrapOutcome (operation, label, message) {
+  const outcome = await settlePromise(Promise.resolve().then(operation), label)
+  check(`${label} rejects`,
+    outcome.state === 'rejected' && isWasmTrap(outcome.error) &&
+      outcome.error.message.includes(message),
+    outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+  return outcome
+}
+
+function chunkSink (chunks) {
+  return new Writable({
+    highWaterMark: 1 << 20,
+    write (chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk))
+      callback()
+    },
+  })
 }
 
 async function verifyRecoveredChunks (chunks, expected, context) {
@@ -1551,279 +1558,398 @@ async function verifyRecoveredChunks (chunks, expected, context) {
     `got ${values.map(valueText).join(', ')}; errors=${errors.map((e) => e.message).join(', ')}`)
 }
 
-async function testCoreTrapRecovery (namespace) {
-  const serializer = new Json({ options: { copyBuffers: true } })
+async function trapFrameStream (trap, label, message, secondValue, options) {
+  const setup = new Json()
+  let firstFrame
+  let secondFrame
   try {
-    let restore = installThrowOnce('encodeValue', 'serializer trap')
-    let outcome
-    try {
-      outcome = await settlePromise(Promise.resolve().then(() => serializer.serialize({ drop: 1 })), 'serializer trap')
-    } finally {
-      restore()
+    firstFrame = setup.serialize({ drop: 1 })
+    secondFrame = setup.serialize(secondValue)
+  } finally {
+    try { setup.destroy() } catch {}
+  }
+  const transport = new EventEmitter()
+  transport.write = () => true
+  transport.destroy = () => {}
+  const errors = []
+  transport.on('error', (err) => errors.push(err))
+  const serializer = new Json(options)
+  const stream = Json.createFrameStream(serializer, transport)
+  try {
+    trap.arm()
+    transport.emit('data', firstFrame)
+    check(`${label} trap reported`,
+      errors.length === 1 && isWasmTrap(errors[0]) && errors[0].message.includes(message),
+      `got ${errors.length} errors: ${errors.map(valueText).join(', ')}`)
+    transport.emit('data', secondFrame)
+    check(`${label} no reuse error`, errors.length === 1,
+      `got ${errors.length} errors: ${errors.map(valueText).join(', ')}`)
+    if (errors.length === 1) {
+      const got = await withTimeout(stream.read(), READ_TIMEOUT_MS, `${label} read`)
+      check(`${label} recovered`, isDeepStrictEqual(got, secondValue), valueText(got))
     }
-    check('serializer trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
-      outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
-    const frame = serializer.serialize({ keep: 1, text: 'after trap' })
-    check('serializer after trap', !(frame instanceof Error), valueText(frame))
-    const got = serializer.deserialize(frame)
-    check('serializer after trap decode', isDeepStrictEqual(got, { keep: 1, text: 'after trap' }), valueText(got))
-  } catch (err) {
-    if (!noteTrap('serializer-trap', err)) fail('serializer-trap', err)
   } finally {
     try { serializer.destroy() } catch {}
+    try { transport.destroy() } catch {}
   }
+}
 
-  const dictNamespace = `${namespace}-trap-dict`
-  try {
-    const dict = new Json({ namespace: dictNamespace })
-    try {
-      const value = { alpha: 1, beta: { gamma: 2 }, text: 'dictionary trap' }
-      const dictFrame = dict.serializeWithDictionary(value)
-      check('dict warm frame', Buffer.isBuffer(dictFrame), valueText(dictFrame))
-      let restore = installThrowOnce('decodeValue', 'dict decode trap')
-      let outcome
+async function testCoreTrapRecovery (namespace) {
+  const withDict = (suffix, fn) => {
+    const ns = `${namespace}-${suffix}`
+    return async (trap, label, message) => {
       try {
-        outcome = await settlePromise(Promise.resolve().then(() => dict.deserializeWithDictionary(dictFrame)), 'dict decode trap')
+        await fn(trap, label, message, ns)
       } finally {
-        restore()
+        Fs.rmSync(dictionaryDir(ns), { recursive: true, force: true })
       }
-      check('dict decode trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
-        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
-      const decoded = dict.deserializeWithDictionary(dictFrame)
-      check('dict decode after trap', isDeepStrictEqual(decoded, value), valueText(decoded))
-      restore = installThrowOnce('encodeValue', 'dict encode trap')
-      try {
-        outcome = await settlePromise(Promise.resolve().then(() => dict.serializeWithDictionary({ alpha: 2 })), 'dict encode trap')
-      } finally {
-        restore()
-      }
-      check('dict encode trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
-        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
-      const nextFrame = dict.serializeWithDictionary({ alpha: 3 })
-      const next = dict.deserializeWithDictionary(nextFrame)
-      check('dict after encode trap', isDeepStrictEqual(next, { alpha: 3 }), valueText(next))
-    } finally {
-      try { dict.destroy() } catch {}
     }
-  } catch (err) {
-    if (!noteTrap('dictionary-trap', err)) fail('dictionary-trap', err)
-  } finally {
-    Fs.rmSync(dictionaryDir(dictNamespace), { recursive: true, force: true })
   }
-
-  {
-    const transport = new PassThrough({ highWaterMark: 1 << 20 })
-    const errors = []
-    transport.on('error', (err) => errors.push(err))
-    const streamSerializer = new Json({ options: { copyBuffers: true } })
-    const stream = Json.createFrameStream(streamSerializer, transport)
+  const blockCase = (fn, flushInterval = 0) => async (trap, label, message) => {
+    const chunks = []
+    const sink = chunkSink(chunks)
+    const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval })
     try {
-      const restore = installThrowOnce('encodeValue', 'frame write trap')
-      let outcome
-      try {
-        outcome = await settlePromise(stream.write({ drop: 1 }), 'frame write trap')
-      } finally {
-        restore()
-      }
-      check('frame write trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
-        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
-      await withTimeout(stream.write({ keep: 2 }), READ_TIMEOUT_MS, 'frame keep write')
-      const keep = await withTimeout(stream.read(), READ_TIMEOUT_MS, 'frame keep read')
-      check('frame after write trap', isDeepStrictEqual(keep, { keep: 2 }), valueText(keep))
-
-      const badFrame = streamSerializer.serialize({ drop: 3 })
-      const restoreRead = installThrowOnce('decodeValue', 'frame read trap')
-      try {
-        transport.write(badFrame)
-        await new Promise((resolve) => setImmediate(resolve))
-      } finally {
-        restoreRead()
-      }
-      check('frame read trap reported', errors.length === 1 && isWasmTrap(errors[0]),
-        `got ${errors.length} errors: ${errors.map(valueText).join(', ')}`)
-      const goodFrame = streamSerializer.serialize({ keep: 4 })
-      transport.write(goodFrame)
-      const afterRead = await withTimeout(stream.read(), READ_TIMEOUT_MS, 'frame after read trap')
-      check('frame after read trap', isDeepStrictEqual(afterRead, { keep: 4 }), valueText(afterRead))
-    } catch (err) {
-      if (!noteTrap('frame-stream-trap', err)) fail('frame-stream-trap', err)
+      await fn(trap, label, message, writer, chunks)
     } finally {
-      try { transport.destroy() } catch {}
-      try { streamSerializer.destroy() } catch {}
+      try { writer.destroy() } catch {}
+      try { sink.destroy() } catch {}
+    }
+  }
+  const cases = [
+    {
+      label: 'trap-serialize-encode',
+      exportName: 'js_encode',
+      message: 'serialize trap',
+      async run (trap, label, message) {
+        const serializer = new Json()
+        try {
+          trap.arm()
+          await expectTrapOutcome(() => serializer.serialize({ drop: 1 }), label, message)
+          const frame = serializer.serialize({ keep: 1, text: 'after trap' })
+          const got = serializer.deserialize(frame)
+          check(`${label} recovered`,
+            !(frame instanceof Error) && isDeepStrictEqual(got, { keep: 1, text: 'after trap' }),
+            `${valueText(frame)} -> ${valueText(got)}`)
+        } finally {
+          try { serializer.destroy() } catch {}
+        }
+      },
+    },
+    {
+      label: 'trap-serialize-decode',
+      exportName: 'js_decode',
+      message: 'deserialize trap',
+      async run (trap, label, message) {
+        const setup = new Json()
+        let frame
+        try {
+          frame = setup.serialize({ keep: 2, text: 'after decode trap' })
+        } finally {
+          try { setup.destroy() } catch {}
+        }
+        const serializer = new Json()
+        try {
+          trap.arm()
+          await expectTrapOutcome(() => serializer.deserialize(frame), label, message)
+          const got = serializer.deserialize(frame)
+          check(`${label} recovered`,
+            isDeepStrictEqual(got, { keep: 2, text: 'after decode trap' }), valueText(got))
+        } finally {
+          try { serializer.destroy() } catch {}
+        }
+      },
+    },
+    {
+      label: 'trap-dict-encode',
+      exportName: 'js_encode_with_dict',
+      message: 'dict encode trap',
+      run: withDict('dict-encode', async (trap, label, message, ns) => {
+        const dict = new Json({ namespace: ns })
+        try {
+          trap.arm()
+          await expectTrapOutcome(
+            () => dict.serializeWithDictionary({ alpha: 1, beta: { gamma: 2 }, text: 'dictionary trap' }),
+            label, message)
+          const frame = dict.serializeWithDictionary({ alpha: 3 })
+          const got = dict.deserializeWithDictionary(frame)
+          check(`${label} recovered`, isDeepStrictEqual(got, { alpha: 3 }), valueText(got))
+        } finally {
+          try { dict.destroy() } catch {}
+        }
+      }),
+    },
+    {
+      label: 'trap-dict-decode',
+      exportName: 'js_decode_with_dict',
+      message: 'dict decode trap',
+      run: withDict('dict-decode', async (trap, label, message, ns) => {
+        const value = { alpha: 1, beta: { gamma: 2 }, text: 'dictionary trap' }
+        const setup = new Json({ namespace: ns })
+        let frame
+        try {
+          frame = setup.serializeWithDictionary(value)
+        } finally {
+          try { setup.destroy() } catch {}
+        }
+        const dict = new Json({ namespace: ns })
+        try {
+          trap.arm()
+          await expectTrapOutcome(() => dict.deserializeWithDictionary(frame), label, message)
+          const decoded = dict.deserializeWithDictionary(frame)
+          check(`${label} recovered`, isDeepStrictEqual(decoded, value), valueText(decoded))
+          const next = dict.deserializeWithDictionary(dict.serializeWithDictionary({ alpha: 3 }))
+          check(`${label} next`, isDeepStrictEqual(next, { alpha: 3 }), valueText(next))
+        } finally {
+          try { dict.destroy() } catch {}
+        }
+      }),
+    },
+    {
+      label: 'trap-dict-load',
+      exportName: 'js_dict_load',
+      message: 'dict load trap',
+      run: withDict('dict-load', async (trap, label, message, ns) => {
+        const setup = new Json({ namespace: ns })
+        try {
+          setup.serializeWithDictionary({ alpha: 1, beta: { gamma: 2 } })
+        } finally {
+          try { setup.destroy() } catch {}
+        }
+        const dict = new Json({ namespace: ns })
+        try {
+          trap.arm()
+          await expectTrapOutcome(() => dict.serializeWithDictionary({ alpha: 2 }), label, message)
+          const frame = dict.serializeWithDictionary({ alpha: 3 })
+          const got = dict.deserializeWithDictionary(frame)
+          check(`${label} recovered`, isDeepStrictEqual(got, { alpha: 3 }), valueText(got))
+        } finally {
+          try { dict.destroy() } catch {}
+        }
+      }),
+    },
+    {
+      label: 'trap-dict-save',
+      exportName: 'js_dict_save',
+      message: 'dict save trap',
+      run: withDict('dict-save', async (trap, label, message, ns) => {
+        const dict = new Json({ namespace: ns })
+        try {
+          trap.arm()
+          await expectTrapOutcome(
+            () => dict.serializeWithDictionary({ alpha: 1, beta: { gamma: 2 } }),
+            label, message)
+          const frame = dict.serializeWithDictionary({ alpha: 2 })
+          const got = dict.deserializeWithDictionary(frame)
+          check(`${label} recovered`, isDeepStrictEqual(got, { alpha: 2 }), valueText(got))
+        } finally {
+          try { dict.destroy() } catch {}
+        }
+      }),
+    },
+    {
+      label: 'trap-frame-header',
+      exportName: 'js_frame_header',
+      message: 'frame header trap',
+      async run (trap, label, message) {
+        const setup = new Json()
+        let frame
+        try {
+          frame = setup.serialize({ keep: 5, text: 'header' })
+        } finally {
+          try { setup.destroy() } catch {}
+        }
+        const serializer = new Json()
+        const processor = new BaseFrameProcessor(serializer)
+        try {
+          trap.arm()
+          await expectTrapOutcome(() => processor.parseHeader(frame), label, message)
+          const total = processor.parseHeader(frame)
+          check(`${label} recovered`, total === frame.length, `${valueText(total)} vs ${frame.length}`)
+        } finally {
+          try { serializer.destroy() } catch {}
+        }
+      },
+    },
+    {
+      label: 'trap-frame-feed',
+      exportName: 'js_frame_feed',
+      message: 'frame feed trap',
+      run: (trap, label, message) => trapFrameStream(trap, label, message, { keep: 6 }, undefined),
+    },
+    {
+      label: 'trap-frame-next',
+      exportName: 'js_frame_next',
+      message: 'frame next trap',
+      run: (trap, label, message) => trapFrameStream(trap, label, message, { keep: 7 }, undefined),
+    },
+    {
+      label: 'trap-frame-next-raw',
+      exportName: 'js_frame_next_raw',
+      message: 'frame raw trap',
+      run: (trap, label, message) => trapFrameStream(trap, label, message, { keep: 8 }, { options: { copyBuffers: true } }),
+    },
+    {
+      label: 'trap-fallback-compress',
+      exportName: 'compress_with_header',
+      message: 'fallback compress trap',
+      async run (trap, label, message) {
+        const serializer = new Json({ options: { useRecords: false } })
+        try {
+          trap.arm()
+          await expectTrapOutcome(() => serializer.serialize({ drop: 1 }), label, message)
+          const frame = serializer.serialize({ keep: 9, text: 'fallback' })
+          const got = serializer.deserialize(frame)
+          check(`${label} recovered`,
+            frame instanceof Uint8Array && isDeepStrictEqual(got, { keep: 9, text: 'fallback' }),
+            `${valueText(frame)} -> ${valueText(got)}`)
+        } finally {
+          try { serializer.destroy() } catch {}
+        }
+      },
+    },
+    {
+      label: 'trap-fallback-decompress',
+      exportName: 'decompress_with_header',
+      message: 'fallback decompress trap',
+      async run (trap, label, message) {
+        const serializer = new Json({ options: { useRecords: false } })
+        try {
+          const frame = serializer.serialize({ keep: 10, text: 'fallback' })
+          trap.arm()
+          await expectTrapOutcome(() => serializer.deserialize(frame), label, message)
+          const got = serializer.deserialize(frame)
+          check(`${label} recovered`,
+            isDeepStrictEqual(got, { keep: 10, text: 'fallback' }), valueText(got))
+        } finally {
+          try { serializer.destroy() } catch {}
+        }
+      },
+    },
+    {
+      label: 'trap-block-commit',
+      exportName: 'js_seq_pack_many',
+      message: 'commit trap',
+      run: blockCase(async (trap, label, message, writer, chunks) => {
+        await withTimeout(writer.write({ drop: 1 }), READ_TIMEOUT_MS, `${label} write`)
+        trap.arm()
+        await expectTrapOutcome(() => writer.flush(), label, message)
+        await withTimeout(writer.write({ keep: 2 }), READ_TIMEOUT_MS, `${label} keep write`)
+        await withTimeout(writer.flush(), READ_TIMEOUT_MS, `${label} keep flush`)
+        await verifyRecoveredChunks(chunks, [{ keep: 2 }], label)
+      }),
+    },
+    {
+      label: 'trap-block-flush',
+      exportName: 'js_seq_flush',
+      message: 'flush trap',
+      run: blockCase(async (trap, label, message, writer, chunks) => {
+        await withTimeout(writer.write({ drop: 3 }), READ_TIMEOUT_MS, `${label} write`)
+        trap.arm()
+        await expectTrapOutcome(() => writer.flush(), label, message)
+        await withTimeout(writer.write({ keep: 4 }), READ_TIMEOUT_MS, `${label} keep write`)
+        await withTimeout(writer.flush(), READ_TIMEOUT_MS, `${label} keep flush`)
+        await verifyRecoveredChunks(chunks, [{ keep: 4 }], label)
+      }),
+    },
+    {
+      label: 'trap-block-writeV',
+      exportName: 'js_seq_pack_many',
+      message: 'writeV trap',
+      run: blockCase(async (trap, label, message, writer, chunks) => {
+        trap.arm()
+        await expectTrapOutcome(() => writer.writeV([{ drop: 5 }]), label, message)
+        await withTimeout(writer.write({ keep: 6 }), READ_TIMEOUT_MS, `${label} keep write`)
+        await withTimeout(writer.flush(), READ_TIMEOUT_MS, `${label} keep flush`)
+        await verifyRecoveredChunks(chunks, [{ keep: 6 }], label)
+      }),
+    },
+    {
+      label: 'trap-nested-spare',
+      exportName: 'js_seq_pack_many',
+      message: 'spare trap',
+      run: blockCase(async (trap, label, message, writer, chunks) => {
+        let nested = null
+        trap.arm()
+        const outer = await settlePromise(writer.write({
+          get x () {
+            nested = writer.write('inner')
+            nested.catch(() => {})
+            return 5
+          },
+        }), `${label} outer`)
+        check(`${label} outer fulfilled`, outer.state === 'fulfilled',
+          outer.state === 'fulfilled' ? 'ok' : valueText(outer.error))
+        const nestedOutcome = await settlePromise(nested, `${label} nested`)
+        check(`${label} nested rejected`,
+          nestedOutcome.state === 'rejected' && isWasmTrap(nestedOutcome.error) &&
+            nestedOutcome.error.message.includes(message),
+          nestedOutcome.state === 'rejected' ? valueText(nestedOutcome.error) : `state=${nestedOutcome.state}`)
+        await withTimeout(writer.write({ after: 12 }), READ_TIMEOUT_MS, `${label} write after`)
+        await withTimeout(writer.flush(), READ_TIMEOUT_MS, `${label} flush after`)
+        await verifyRecoveredChunks(chunks, [{ x: 5 }, { after: 12 }], label)
+      }),
+    },
+    {
+      label: 'trap-timer-flush',
+      exportName: 'js_seq_flush',
+      message: 'timer trap',
+      run: blockCase(async (trap, label, message, writer, chunks) => {
+        trap.arm()
+        await withTimeout(writer.write({ drop: 9 }), READ_TIMEOUT_MS, `${label} write`)
+        await withTimeout(trap.whenFired(), READ_TIMEOUT_MS, `${label} fired`)
+        await new Promise((resolve) => setImmediate(resolve))
+        check(`${label} no chunk`, chunks.length === 0, `got ${chunks.length} chunks`)
+        const outcome = await settlePromise(writer.write({ ignored: 10 }), `${label} consume`)
+        check(`${label} reported once`,
+          outcome.state === 'rejected' && isWasmTrap(outcome.error) &&
+            outcome.error.message.includes(message),
+          outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+        await withTimeout(writer.write({ keep: 11 }), READ_TIMEOUT_MS, `${label} keep write`)
+        await withTimeout(writer.flush(), READ_TIMEOUT_MS, `${label} keep flush`)
+        await verifyRecoveredChunks(chunks, [{ keep: 11 }], label)
+      }, 10),
+    },
+  ]
+
+  for (const row of cases) {
+    const trap = installExportTrap(Core, row.exportName, row.message)
+    try {
+      await row.run(trap, row.label, row.message)
+      check(`${row.label} trap fired`, trap.fired, `target ${row.exportName} did not run`)
+      check(`${row.label} dead core reused`, trap.reuses === 0, `reused ${trap.reuses} time(s)`)
+      check(`${row.label} dead core released`, trap.releasedDead === 0,
+        `released ${trap.releasedDead} dead core(s)`)
+    } catch (err) {
+      if (!noteTrap(row.label, err)) fail(row.label, err)
+    } finally {
+      trap.restore()
     }
   }
 
   {
     const chunks = []
-    const sink = new Writable({
-      highWaterMark: 1 << 20,
-      write (chunk, encoding, callback) {
-        chunks.push(Buffer.from(chunk))
-        callback()
-      },
-    })
+    const sink = chunkSink(chunks)
     const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+    const proto = Core.CoreInstance.prototype
+    const savedEncode = proto.encodeValues
     try {
-      await withTimeout(writer.write({ drop: 1 }), READ_TIMEOUT_MS, 'send commit write')
-      let restore = installThrowOnce('seqCommitPending', 'send commit trap')
-      let outcome
-      try {
-        outcome = await settlePromise(writer.flush(), 'send commit trap')
-      } finally {
-        restore()
-      }
-      check('send commit trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
-        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
-      await withTimeout(writer.write({ keep: 2 }), READ_TIMEOUT_MS, 'send commit keep write')
-      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'send commit keep flush')
-      await verifyRecoveredChunks(chunks, [{ keep: 2 }], 'send-commit-recovery')
-
-      chunks.length = 0
-      await withTimeout(writer.write({ drop: 3 }), READ_TIMEOUT_MS, 'send flush write')
-      restore = installThrowOnce('seqFlush', 'send flush trap')
-      try {
-        outcome = await settlePromise(writer.flush(), 'send flush trap')
-      } finally {
-        restore()
-      }
-      check('send flush trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
-        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
-      await withTimeout(writer.write({ keep: 4 }), READ_TIMEOUT_MS, 'send flush keep write')
-      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'send flush keep flush')
-      await verifyRecoveredChunks(chunks, [{ keep: 4 }], 'send-flush-recovery')
-
-      chunks.length = 0
-      restore = installThrowOnce('encodeValues', 'send writeV trap')
-      try {
-        outcome = await settlePromise(writer.writeV([{ drop: 5 }]), 'send writeV trap')
-      } finally {
-        restore()
-      }
-      check('send writeV trap rejects', outcome.state === 'rejected' && isWasmTrap(outcome.error),
-        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
-      await withTimeout(writer.write({ keep: 6 }), READ_TIMEOUT_MS, 'send writeV keep write')
-      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'send writeV keep flush')
-      await verifyRecoveredChunks(chunks, [{ keep: 6 }], 'send-writeV-recovery')
-
-      chunks.length = 0
-      const proto = Core.CoreInstance.prototype
-      const savedEncode = proto.encodeValues
       proto.encodeValues = function () {
         this.reset()
         return { status: 1, over: false }
       }
-      try {
-        outcome = await settlePromise(writer.writeV([{ drop: 7 }]), 'send writeV status')
-      } finally {
-        proto.encodeValues = savedEncode
-      }
+      const outcome = await settlePromise(writer.writeV([{ drop: 7 }]), 'send writeV status')
       check('send writeV status rejects', outcome.state === 'rejected' && outcome.error instanceof Error &&
         outcome.error.message === 'Serialization failed',
-      outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      proto.encodeValues = savedEncode
       await withTimeout(writer.write({ keep: 8 }), READ_TIMEOUT_MS, 'send writeV status keep write')
       await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'send writeV status keep flush')
       await verifyRecoveredChunks(chunks, [{ keep: 8 }], 'send-writeV-status-recovery')
     } catch (err) {
       if (!noteTrap('send-trap', err)) fail('send-trap', err)
     } finally {
-      try { writer.destroy() } catch {}
-      try { sink.destroy() } catch {}
-    }
-  }
-
-  {
-    const chunks = []
-    const sink = new Writable({
-      highWaterMark: 1 << 20,
-      write (chunk, encoding, callback) {
-        chunks.push(Buffer.from(chunk))
-        callback()
-      },
-    })
-    const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 10 })
-    const proto = Core.CoreInstance.prototype
-    try {
-      await withTimeout(writer.write({ drop: 9 }), READ_TIMEOUT_MS, 'timer write')
-      let firedResolve
-      const fired = new Promise((resolve) => { firedResolve = resolve })
-      const savedFlush = proto.seqFlush
-      let first = true
-      proto.seqFlush = function (...args) {
-        if (first) {
-          first = false
-          firedResolve()
-          this.trapped = true
-          throw new WebAssembly.RuntimeError('timer flush trap')
-        }
-        return savedFlush.apply(this, args)
-      }
-      try {
-        await withTimeout(fired, READ_TIMEOUT_MS, 'timer flush fired')
-        await new Promise((resolve) => setImmediate(resolve))
-      } finally {
-        proto.seqFlush = savedFlush
-      }
-      check('timer trap no chunk', chunks.length === 0, `got ${chunks.length} chunks`)
-      const outcome = await settlePromise(writer.write({ ignored: 10 }), 'timer consume')
-      check('timer error consumed once', outcome.state === 'rejected' && isWasmTrap(outcome.error),
-        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
-      await withTimeout(writer.write({ keep: 11 }), READ_TIMEOUT_MS, 'timer keep write')
-      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'timer keep flush')
-      await verifyRecoveredChunks(chunks, [{ keep: 11 }], 'timer-recovery')
-    } catch (err) {
-      if (!noteTrap('timer-trap', err)) fail('timer-trap', err)
-    } finally {
-      try { writer.destroy() } catch {}
-      try { sink.destroy() } catch {}
-    }
-  }
-
-  {
-    const chunks = []
-    const sink = new Writable({
-      highWaterMark: 1 << 20,
-      write (chunk, encoding, callback) {
-        chunks.push(Buffer.from(chunk))
-        callback()
-      },
-    })
-    const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
-    const proto = Core.CoreInstance.prototype
-    let trapped = null
-    let released = false
-    const savedEncode = proto.encodeValues
-    const savedRelease = Core.releaseInstance
-    proto.encodeValues = function () {
-      trapped = this
-      this.trapped = true
-      throw new WebAssembly.RuntimeError('nested spare trap')
-    }
-    Core.releaseInstance = function (instance) {
-      if (instance === trapped) released = true
-      return savedRelease.call(this, instance)
-    }
-    try {
-      let nested = null
-      await withTimeout(writer.write({
-        get x () {
-          nested = writer.write('inner')
-          nested.catch(() => {})
-          return 5
-        },
-      }), READ_TIMEOUT_MS, 'nested spare outer')
       proto.encodeValues = savedEncode
-      const outcome = await settlePromise(nested, 'nested spare')
-      check('nested spare rejected', outcome.state === 'rejected' && isWasmTrap(outcome.error),
-        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
-      check('nested spare dropped', !released, 'trapped spare core was released to the pool')
-      await withTimeout(writer.write({ after: 12 }), READ_TIMEOUT_MS, 'nested spare after')
-      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'nested spare flush')
-      await verifyRecoveredChunks(chunks, [{ x: 5 }, { after: 12 }], 'nested-spare-recovery')
-    } catch (err) {
-      if (!noteTrap('nested-spare', err)) fail('nested-spare', err)
-    } finally {
-      proto.encodeValues = savedEncode
-      Core.releaseInstance = savedRelease
       try { writer.destroy() } catch {}
       try { sink.destroy() } catch {}
     }
