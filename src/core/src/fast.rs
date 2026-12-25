@@ -1,9 +1,9 @@
 //! Fast msgpack -> tape decode loop for the common value stream.
 //!
 //! The loop writes straight into pre-reserved tape lanes. Bounds:
-//! * every consumed value emits at most one word per input byte (a `BIN_REF`
-//!   emits three words for at least 258 input bytes), so `w` reserves
-//!   `end + 1` words;
+//! * every consumed value emits at most one word per input byte (`BIN_REF`
+//!   and `SCALAR_REC` emit three words for at least three or sixteen input
+//!   bytes), so `w` reserves `end + 1` words;
 //! * an `F64` lane entry requires a token of at least five input bytes
 //!   (`0xca`, `0xcb`, `0xce`, or `0xd2` outside the 28-bit range), so `f`
 //!   reserves `end / 5 + 2` entries;
@@ -22,7 +22,9 @@
 //! keys and values still emit at most one word per input byte. A `WIDE_REC`
 //! emits `n + 2` words before its `n` values for at least `n + 4` input bytes
 //! (the 3-byte token, the key array header and `n` key headers), so the same
-//! bound holds for both.
+//! bound holds for both. A `BIN_ARR` with at least one payload byte emits no
+//! more words than the input bytes it consumes, and a `BIG_ARR` emits three
+//! words for at least ten input bytes.
 
 use crate::bigint;
 use crate::date;
@@ -858,6 +860,51 @@ fn resolve_dict_record(
     Ok((resolve_slot(shapes, slot)?, count))
 }
 
+/// Check whether the next `count` msgpack values are all scalar integers
+/// represented by fixint, `0xcc`, `0xcd` or `0xce`. Returns the byte after the
+/// last value, or `None` to let the ordinary fast path decode this record.
+///
+/// Safety: `src` must be valid for reads through `end`.
+unsafe fn scan_scalar_record(
+    src: *const u8,
+    p: usize,
+    end: usize,
+    count: usize,
+) -> R<Option<usize>> {
+    let mut q = p;
+    let mut n = count;
+    while n > 0 {
+        if q >= end {
+            return Err(E_EOF);
+        }
+        let s = *src.add(q);
+        match s {
+            0x00..=0x3f | 0xe0..=0xff => q += 1,
+            0xcc => {
+                if end - q < 2 {
+                    return Err(E_EOF);
+                }
+                q += 2;
+            }
+            0xcd => {
+                if end - q < 3 {
+                    return Err(E_EOF);
+                }
+                q += 3;
+            }
+            0xce => {
+                if end - q < 5 {
+                    return Err(E_EOF);
+                }
+                q += 5;
+            }
+            _ => return Ok(None),
+        }
+        n -= 1;
+    }
+    Ok(Some(q))
+}
+
 /// Safety: lane pointers are writable for the reservations made in
 /// `decode_root`; every `from_raw_parts` slice below is bounded by `end`
 /// (`need!` checks the length before taking it), and `mp` does not overlap
@@ -961,6 +1008,33 @@ unsafe fn fast_loop(
                     p += 1 - $at;
                     true
                 }
+                0xcc => {
+                    need!(2 - $at);
+                    let v = *src.add(p + 1 - $at) as u32;
+                    emit!((v << 4) | INT);
+                    p += 2 - $at;
+                    true
+                }
+                0xcd => {
+                    need!(3 - $at);
+                    let v = be16(src, p + 1 - $at) as u32;
+                    emit!((v << 4) | INT);
+                    p += 3 - $at;
+                    true
+                }
+                0xce => {
+                    need!(5 - $at);
+                    let v = be32(src, p + 1 - $at);
+                    if v < (1 << 27) {
+                        emit!((v << 4) | INT);
+                    } else {
+                        emit!(F64);
+                        *f0.add(fi) = v as f64;
+                        fi += 1;
+                    }
+                    p += 5 - $at;
+                    true
+                }
                 0xc0 => {
                     emit!(NULL);
                     p += 1 - $at;
@@ -990,6 +1064,134 @@ unsafe fn fast_loop(
                 }
                 _ => false,
             }
+        }};
+    }
+    macro_rules! try_bin_ref {
+        ($t:expr) => {{
+            let t: u8 = $t;
+            if bin_refs && (t == 0xc4 || t == 0xc5) {
+                let (hdr, len) = if t == 0xc4 {
+                    need!(1);
+                    (2usize, *src.add(p + 1) as usize)
+                } else {
+                    need!(2);
+                    (3usize, be16(src, p + 1) as usize)
+                };
+                if len >= BIN_REF_MIN {
+                    need!(hdr + len);
+                    emit!(word(TYPED, BIN_REF));
+                    emit!(len as u32);
+                    // Safety: wasm32 offset of the payload inside `mp`,
+                    // which outlives the tape for the JS reader.
+                    emit!(src.add(p + hdr) as usize as u32);
+                    p += hdr + len;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }};
+    }
+    macro_rules! try_bin_array {
+        ($n:expr) => {{
+            let n: usize = $n;
+            let mut ok = bin_refs && n > 0 && p < end && matches!(*src.add(p), 0xc4 | 0xc5 | 0xc6);
+            if ok {
+                let w_start = wi;
+                emit!(word(TYPED, BIN_ARR));
+                emit!(n as u32);
+                let mut q = p;
+                let mut total = 0usize;
+                for _ in 0..n {
+                    if q >= end {
+                        ok = false;
+                        break;
+                    }
+                    let t = *src.add(q);
+                    q += 1;
+                    let len = match t {
+                        0xc4 => {
+                            if end - q < 1 {
+                                ok = false;
+                                break;
+                            }
+                            let v = *src.add(q) as usize;
+                            q += 1;
+                            v
+                        }
+                        0xc5 => {
+                            if end - q < 2 {
+                                ok = false;
+                                break;
+                            }
+                            let v = be16(src, q) as usize;
+                            q += 2;
+                            v
+                        }
+                        _ => {
+                            if end - q < 4 {
+                                ok = false;
+                                break;
+                            }
+                            let v = be32(src, q) as usize;
+                            q += 4;
+                            v
+                        }
+                    };
+                    if len > MAX_PAYLOAD || len > end - q {
+                        ok = false;
+                        break;
+                    }
+                    total = match total.checked_add(len) {
+                        Some(v) => v,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    emit!(len as u32);
+                    // Safety: wasm32 offset of the payload inside `mp`,
+                    // which outlives the tape for the JS reader.
+                    emit!(src.add(q) as usize as u32);
+                    q += len;
+                }
+                if ok && total == 0 {
+                    ok = false;
+                }
+                if ok {
+                    p = q;
+                } else {
+                    wi = w_start;
+                }
+            }
+            ok
+        }};
+    }
+    macro_rules! try_big_array {
+        ($n:expr) => {{
+            let n: usize = $n;
+            let mut ok = n > 0 && p < end && *src.add(p) == 0xd3;
+            if ok {
+                let mut q = p;
+                for _ in 0..n {
+                    if q >= end || *src.add(q) != 0xd3 || end - q < 9 {
+                        ok = false;
+                        break;
+                    }
+                    q += 9;
+                }
+                if ok {
+                    emit!(word(TYPED, BIG_ARR));
+                    emit!(n as u32);
+                    // Safety: wasm32 offset of the first payload inside `mp`,
+                    // which outlives the tape for the JS reader.
+                    emit!(src.add(p + 1) as usize as u32);
+                    p = q;
+                }
+            }
+            ok
         }};
     }
     macro_rules! array_items {
@@ -1123,6 +1325,18 @@ unsafe fn fast_loop(
                                 slots.set((t & 0x3f) as usize, id, count);
                             }
                         }
+                        if shape_id < WIDE_SHAPE && count >= 16 {
+                            if let Some(q) = scan_scalar_record(src, p + 1, end, count as usize)? {
+                                emit!(word(TYPED, SCALAR_REC));
+                                emit!(shape_id);
+                                // Safety: wasm32 offset of the record's scalar
+                                // bytes in the unpacked msgpack buffer.
+                                emit!(src.add(p + 1) as usize as u32);
+                                p = q;
+                                left -= 1;
+                                continue;
+                            }
+                        }
                         emit!(word(OBJ, shape_id as usize));
                         p += 1;
                         left = match left
@@ -1149,6 +1363,10 @@ unsafe fn fast_loop(
                     }
                 }
                 if scalar!(t, 0) {
+                    left -= 1;
+                    continue;
+                }
+                if try_bin_ref!(t) {
                     left -= 1;
                     continue;
                 }
@@ -1287,7 +1505,13 @@ unsafe fn fast_loop(
             } else if t < 0x40 {
                 emit!(((t as u32) << 4) | INT);
             } else if t < 0x80 {
-                if let Some((mut shape_id, count)) = slots.get((t & 0x3f) as usize) {
+                let found = match slots.get((t & 0x3f) as usize) {
+                    Some(pair) => Some(pair),
+                    None => resolve_record_fast(
+                        t, mode, shapes, seq_dec, dict, dict_dec, &mut slots, bin_refs,
+                    )?,
+                };
+                if let Some((mut shape_id, count)) = found {
                     if shape_id >= WIDE_SHAPE
                         && (shape_id & WIDE_SLOT) == 0
                         && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
@@ -1300,18 +1524,24 @@ unsafe fn fast_loop(
                             slots.set((t & 0x3f) as usize, id, count);
                         }
                     }
-                    emit!(word(OBJ, shape_id as usize));
-                    add = count as u64;
-                } else {
-                    match resolve_record_fast(
-                        t, mode, shapes, seq_dec, dict, dict_dec, &mut slots, bin_refs,
-                    )? {
-                        Some((shape_id, count)) => {
-                            emit!(word(OBJ, shape_id as usize));
-                            add = count as u64;
+                    let mut raw = false;
+                    if shape_id < WIDE_SHAPE && count >= 16 {
+                        if let Some(q) = scan_scalar_record(src, p, end, count as usize)? {
+                            emit!(word(TYPED, SCALAR_REC));
+                            emit!(shape_id);
+                            // Safety: wasm32 offset of the record's scalar
+                            // bytes in the unpacked msgpack buffer.
+                            emit!(src.add(p) as usize as u32);
+                            p = q;
+                            raw = true;
                         }
-                        None => emit!(((t as u32) << 4) | INT),
                     }
+                    if !raw {
+                        emit!(word(OBJ, shape_id as usize));
+                        add = count as u64;
+                    }
+                } else {
+                    emit!(((t as u32) << 4) | INT);
                 }
             } else if scalar!(t, 1) {
             } else {
@@ -1321,8 +1551,10 @@ unsafe fn fast_loop(
                         if n > MAX_PAYLOAD || n > end - p {
                             return Err(E_EOF);
                         }
-                        emit!(word(ARR, n));
-                        add = array_items!(n);
+                        if !try_bin_array!(n) && !try_big_array!(n) {
+                            emit!(word(ARR, n));
+                            add = array_items!(n);
+                        }
                     }
                     0x80..=0x8f | 0xde | 0xdf => {
                         let n = match t {
@@ -1518,8 +1750,10 @@ unsafe fn fast_loop(
                         if n > MAX_PAYLOAD || n > end - p {
                             return Err(E_EOF);
                         }
-                        emit!(word(ARR, n));
-                        add = array_items!(n);
+                        if !try_bin_array!(n) && !try_big_array!(n) {
+                            emit!(word(ARR, n));
+                            add = array_items!(n);
+                        }
                     }
                     0xdd => {
                         need!(4);
@@ -1528,8 +1762,10 @@ unsafe fn fast_loop(
                         if n > MAX_PAYLOAD || n > end - p {
                             return Err(E_EOF);
                         }
-                        emit!(word(ARR, n));
-                        add = array_items!(n);
+                        if !try_bin_array!(n) && !try_big_array!(n) {
+                            emit!(word(ARR, n));
+                            add = array_items!(n);
+                        }
                     }
                     0xd4 if p < end && *src.add(p) == 0x72 => {
                         need!(2);

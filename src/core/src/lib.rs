@@ -31,9 +31,9 @@ use crate::decode::{decode_frame_to_tape, DecodeMode};
 use crate::encode::{encode_tape, EncodeMode};
 use crate::error::*;
 use crate::tape::{
-    payload, Codec as InnerCodec, SlotKeys, ARR, BIN_REF, EXT, MAP, OBJ, SET, STR, TYPED, T_MASK,
-    WIDE_GEN_MASK, WIDE_GEN_SHIFT, WIDE_MAP, WIDE_REC, WIDE_REC_SLOT, WIDE_SEQ, WIDE_SHAPE,
-    WIDE_SLOT,
+    payload, Codec as InnerCodec, SlotKeys, ARR, BIG_ARR, BIN_ARR, BIN_REF, EXT, MAP, OBJ,
+    SCALAR_REC, SET, STR, TYPED, T_MASK, WIDE_GEN_MASK, WIDE_GEN_SHIFT, WIDE_MAP, WIDE_REC,
+    WIDE_REC_SLOT, WIDE_SEQ, WIDE_SHAPE, WIDE_SLOT,
 };
 use crate::util::{copy, hdr, put_str, reserve, str_end};
 
@@ -583,6 +583,26 @@ impl InnerCodec {
                 EXT => pending = pending.checked_add(1).ok_or(E_TAPE)?,
                 TYPED => match n {
                     BIN_REF => i = i.checked_add(2).ok_or(E_TAPE)?,
+                    BIG_ARR => i = i.checked_add(2).ok_or(E_TAPE)?,
+                    SCALAR_REC => {
+                        let idx = *w.get(i).ok_or(E_TAPE)? as usize;
+                        if idx >= nshapes {
+                            return Err(E_TAPE);
+                        }
+                        i = i.checked_add(2).ok_or(E_TAPE)?;
+                        if !seen[idx] {
+                            seen[idx] = true;
+                            block_shapes.push(idx as u32);
+                        }
+                    }
+                    BIN_ARR => {
+                        let cnt = *w.get(i).ok_or(E_TAPE)? as usize;
+                        let skip = cnt
+                            .checked_mul(2)
+                            .and_then(|v| v.checked_add(1))
+                            .ok_or(E_TAPE)?;
+                        i = i.checked_add(skip).ok_or(E_TAPE)?;
+                    }
                     WIDE_MAP => {
                         let pairs = *w.get(i).ok_or(E_TAPE)? as usize;
                         i = i.checked_add(1).ok_or(E_TAPE)?;

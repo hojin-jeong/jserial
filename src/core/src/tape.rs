@@ -52,6 +52,18 @@ pub const BIN_HOST: usize = 0x205;
 /// followed by the pair count, then key (`STR`, `INT` or `F64`) and value of
 /// each pair.
 pub const WIDE_MAP: usize = 0x201;
+/// JS host only: an array whose elements are all non-empty msgpack binary
+/// values left in the unpacked buffer. The word is followed by one raw count
+/// word, then `count` pairs of raw `(length, byte offset)` words.
+pub const BIN_ARR: usize = 0x206;
+/// JS host only: an array of signed 64-bit msgpack integers (`0xd3`) left in
+/// the unpacked buffer. The word is followed by one raw count word and one raw
+/// word pointing at the first 8-byte payload; values are 9 bytes apart.
+pub const BIG_ARR: usize = 0x207;
+/// JS host only: a cached record whose fields are all scalar integers left in
+/// the unpacked msgpack buffer. The word is followed by raw shape-id and byte
+/// offset words; field values use fixint, `0xcc`, `0xcd` or `0xce` tokens.
+pub const SCALAR_REC: usize = 0x208;
 /// JS host only: fewest pairs emitted as `WIDE_MAP`. A map whose first key is
 /// not a string uses `WIDE_INT_MIN`; one whose first key is a string waits for
 /// `WIDE_TEXT_MIN`, because below that point a cached shape is cheaper than
@@ -80,8 +92,9 @@ pub const WIDE_GEN_MASK: u32 = 0x0007_ffff;
 /// Payloads at or above this value in an `OBJ` word are wide-record references;
 /// shape ids stay below it (see `shape::ShapeCache::intern_keys`).
 pub const WIDE_SHAPE: u32 = 1 << 27;
-/// Shortest binary emitted as `BIN_REF`.
-pub const BIN_REF_MIN: usize = 256;
+/// Shortest binary emitted as `BIN_REF`. An empty binary stays in `b` so
+/// its token still fits the one-word-per-input-byte tape bound.
+pub const BIN_REF_MIN: usize = 1;
 
 /// `OBJ` payload for a reference to a wide record slot.
 #[inline]
