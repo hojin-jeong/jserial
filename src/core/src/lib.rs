@@ -134,12 +134,25 @@ impl InnerCodec {
     /// Decode a jserial frame and convert its value to JSON text in `self.json`.
     pub fn decode_json_frame(&mut self, frame: &[u8]) -> R<()> {
         self.subtype = 0;
-        let res = decode_frame_to_tape(self, frame, DecodeMode::Normal)
+        let res = self
+            .decode_tape_no_refs(frame, DecodeMode::Normal)
             .and_then(|()| json::json_out(self));
         self.clear_shapes();
         if res.is_err() {
             self.json.clear();
         }
+        res
+    }
+
+    /// Decode a frame whose tape is consumed by Rust rather than the JS host.
+    /// The JS-only `BIN_REF`, `BIN_ARR`, `BIG_ARR`, `SCALAR_REC` and `LONG_STR`
+    /// tokens carry raw pointers into `mp` and are not understood by the JSON,
+    /// dictionary-load or value consumers.
+    fn decode_tape_no_refs(&mut self, frame: &[u8], mode: DecodeMode) -> R<()> {
+        let saved = self.bin_refs;
+        self.bin_refs = false;
+        let res = decode_frame_to_tape(self, frame, mode);
+        self.bin_refs = saved;
         res
     }
 
@@ -164,7 +177,7 @@ impl InnerCodec {
     /// key arrays. Bundled strings from 0.1.x files decode through the normal
     /// tape decoder.
     pub fn dict_load_frame(&mut self, frame: &[u8]) -> R<()> {
-        decode_frame_to_tape(self, frame, DecodeMode::Normal)?;
+        self.decode_tape_no_refs(frame, DecodeMode::Normal)?;
         let w = &self.w;
         let s = &self.s;
         let mut wi = 0usize;
