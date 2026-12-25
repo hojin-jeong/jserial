@@ -6767,6 +6767,26 @@ function makeWideCases () {
     for (let i = 0; i < 32; i++) map.set(i === at ? key : i, i)
     return map
   }
+  const writeRunVariants = (values, other) => {
+    const mid = Math.max(1, values.length >> 1)
+    const split = (at) => [...values.slice(0, at), other, ...values.slice(at), 'tail', 41 + at]
+    return {
+      arrays: [
+        [other, ...values, 'tail', 31],
+        split(1),
+        split(mid),
+        [...values.slice(0, -1), other, 'tail', 32],
+        [...values, other, 'tail', 33],
+      ],
+      sets: [
+        new Set([other, ...values, 'tail', 31]),
+        new Set(split(1)),
+        new Set(split(mid)),
+        new Set([...values.slice(0, -1), other, 'tail', 32]),
+        new Set([...values, other, 'tail', 33]),
+      ],
+    }
+  }
   return [
     { name: 'map-int-31', value: intMap(31) },
     { name: 'map-int-32', value: intMap(32) },
@@ -6942,6 +6962,55 @@ function makeWideCases () {
     {
       name: 'long-string-mixed',
       value: ['x'.repeat(300), 'short', 7, 'y'.repeat(300), null, 'z'.repeat(300), 'tail', 1.5],
+    },
+    {
+      name: 'write-runs-date',
+      value: writeRunVariants([
+        new Date(1700000000000),
+        new Date(1700000000500),
+        new Date(1700000001000),
+        new Date(1700000001500),
+        new Date(1700000002000),
+        new Date(1700000002500),
+      ], 'date-break'),
+    },
+    {
+      name: 'write-runs-boolean',
+      value: writeRunVariants([true, false, true, false, true, false], 'boolean-break'),
+    },
+    {
+      name: 'write-runs-null',
+      value: writeRunVariants([null, null, null, null, null, null], 'null-break'),
+    },
+    {
+      name: 'write-runs-undefined',
+      value: writeRunVariants([undefined, undefined, undefined, undefined, undefined, undefined], 'undefined-break'),
+    },
+    {
+      name: 'write-runs-number',
+      value: writeRunVariants([1, 2.5, 3, 4.5, 5, 6.5], 'number-break'),
+    },
+    {
+      name: 'write-run-date-invalid',
+      value: {
+        arrays: [
+          [new Date(1), new Date(2), new Date(NaN), new Date(3), 'tail', 1],
+          [new Date(1), new Date(NaN), new Date(2), new Date(3), 'tail', 2],
+          [new Date(NaN), new Date(1), new Date(2), 'tail', 3],
+        ],
+        sets: [
+          new Set([new Date(1), new Date(2), new Date(NaN), new Date(3), 'tail', 4]),
+        ],
+      },
+    },
+    {
+      name: 'write-large-binary-mixed',
+      value: [
+        new Uint8Array(4097).fill(0x11), 7, 'tail', null,
+        { head: new Uint8Array(5000).fill(0x22), mid: 'm', tail: new Uint8Array(8192).fill(0x33) },
+        new Map([['big', new Uint8Array(4098).fill(0x44)], ['n', 9], ['small', new Uint8Array([1, 2, 3])]]),
+        'outer-tail',
+      ],
     },
   ]
 }
