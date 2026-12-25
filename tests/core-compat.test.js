@@ -202,7 +202,31 @@ function makeValues () {
     { name: 'loneSurrogateKey', value: { 'key\ud800tail': 1, normal: 2 } },
     {
       name: 'dates',
-      value: [new Date(0), new Date(1234567890123), new Date(-1), new Date(-123456789), new Date('invalid')],
+      value: [
+        new Date(0), new Date(1234567890123), new Date(-1), new Date(-123456789), new Date('invalid'),
+        new Date(4294967295000), new Date(4294967296000), new Date(17179869183999),
+        new Date(-1000), new Date(-1001), new Date(8640000000000000), new Date(-8640000000000000),
+      ],
+    },
+    {
+      name: 'constants',
+      value: [true, false, true, null, undefined, false, null, undefined],
+    },
+    {
+      name: 'constantsMixed',
+      value: [true, false, true, 'tail', 1, null, { a: 1 }, undefined, 2.5],
+    },
+    {
+      name: 'fastSets',
+      value: {
+        ints: new Set(Array.from({ length: 600 }, (_, i) => i * 7 - 100)),
+        mixed: new Set([1, true, false, null, undefined, 's', { x: 2 }, 4]),
+        floats: new Set([1.5, -0.5, 0, 2]),
+      },
+    },
+    {
+      name: 'fastArrayError',
+      value: [true, false, null, undefined, new Date(1), { get bad () { throw new Error('fast array boom') } }, 1],
     },
     {
       name: 'bigints',
@@ -2624,6 +2648,12 @@ async function testSendFailureRecovery (Old, Candidate) {
 const REJECTED_WRITE_VALUES = {
   getter: () => ({ get g () { throw new Error('write getter boom') } }),
   symbol: () => ({ f: Symbol('write symbol') }),
+  fastPrefix: () => ({
+    list: [true, false, null, undefined, new Date(1), { get g () { throw new Error('write fast list boom') } }, 1],
+  }),
+  setPrefix: () => ({
+    set: new Set([1, 2, 3, true, null, undefined, { get g () { throw new Error('write set prefix boom') } }, 4]),
+  }),
 }
 
 const RANDOM_MIX_SEED = 123456789
@@ -5519,6 +5549,16 @@ function makeWideCases () {
     { name: 'record-inline-fallback', value: [{ a: 1, b: 2 }, new SimpleExt(5), { a: 3, b: 4 }] },
     { name: 'record-extensions', value: [mixedFields(1), mixedFields(2)] },
     { name: 'wide-record-extensions', value: [wideExt(), wideExt()] },
+    { name: 'fast-array', value: [true, null, undefined, false, new Date(1234567890123), 7, 'tail'] },
+    {
+      name: 'fast-date-array',
+      value: [new Date(4294967295000), new Date(4294967296000), new Date(-1), new Date('invalid'), { when: new Date(1) }],
+    },
+    { name: 'fast-set', value: new Set([...Array.from({ length: 300 }, (_, i) => i), true, null, undefined, 's', { x: 1 }]) },
+    {
+      name: 'fast-array-error',
+      value: [true, false, null, undefined, new Date(0), { get bad () { throw new Error('wide fast boom') } }, 1],
+    },
   ]
 }
 

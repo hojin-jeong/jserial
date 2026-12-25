@@ -11,6 +11,30 @@ pub fn encode_date(ms: f64, out: &mut Vec<u8>) {
         out.extend_from_slice(&[0xd4, 0xff, 0xff]);
         return;
     }
+    // Dates reach the encoder as integral milliseconds, so avoid fmod for them.
+    if ms.fract() == 0.0 && ms.abs() <= MAX_DATE_MS {
+        let ms_i = ms as i64;
+        let sec = ms_i.div_euclid(1000);
+        let millis = ms_i.rem_euclid(1000) as u64;
+        if millis == 0 && sec >= 0 && sec <= u32::MAX as i64 {
+            out.extend_from_slice(&[0xd6, 0xff]);
+            out.extend_from_slice(&(sec as u32).to_be_bytes());
+            return;
+        }
+        if sec > 0 && sec < 17_179_869_184 {
+            // 64-bit timestamp: 30-bit nanoseconds + 34-bit seconds.
+            let upper = millis * 4_000_000 + ((sec as u64) >> 32);
+            let v = (upper << 32) | sec as u32 as u64;
+            out.extend_from_slice(&[0xd7, 0xff]);
+            out.extend_from_slice(&v.to_be_bytes());
+            return;
+        }
+        let ns = (millis * 1_000_000) as u32;
+        out.extend_from_slice(&[0xc7, 12, 0xff]);
+        out.extend_from_slice(&ns.to_be_bytes());
+        out.extend_from_slice(&sec.to_be_bytes());
+        return;
+    }
     let seconds = ms / 1000.0;
     // JS Date.getMilliseconds(): time modulo 1000 in [0, 999].
     let millis = ((ms % 1000.0) + 1000.0) % 1000.0;
