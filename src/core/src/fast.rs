@@ -250,7 +250,7 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
         roots: 0,
     };
     let res = unsafe {
-        fast_loop(
+        fast_loop::<false>(
             w.as_mut_ptr().add(w_base),
             f.as_mut_ptr().add(f_base),
             s.as_mut_ptr().add(s_base),
@@ -265,6 +265,9 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
             &mut counters,
             false,
             *bin_refs,
+            0,
+            0,
+            0,
         )
     };
     unsafe {
@@ -277,6 +280,13 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
     }
     res
 }
+
+// Cap the fast block pass reservations; blocks whose tape would exceed one of
+// these bounds fall back to the general decoder instead of growing all lanes
+// to the worst-case input-sized reservation on every fresh stream.
+const BLOCK_W_CAP: usize = 500_000;
+const BLOCK_F_CAP: usize = 220_000;
+const BLOCK_S_CAP: usize = 1_572_864;
 
 /// Decode every root value in `mp[start..]` with the fast loop in one pass.
 /// Returns the wrapper+values already written to the lanes as a top-level ARR
@@ -304,9 +314,12 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
     let f_base = f.len();
     let s_base = s.len();
     let b_base = b.len();
-    if reserve(w, remaining + 2).is_err()
-        || reserve(f, remaining / 5 + 2).is_err()
-        || reserve(s, remaining + 33).is_err()
+    let w_cap = (remaining + 1).min(BLOCK_W_CAP);
+    let f_cap = (remaining / 5 + 2).min(BLOCK_F_CAP);
+    let s_cap = remaining.min(BLOCK_S_CAP);
+    if reserve(w, w_cap + 1).is_err()
+        || reserve(f, f_cap).is_err()
+        || reserve(s, s_cap + 33).is_err()
     {
         return Ok(None);
     }
@@ -317,7 +330,7 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
         roots: 0,
     };
     let res = unsafe {
-        fast_loop(
+        fast_loop::<true>(
             w.as_mut_ptr().add(w_base + 1),
             f.as_mut_ptr().add(f_base),
             s.as_mut_ptr().add(s_base),
@@ -332,6 +345,9 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
             &mut counters,
             true,
             *bin_refs,
+            w_cap,
+            f_cap,
+            s_cap,
         )
     };
     match res {
@@ -911,7 +927,7 @@ unsafe fn scan_scalar_record(
 /// (`need!` checks the length before taking it), and `mp` does not overlap
 /// `b`, so appending to `b` never invalidates `src`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn fast_loop(
+unsafe fn fast_loop<const LIMITED: bool>(
     w0: *mut u32,
     f0: *mut f64,
     s0: *mut u8,
@@ -926,6 +942,9 @@ unsafe fn fast_loop(
     c: &mut Counters,
     multi: bool,
     bin_refs: bool,
+    w_cap: usize,
+    f_cap: usize,
+    s_cap: usize,
 ) -> R<FastOutcome> {
     let src = mp.as_ptr();
     let end = mp.len();
@@ -946,9 +965,22 @@ unsafe fn fast_loop(
     macro_rules! emit {
         ($x:expr) => {{
             // Safety: callers reserve one word per input byte plus one in
-            // `decode_root` (or `remaining + 2` in `decode_block_fast`).
+            // `decode_root`, or up to the capped block reservation while this
+            // `LIMITED` loop checks every write against it.
+            if LIMITED && wi >= w_cap {
+                return Err(E_ALLOC);
+            }
             *w0.add(wi) = $x;
             wi += 1;
+        }};
+    }
+    macro_rules! push_f {
+        ($x:expr) => {{
+            if LIMITED && fi >= f_cap {
+                return Err(E_ALLOC);
+            }
+            *f0.add(fi) = $x;
+            fi += 1;
         }};
     }
     macro_rules! need {
@@ -968,8 +1000,7 @@ unsafe fn fast_loop(
                 emit!(F64);
                 // Safety: every F64 token consumes at least five input bytes,
                 // and `decode_root` reserves `end / 5 + 2` f64 entries.
-                *f0.add(fi) = v;
-                fi += 1;
+                push_f!(v);
             }
         }};
     }
@@ -983,8 +1014,7 @@ unsafe fn fast_loop(
                 emit!(F64);
                 // Safety: every F64 token consumes at least five input bytes,
                 // and `decode_root` reserves `end / 5 + 2` f64 entries.
-                *f0.add(fi) = v;
-                fi += 1;
+                push_f!(v);
             } else {
                 num!(v);
             }
@@ -1030,8 +1060,7 @@ unsafe fn fast_loop(
                         emit!((v << 4) | INT);
                     } else {
                         emit!(F64);
-                        *f0.add(fi) = v as f64;
-                        fi += 1;
+                        push_f!(v as f64);
                     }
                     p += 5 - $at;
                     true
@@ -1287,6 +1316,9 @@ unsafe fn fast_loop(
         ($token_start:expr, $len:expr, $undo:block) => {{
             let l = $len;
             need!(l);
+            if LIMITED && l > s_cap - si {
+                return Err(E_ALLOC);
+            }
             let (units, ok) = if l <= 31 {
                 let ascii = copy_short_string(src, end, p, l, s0.add(si));
                 if ascii {
@@ -1694,8 +1726,7 @@ unsafe fn fast_loop(
                             emit!((v << 4) | INT);
                         } else {
                             emit!(F64);
-                            *f0.add(fi) = v as f64;
-                            fi += 1;
+                            push_f!(v as f64);
                         }
                     }
                     0xcf => {
@@ -1738,8 +1769,7 @@ unsafe fn fast_loop(
                             emit!(((v as u32) << 4) | INT);
                         } else {
                             emit!(F64);
-                            *f0.add(fi) = v as f64;
-                            fi += 1;
+                            push_f!(v as f64);
                         }
                     }
                     0xd9 => {
@@ -1934,8 +1964,7 @@ unsafe fn fast_loop(
                             0xff => {
                                 // At least six input bytes, see the `f` bound above.
                                 emit!(word(DATE, 0));
-                                *f0.add(fi) = date::decode_date(data);
-                                fi += 1;
+                                push_f!(date::decode_date(data));
                             }
                             0x42 => {
                                 if len == 0 {
