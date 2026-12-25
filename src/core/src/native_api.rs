@@ -1,9 +1,10 @@
 use crate::decode::DecodeMode;
 use crate::encode::EncodeMode;
+use crate::error::E_TAPE;
 use crate::shape::MAX_SHAPES;
 use crate::tape::{
-    word, Codec, ARR, BIG_ARR, BIN_ARR, BIN_HOST, BIN_REF, EXT, F64, LONG_STR, MAP, OBJ,
-    SCALAR_REC, SET, STR_BYTES, TYPED, WIDE_MAP, WIDE_REC, WIDE_REC_SLOT, WIDE_SHAPE,
+    word, Codec, ARR, BIG_ARR, BIN, BIN_ARR, BIN_HOST, BIN_LONG, BIN_REF, EXT, F64, LONG_STR, MAP,
+    OBJ, SCALAR_REC, SET, STR_BYTES, TYPED, WIDE_MAP, WIDE_REC, WIDE_REC_SLOT, WIDE_SHAPE,
 };
 use crate::{Codec as NativeCodec, Error, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -196,12 +197,12 @@ fn js_tape_node(
     match w & 15 {
         TYPED => {
             let code = (w >> 4) as usize;
-            if (0x200..=0x209).contains(&code) {
+            if (0x200..=0x20a).contains(&code) {
                 tokens.typed.push(code);
             }
             match code {
                 BIN_REF | BIG_ARR | SCALAR_REC | LONG_STR => *idx += 2,
-                STR_BYTES | BIN_HOST => *idx += 1,
+                STR_BYTES | BIN_HOST | BIN_LONG => *idx += 1,
                 BIN_ARR => {
                     let n = words[*idx] as usize;
                     *idx += 1 + 2 * n;
@@ -257,6 +258,31 @@ fn js_tape_node(
         EXT => js_tape_node(words, shapes, idx, tokens),
         _ => {}
     }
+}
+
+#[test]
+fn bin_long_matches_bin_and_rejects_oversized_length() {
+    let mut long = Codec::default();
+    long.w = vec![word(TYPED, BIN_LONG), 3];
+    long.b = vec![1, 2, 3];
+    long.encode_frame(EncodeMode::Normal).unwrap();
+    let long_frame = long.out[long.out_start..long.out_start + long.out_len].to_vec();
+
+    let mut short = Codec::default();
+    short.w = vec![word(BIN, 3)];
+    short.b = vec![1, 2, 3];
+    short.encode_frame(EncodeMode::Normal).unwrap();
+    let short_frame = short.out[short.out_start..short.out_start + short.out_len].to_vec();
+    assert_eq!(long_frame, short_frame);
+
+    let mut beyond_lane = Codec::default();
+    beyond_lane.w = vec![word(TYPED, BIN_LONG), 0x8000_0000];
+    assert_eq!(beyond_lane.encode_frame(EncodeMode::Normal), Err(E_TAPE));
+
+    let mut past_bytes = Codec::default();
+    past_bytes.w = vec![word(TYPED, BIN_LONG), 4];
+    past_bytes.b = vec![1, 2, 3];
+    assert_eq!(past_bytes.encode_frame(EncodeMode::Normal), Err(E_TAPE));
 }
 
 #[test]
@@ -393,7 +419,7 @@ fn js_only_tape_tokens_are_gated_when_bin_refs_is_disabled() {
                 off_tokens.typed,
                 off_tokens.wide_obj
             );
-            for writer_only in [STR_BYTES, BIN_HOST] {
+            for writer_only in [STR_BYTES, BIN_HOST, BIN_LONG] {
                 assert!(
                     !on_tokens.typed.contains(&writer_only)
                         && !off_tokens.typed.contains(&writer_only),

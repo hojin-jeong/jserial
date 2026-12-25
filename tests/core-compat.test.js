@@ -7817,6 +7817,156 @@ async function testWideRawFrames (Old, Candidate) {
   }
 }
 
+// ---- values of 2**28 bytes/units and repeated 250 MB values ----
+
+const LARGE_BYTES = 1 << 28
+// Node 20 cannot decode more than 0x1fffffe8 UTF-8 bytes into one string (0.2.8 fails there too).
+const LARGE_KOREAN_UNITS = Number(process.versions.node.split('.')[0]) === 20 ? 1 << 27 : LARGE_BYTES
+const REPEATED_BYTES = 250 * 1024 * 1024
+const LARGE_SMALL_VALUE = { ok: 1, s: 'small', list: [20, 21] }
+const LARGE_KINDS = ['bin', 'f64', 'ascii', 'korean', 'json']
+const LARGE_PAIRS = [
+  ['old->new', 'old', 'new'], ['new->old', 'new', 'old'],
+  ['new->new', 'new', 'new'], ['old->old', 'old', 'old'],
+]
+
+class LargeToJSON {
+  constructor (bytes) { this.bytes = bytes }
+  toJSON () { return this.bytes }
+}
+
+function makeLargeValue (kind, size) {
+  if (kind === 'json') return new LargeToJSON(makeLargeValue('bin', size))
+  if (kind === 'bin') {
+    const b = Buffer.alloc(size, 3)
+    b[0] = 1; b[size >> 1] = 7; b[size - 1] = 9
+    return b
+  }
+  if (kind === 'f64') {
+    const f = new Float64Array(size / 8)
+    f[0] = 1.5; f[f.length >> 1] = -3.5; f[f.length - 1] = 2.5
+    return f
+  }
+  if (kind === 'ascii') return 'a'.repeat(size - 1) + 'z'
+  if (kind === 'korean') return '가'.repeat(size - 1) + '나'
+  throw new Error(`unknown large kind ${kind}`)
+}
+
+function checkLargeValue (kind, got, size = LARGE_BYTES) {
+  if (!got || typeof got !== 'object' || got.after !== 'tail') throw new Error('bad object')
+  const v = got.v
+  if (kind === 'ascii' || kind === 'korean') {
+    const first = kind === 'ascii' ? 0x61 : 0xac00
+    const last = kind === 'ascii' ? 0x7a : 0xb098
+    if (typeof v !== 'string' || v.length !== size || v.charCodeAt(0) !== first ||
+      v.charCodeAt(size >> 1) !== first || v.charCodeAt(size - 1) !== last) {
+      throw new Error(`bad ${kind} string`)
+    }
+  } else if (kind === 'f64') {
+    const n = size / 8
+    if (!(v instanceof Float64Array) || v.length !== n || v[0] !== 1.5 ||
+      v[n >> 1] !== -3.5 || v[n - 1] !== 2.5) throw new Error('bad Float64Array')
+  } else if (!ArrayBuffer.isView(v) || v.byteLength !== size || v[0] !== 1 ||
+    v[size >> 1] !== 7 || v[size - 1] !== 9) {
+    throw new Error('bad binary')
+  }
+}
+
+const largeChildLoad = (name) => name === 'old' ? require(path.resolve(process.env.JSERIAL_OLD)) : Candidate
+
+function largeResult (label, result) {
+  if (result instanceof Error) throw new Error(`${label}: ${result.message}`)
+  return result
+}
+
+function checkLargeSmall (got) {
+  const issue = compareValues(got, LARGE_SMALL_VALUE)
+  if (issue) throw new Error(`small value: ${issue}`)
+}
+
+async function largeChildPlain (payload) {
+  const Writer = largeChildLoad(payload.writer)
+  const Reader = largeChildLoad(payload.reader)
+  const dictionary = payload.mode === 'dict'
+  const namespace = dictionary ? nextNamespace('lv-dict') : null
+  const options = { ...(namespace && { namespace }), options: { copyBuffers: true } }
+  const writer = new Writer(options)
+  const write = (v) => dictionary ? writer.serializeWithDictionary(v) : writer.serialize(v)
+  const size = payload.kind === 'korean' ? LARGE_KOREAN_UNITS : LARGE_BYTES
+  let value = { v: makeLargeValue(payload.kind, size), after: 'tail' }
+  const frame = largeResult('write large', write(value))
+  const smallFrame = largeResult('write small', write(LARGE_SMALL_VALUE))
+  value = null
+  const reader = new Reader(options)
+  const read = (f) => dictionary ? reader.deserializeWithDictionary(f) : reader.deserialize(f)
+  checkLargeValue(payload.kind, largeResult('read large', read(frame)), size)
+  checkLargeSmall(largeResult('read small', read(smallFrame)))
+  if (namespace) cleanupNamespace(namespace)
+}
+
+async function largeChildFrameStream (payload) {
+  const Writer = largeChildLoad(payload.writer)
+  const Reader = largeChildLoad(payload.reader)
+  const { sink, chunks } = makeChunkSink()
+  const writeStream = Writer.createFrameStream(new Writer(), sink)
+  let value = { v: makeLargeValue(payload.kind, LARGE_BYTES), after: 'tail' }
+  await withTimeout(writeStream.write(value), 180000, 'large write')
+  const largeWire = Buffer.concat(chunks)
+  chunks.length = 0
+  await withTimeout(writeStream.write(LARGE_SMALL_VALUE), 180000, 'small write')
+  const smallWire = Buffer.concat(chunks)
+  value = null
+  const receive = new PassThrough({ highWaterMark: 1 << 20 })
+  const readStream = Reader.createFrameStream(new Reader(), receive)
+  receive.write(largeWire)
+  checkLargeValue(payload.kind, await withTimeout(readStream.read(), 180000, 'large read'))
+  receive.write(smallWire)
+  checkLargeSmall(await withTimeout(readStream.read(), 180000, 'small read'))
+}
+
+function largeChildRepeated () {
+  const serializer = new Candidate()
+  for (let round = 0; round < 2; round++) {
+    for (const kind of ['ascii', 'f64', 'bin']) {
+      const label = `round ${round} ${kind}`
+      let value = { v: makeLargeValue(kind, REPEATED_BYTES), after: 'tail' }
+      const frame = largeResult(`${label} write`, serializer.serialize(value))
+      value = null
+      const bytes = Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength)
+      const got = largeResult(`${label} read`, serializer.deserialize(bytes))
+      checkLargeValue(kind, got, REPEATED_BYTES)
+    }
+  }
+}
+
+async function largeChildMain () {
+  const payload = JSON.parse(process.argv[3])
+  if (payload.mode === 'repeated') return largeChildRepeated()
+  if (payload.mode === 'frame') return largeChildFrameStream(payload)
+  return largeChildPlain(payload)
+}
+
+function checkLargeChild (context, payload) {
+  const result = spawnSync(process.execPath, [__filename, '--large-child', JSON.stringify(payload)], {
+    encoding: 'utf8', env: process.env, maxBuffer: 1 << 20, timeout: 300000,
+  })
+  if (result.error) return check(context, false, result.error.message)
+  if (result.status === 0) return check(context, true)
+  const lines = `${result.stderr || ''}\n${result.stdout || ''}`.trim().split('\n')
+  check(context, false, `exit ${result.status}: ${(lines[lines.length - 1] || '').slice(0, 300)}`)
+}
+
+function testLargeCases () {
+  for (const [pair, writer, reader] of LARGE_PAIRS) {
+    for (const kind of LARGE_KINDS) {
+      checkLargeChild(`feature=largeValues pair=${pair} kind=${kind}`, { mode: 'normal', kind, writer, reader })
+    }
+    checkLargeChild(`feature=largeDictionary pair=${pair} kind=bin`, { mode: 'dict', kind: 'bin', writer, reader })
+    checkLargeChild(`feature=largeFrameStream pair=${pair} kind=bin`, { mode: 'frame', kind: 'bin', writer, reader })
+  }
+  checkLargeChild('feature=repeatedLargeValues', { mode: 'repeated' })
+}
+
 async function main () {
   process.exitCode = 1
   if (!process.env.JSERIAL_OLD) {
@@ -7886,6 +8036,7 @@ async function main () {
   await testOneByteIntegerBlockStreams(Old, Candidate)
   testNumericMapKeysAndBundledLengths(Old, Candidate)
   testIntegerMapKeysAndTruncations(Old, Candidate)
+  testLargeCases()
   if (failures.length > 0) {
     console.error(`FAIL ${failures.length} check(s) failed:`)
     for (const failure of failures) console.error(`- ${failure}`)
@@ -7900,15 +8051,18 @@ if (require.main === module) {
   const mode = process.argv[2]
   const run = mode === '--dict-child'
     ? async () => dictChildMain()
-    : mode === '--no-msgpackr-child'
-      ? noMsgpackrChildMain
-      : mode === '--codegen-child'
-        ? codegenChildMain
-        : mode === '--native-child'
-          ? nativeChildMain
-          : main
+    : mode === '--large-child'
+      ? largeChildMain
+      : mode === '--no-msgpackr-child'
+        ? noMsgpackrChildMain
+        : mode === '--codegen-child'
+          ? codegenChildMain
+          : mode === '--native-child'
+            ? nativeChildMain
+            : main
   Promise.resolve().then(run).catch((err) => {
-    console.error(err && err.stack ? err.stack : String(err))
+    if (mode === '--large-child') console.error(err && err.message ? err.message : String(err))
+    else console.error(err && err.stack ? err.stack : String(err))
     process.exit(1)
   })
 }

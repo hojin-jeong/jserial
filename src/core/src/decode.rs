@@ -233,6 +233,12 @@ impl<'a> Decoder<'a> {
 
     /// Append one string value from raw UTF-8 bytes (sanitizing invalid UTF-8).
     fn push_string_bytes(&mut self, raw: &[u8]) -> R<()> {
+        if raw.len() > MAX_PAYLOAD && self.bin_refs {
+            // The unit count may not fit a STR word; the host decodes the bytes.
+            self.push_word(word(TYPED, LONG_STR))?;
+            self.push_word(raw.len() as u32)?;
+            return self.push_word(raw.as_ptr() as usize as u32);
+        }
         let (cow, units) = crate::util::sanitize_utf8(raw)?;
         if units > MAX_PAYLOAD {
             return Err(E_TAPE);
@@ -854,14 +860,14 @@ impl<'a> Decoder<'a> {
                         0xc5 => self.be(2)? as usize,
                         _ => self.be(4)? as usize,
                     };
-                    if len > MAX_PAYLOAD {
-                        return Err(E_TAPE);
-                    }
                     let raw = self.take(len)?;
                     if len >= BIN_REF_MIN && self.bin_refs {
                         self.push_word(word(TYPED, BIN_REF))?;
                         self.push_word(len as u32)?;
                         return self.push_word(raw.as_ptr() as usize as u32);
+                    }
+                    if len > MAX_PAYLOAD {
+                        return Err(E_TAPE);
                     }
                     self.append_b(raw)?;
                     return self.push_word(word(BIN, len));

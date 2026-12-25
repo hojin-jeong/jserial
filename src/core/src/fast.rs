@@ -1585,9 +1585,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
                                 v
                             }
                         };
-                        if len > MAX_PAYLOAD {
-                            return Err(E_TAPE);
-                        }
                         need!(len);
                         if len >= BIN_REF_MIN && bin_refs {
                             emit!(word(TYPED, BIN_REF));
@@ -1597,6 +1594,9 @@ unsafe fn fast_loop<const LIMITED: bool>(
                             emit!(src.add(p) as usize as u32);
                             p += len;
                         } else {
+                            if len > MAX_PAYLOAD {
+                                return Err(E_TAPE);
+                            }
                             // Safety: `need!` above guarantees `p + len <= end`.
                             let data = std::slice::from_raw_parts(src.add(p), len);
                             append_b!(data, token_start);

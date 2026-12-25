@@ -60,6 +60,9 @@
 //!     in the encoder output, and records the hole in `aux` as
 //!     `[target u32 LE][count u32 LE][offset u32 LE, len u32 LE]...`. The host
 //!     fills every hole before any output read/compression.
+//!   - 0x20a BIN_LONG (JS-host writer only): the raw word is the binary byte
+//!     length; it consumes that many bytes from `bytes` and encodes a msgpack
+//!     bin, allowing lengths above `0x0fffffff`.
 //! * 14 MAP: payload is pair count; followed by `2 * count` nodes key,value
 //! * 15 EXT: payload is extension type; followed by exactly one value node
 //!   (Set/Error/RegExp/custom extension payload; write extensions encode as

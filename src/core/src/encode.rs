@@ -3,7 +3,7 @@
 
 use crate::bigint;
 use crate::date;
-use crate::error::{E_TAPE, E_UTF8, R};
+use crate::error::{E_ALLOC, E_TAPE, E_UTF8, R};
 use crate::shape::ShapeCache;
 use crate::tape::*;
 use crate::util::{copy, copy_strings, hdr, put_int, put_num, put_str, reserve, str_end};
@@ -496,9 +496,6 @@ impl<'a> Enc<'a> {
                     }
                     if n == BIN_HOST {
                         let len = raw_len as usize;
-                        if len > MAX_PAYLOAD {
-                            return Err(E_TAPE);
-                        }
                         hdr(self.mp, len, 0, 0, 0xc4, 0xc5);
                         let offset = self.mp.len();
                         reserve(self.mp, len)?;
@@ -508,6 +505,16 @@ impl<'a> Enc<'a> {
                         unsafe {
                             self.mp.set_len(offset + len);
                         }
+                        continue;
+                    }
+                    if n == BIN_LONG {
+                        let len = raw_len as usize;
+                        let end = self.bi.checked_add(len).ok_or(E_TAPE)?;
+                        let bytes = self.b.get(self.bi..end).ok_or(E_TAPE)?;
+                        hdr(self.mp, len, 0, 0, 0xc4, 0xc5);
+                        reserve(self.mp, len)?;
+                        self.mp.extend_from_slice(bytes);
+                        self.bi = end;
                         continue;
                     }
                     if n == WIDE_REC {
@@ -689,6 +696,13 @@ pub fn encode_tape(codec: &mut Codec, mode: EncodeMode) -> R<bool> {
     let f: &[f64] = f;
     let s: &[u8] = s;
     let b: &[u8] = b;
+    let copied = s.len().saturating_add(b.len());
+    if copied > MAX_PAYLOAD {
+        // Letting Vec double a buffer of this size can exhaust the address space.
+        let headers = w.len().saturating_mul(5).saturating_add(1024);
+        mp.try_reserve_exact(copied.saturating_add(headers))
+            .map_err(|_| E_ALLOC)?;
+    }
     let mut enc = Enc::new(
         w, f, s, b, ascii, mode, shapes, seq_enc, dict, dict_enc, mp, aux,
     );
