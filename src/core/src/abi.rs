@@ -96,8 +96,10 @@
 //!   `js_frame_next`, `js_frame_next_raw`, `js_block_next_batch`) update it
 //!   before returning, so the host can read lengths without a second `js_sync`
 //!   call. `js_sync(out_ptr)` still works. Asking for it also marks the JS
-//!   host, which enables `TYPED` 0x200 binary references and 0x201/0x202/0x203
-//!   wide maps/records in decoded tape. Go and native Rust never ask for it.
+//!   host, which enables JS-host tape tokens (`BIN_REF`, `BIN_ARR`, `BIG_ARR`,
+//!   `SCALAR_REC`, `LONG_STR` and wide maps/records 0x201..0x203) in tape
+//!   exports consumed by JS; internal JSON and dictionary-load decoders keep
+//!   them disabled. Go and native Rust never ask for it.
 //! * `js_shapes_clear()` drops the shape cache (live sequential/dictionary
 //!   structures keep their key copies and re-intern cached ids lazily).
 //! * `js_subtype() -> u32`.
