@@ -1406,6 +1406,139 @@ async function testHostBinaryWriteSources (Candidate, Old) {
   }
 }
 
+function rawBytes (value) {
+  return Buffer.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+}
+
+async function testHostBinaryDeferredCopies (Old, Candidate) {
+  const makeCases = () => [
+    ['buffer-below', () => Buffer.alloc(4095, 1)],
+    ['buffer-at', () => Buffer.alloc(4096, 1)],
+    ['buffer-above', () => Buffer.alloc(8192, 1)],
+    ['u8-above', () => new Uint8Array(8192).fill(1)],
+    ['u16-above', () => new Uint16Array(2048).fill(1)],
+  ]
+  const fillFor = (value, i) => value.fill(i)
+  for (const [name, make] of makeCases()) {
+    for (const mode of ['manual', 'timer']) {
+      const chunks = []
+      const sink = new Writable({
+        highWaterMark: 1 << 20,
+        write (chunk, encoding, callback) {
+          chunks.push(Buffer.from(chunk))
+          callback()
+        },
+      })
+      sink.on('error', () => {})
+      const writer = Candidate.createBlockFrameStream(sink, {
+        blockSize: 1 << 20,
+        flushInterval: mode === 'timer' ? 10 : 0,
+      })
+      const context = `feature=deferredBinary surface=block-${mode} case=${name}`
+      try {
+        const value = make()
+        const expected = rawBytes(value)
+        await withTimeout(writer.write({ bin: value }), 5000, `${context} write`)
+        fillFor(value, 2)
+        if (mode === 'timer') await new Promise(resolve => setTimeout(resolve, 60))
+        await withTimeout(writer.flush(), 5000, `${context} flush`)
+        const wire = Buffer.concat(chunks)
+        for (const [label, Lib] of [['candidate', Candidate], ['old', Old]]) {
+          const read = await readBlockWithOptions(Lib, {}, wire)
+          checks++
+          if (read.error) {
+            fail(`${context} read=${label}`, read.error.message)
+            continue
+          }
+          if (!rawBytes(read.value.bin).equals(expected)) {
+            fail(`${context} read=${label}`, 'binary bytes changed after write returned')
+          }
+        }
+      } catch (err) {
+        checks++
+        fail(context, `${err && err.name}: ${err && err.message}`)
+      } finally {
+        try { writer.destroy() } catch {}
+        try { sink.destroy() } catch {}
+      }
+    }
+  }
+  for (let ci = 0; ci < makeCases().length; ci++) {
+    const [name, make] = makeCases()[ci]
+    const expectedFor = (i) => {
+      const copy = make()
+      fillFor(copy, i)
+      return rawBytes(copy)
+    }
+    {
+      const scratch = make()
+      class ScratchWriteExt {
+        constructor (i, nested) {
+          this.i = i
+          this.nested = nested
+        }
+      }
+      Candidate.addExtension({
+        Class: ScratchWriteExt,
+        type: 60 + ci,
+        write (value) {
+          fillFor(scratch, value.i)
+          return value.nested ? { b: scratch } : scratch
+        },
+        read (data) {
+          return data && data.b ? { b: data.b } : data
+        },
+      })
+      const context = `feature=deferredBinary surface=extension-write case=${name}`
+      try {
+        const s = new Candidate()
+        const values = [new ScratchWriteExt(1, false), new ScratchWriteExt(2, false), new ScratchWriteExt(3, true)]
+        const got = s.deserialize(s.serialize(values))
+        checks++
+        const items = [got[0], got[1], got[2].b]
+        for (let i = 0; i < items.length; i++) {
+          if (!rawBytes(items[i]).equals(expectedFor(i + 1))) {
+            fail(`${context} item=${i}`, 'scratch buffer content changed between values')
+          }
+        }
+      } catch (err) {
+        checks++
+        fail(context, `${err && err.name}: ${err && err.message}`)
+      }
+    }
+    {
+      const scratch = make()
+      class ScratchToJSON {
+        constructor (i, nested) {
+          this.i = i
+          this.nested = nested
+        }
+
+        toJSON () {
+          fillFor(scratch, this.i)
+          return this.nested ? { b: scratch } : scratch
+        }
+      }
+      const context = `feature=deferredBinary surface=toJSON case=${name}`
+      try {
+        const s = new Candidate()
+        const values = [new ScratchToJSON(1, false), new ScratchToJSON(2, false), new ScratchToJSON(3, true)]
+        const got = s.deserialize(s.serialize(values))
+        checks++
+        const items = [got[0], got[1], got[2].b]
+        for (let i = 0; i < items.length; i++) {
+          if (!rawBytes(items[i]).equals(expectedFor(i + 1))) {
+            fail(`${context} item=${i}`, 'scratch buffer content changed between values')
+          }
+        }
+      } catch (err) {
+        checks++
+        fail(context, `${err && err.name}: ${err && err.message}`)
+      }
+    }
+  }
+}
+
 async function testCopyBuffersExactMemory (Old, Candidate) {
   const sizes = [4, 100, 20000, 100000]
   const directions = [
@@ -6089,6 +6222,7 @@ async function main () {
   await testWideThresholds(Old, Candidate)
   await testHostBinaryWide(Old, Candidate)
   await testHostBinaryWriteSources(Candidate, Old)
+  await testHostBinaryDeferredCopies(Old, Candidate)
   testDamagedExtensionData()
   await testWideRawFrames(Old, Candidate)
   testBigIntBoundaries(Old, Candidate)
