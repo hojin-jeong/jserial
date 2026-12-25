@@ -516,6 +516,46 @@ function testMemoryBound () {
   }
 }
 
+function testWideKeyMemoryBound () {
+  const writer = new Json({ options: { copyBuffers: true } })
+  try {
+    const pad = 'z'.repeat(120)
+    const makeValue = (i) => {
+      const value = {}
+      for (let k = 0; k < 2000; k++) value[`k_${i}_${k}_${pad}`] = k
+      return value
+    }
+    const run = (i) => {
+      const frame = writer.serialize(makeValue(i))
+      if (frame instanceof Error) throw frame
+      if (!frame || typeof frame.length !== 'number' || frame.length === 0) {
+        throw new Error(`wide-key value ${i} did not serialize`)
+      }
+    }
+    run(0)
+    forceGC()
+    forceGC()
+    const base = process.memoryUsage().heapUsed
+    let peak = base
+    for (let i = 1; i <= 160; i++) {
+      run(i)
+      if (i % 40 === 0) {
+        forceGC()
+        forceGC()
+        peak = Math.max(peak, process.memoryUsage().heapUsed)
+      }
+    }
+    forceGC()
+    forceGC()
+    peak = Math.max(peak, process.memoryUsage().heapUsed)
+    const growth = peak - base
+    check('memory-bound wide-keys heap growth', growth <= 24 * 1024 * 1024,
+      `heap grew ${growth} bytes retaining unique-key shapes (peak ${peak}, base ${base})`)
+  } finally {
+    try { writer.destroy() } catch {}
+  }
+}
+
 const MALFORMED_PAYLOADS = [
   ['bundle-offset-overflow', 'd662ffffffff'],
   ['bundle-offset-outside', 'd6627fffffff'],
@@ -1439,13 +1479,13 @@ async function testBlockShapeRollback () {
   let writer
   try {
     writer = Json.createBlockFrameStream(sink, { flushInterval: 0 })
+    await writer.write({ keep: 1 })
   } finally {
     trackingInstances = false
   }
   const core = trackedInstances[0]
   try {
     check('shape-rollback core captured', !!core, `trackedInstances.length=${trackedInstances.length}`)
-    await writer.write({ keep: 1 })
     let rejected = 0
     let unexpected = 0
     for (let i = 0; i < 2000; i++) {
@@ -2061,6 +2101,7 @@ async function main () {
     const namespace = process.argv[3]
     await runSections([
       ['memory-bound', testMemoryBound],
+      ['wide-key-memory-bound', testWideKeyMemoryBound],
       ['bigint-exactness-timing', testBigIntExactnessAndTiming],
       ['bigint-boundary-streams', testBigIntBoundaryStreams],
       ['corrupt-frames', testCorruptFrames],
