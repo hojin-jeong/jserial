@@ -1667,13 +1667,22 @@ async function testCoreTrapRecovery (namespace) {
       run: withDict('dict-encode', async (trap, label, message, ns) => {
         const dict = new Json({ namespace: ns })
         try {
+          const first = { a: 1, z: 2 }
+          const firstFrame = dict.serializeWithDictionary(first)
           trap.arm()
           await expectTrapOutcome(
             () => dict.serializeWithDictionary({ alpha: 1, beta: { gamma: 2 }, text: 'dictionary trap' }),
             label, message)
-          const frame = dict.serializeWithDictionary({ alpha: 3 })
+          const frame = dict.serializeWithDictionary({ q: 3, w: 1 })
           const got = dict.deserializeWithDictionary(frame)
-          check(`${label} recovered`, isDeepStrictEqual(got, { alpha: 3 }), valueText(got))
+          check(`${label} recovered`, isDeepStrictEqual(got, { q: 3, w: 1 }), valueText(got))
+          let firstGot
+          try {
+            firstGot = dict.deserializeWithDictionary(firstFrame)
+          } catch (err) {
+            firstGot = err
+          }
+          check(`${label} old frame preserved`, isDeepStrictEqual(firstGot, first), valueText(firstGot))
         } finally {
           try { dict.destroy() } catch {}
         }
@@ -1694,8 +1703,20 @@ async function testCoreTrapRecovery (namespace) {
         }
         const dict = new Json({ namespace: ns })
         try {
+          const first = { a: 1, z: 2 }
+          const firstFrame = dict.serializeWithDictionary(first)
           trap.arm()
           await expectTrapOutcome(() => dict.deserializeWithDictionary(frame), label, message)
+          const nextFrame = dict.serializeWithDictionary({ q: 3, w: 1 })
+          const nextGot = dict.deserializeWithDictionary(nextFrame)
+          check(`${label} new keys`, isDeepStrictEqual(nextGot, { q: 3, w: 1 }), valueText(nextGot))
+          let firstGot
+          try {
+            firstGot = dict.deserializeWithDictionary(firstFrame)
+          } catch (err) {
+            firstGot = err
+          }
+          check(`${label} old frame preserved`, isDeepStrictEqual(firstGot, first), valueText(firstGot))
           const decoded = dict.deserializeWithDictionary(frame)
           check(`${label} recovered`, isDeepStrictEqual(decoded, value), valueText(decoded))
           const next = dict.deserializeWithDictionary(dict.serializeWithDictionary({ alpha: 3 }))
