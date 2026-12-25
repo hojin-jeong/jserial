@@ -5899,6 +5899,37 @@ function makeWideCases () {
       name: 'long-array-error',
       value: ['x'.repeat(300), '가'.repeat(300), { get bad () { throw new Error('wide long boom') } }, 'y'.repeat(300)],
     },
+    {
+      name: 'record-first-second-nth',
+      value: Array.from({ length: 60 }, (_, i) => ({ firstKey: i, secondKey: 's' + i, thirdKey: true })),
+    },
+    {
+      name: 'record-nested-new-shapes',
+      value: {
+        outerKey: 1,
+        child: { childKey: 2, grand: { grandKey: 3, deepList: [{ deepA: 1 }, { deepB: 2 }] } },
+        list: [{ listA: 1 }, { listB: 2 }, { listA: 3 }],
+        map: new Map([['mapA', { mapValA: 1 }], ['mapB', { mapValB: 2 }], ['list', [{ mapListA: 1 }]]]),
+      },
+    },
+    {
+      name: 'record-special-keys',
+      value: Object.fromEntries([
+        ['한글', 1],
+        ['café', 2],
+        ['😀', 3],
+        ['__proto__', { nested: 1 }],
+        ['\ud800', 4],
+        ['\udfff', 5],
+        ['line\nbreak', 6],
+        ['', 7],
+        ['k'.repeat(300), 8],
+      ]),
+    },
+    {
+      name: 'record-many-new-shapes',
+      value: Array.from({ length: 300 }, (_, i) => ({ [`single_shape_${i}`]: i, common: i % 7 })),
+    },
   ]
 }
 
@@ -6024,6 +6055,234 @@ async function testWideThresholds (Old, Candidate) {
       checks++
       issue = outcomeDiff(actualDictionary, expectedDictionary)
       if (issue) fail(`${context} surface=dictionary`, issue)
+    }
+  }
+}
+
+function findStoredDictionary (namespace) {
+  for (const root of STORAGE_ROOTS) {
+    const file = path.join(root, namespace, 'SharedStructures.data')
+    if (fs.existsSync(file)) return fs.readFileSync(file)
+  }
+  return null
+}
+
+async function testWideDictionaryMatchesOld (Old, Candidate) {
+  const values = [
+    { first: 1, second: 2 },
+    { first: 3, second: 4 },
+    ...Array.from({ length: 40 }, (_, i) => ({ [`many_key_${i}`]: i, shared: 'v' + i })),
+    {
+      outerKey: 1,
+      child: { childKey: 2, grand: { grandKey: 3 } },
+      list: [{ listA: 1 }, { listB: 2 }, { listA: 3 }],
+      nestedMap: { mapVal: 1, secondVal: 2 },
+    },
+    Object.fromEntries([['한글', 1], ['__proto__', 2], ['k'.repeat(300), 3]]),
+  ]
+  const expectedValues = values.slice()
+  expectedValues[expectedValues.length - 1] = Object.fromEntries([
+    ['한글', 1],
+    ['__proto_', 2],
+    ['k'.repeat(300), 3],
+  ])
+  const writeAll = (Lib, namespace, context) => {
+    const serializer = new Lib({ namespace, options: { copyBuffers: true } })
+    const frames = []
+    try {
+      for (let i = 0; i < values.length; i++) {
+        const frame = serializer.serializeWithDictionary(values[i])
+        if (frame instanceof Error) throw frame
+        frames.push(Buffer.from(frame))
+      }
+      return { frames, dict: findStoredDictionary(namespace) }
+    } catch (err) {
+      fail(context, `${err && err.name}: ${err && err.message}`)
+      return null
+    } finally {
+      try { serializer.destroy && serializer.destroy() } catch {}
+    }
+  }
+  const oldNamespace = nextNamespace('wide-dict-old')
+  const newNamespace = nextNamespace('wide-dict-new')
+  try {
+    const oldWritten = writeAll(Old, oldNamespace, 'feature=wideDictionaryMatch direction=old-write')
+    const newWritten = writeAll(Candidate, newNamespace, 'feature=wideDictionaryMatch direction=new-write')
+    if (!oldWritten || !newWritten) return
+    checks++
+    if (!oldWritten.dict || !newWritten.dict) {
+      fail('feature=wideDictionaryMatch stored-file', 'missing SharedStructures.data')
+    } else if (!oldWritten.dict.equals(newWritten.dict)) {
+      fail('feature=wideDictionaryMatch stored-file', 'SharedStructures.data differs from 0.2.8')
+    }
+    for (let i = 0; i < values.length; i++) {
+      checks++
+      const oldPayload = decompressFramePayload(oldWritten.frames[i], `wide-dict old frame ${i}`)
+      const newPayload = decompressFramePayload(newWritten.frames[i], `wide-dict new frame ${i}`)
+      if (!oldPayload.equals(newPayload)) {
+        fail(`feature=wideDictionaryMatch frame=${i}`, 'decompressed frame/shared ids differ from 0.2.8')
+      }
+    }
+    const oldReader = new Old({ namespace: newNamespace, options: { copyBuffers: true } })
+    const newReader = new Candidate({ namespace: oldNamespace, options: { copyBuffers: true } })
+    try {
+      for (let i = 0; i < values.length; i++) {
+        checks++
+        const fromNew = oldReader.deserializeWithDictionary(newWritten.frames[i])
+        if (fromNew instanceof Error) throw fromNew
+        let issue = compareValues(fromNew, expectedValues[i])
+        if (issue) fail(`feature=wideDictionaryMatch direction=new-to-old case=${i}`, issue)
+        checks++
+        const fromOld = newReader.deserializeWithDictionary(oldWritten.frames[i])
+        if (fromOld instanceof Error) throw fromOld
+        issue = compareValues(fromOld, expectedValues[i])
+        if (issue) fail(`feature=wideDictionaryMatch direction=old-to-new case=${i}`, issue)
+      }
+    } catch (err) {
+      checks++
+      fail('feature=wideDictionaryMatch cross-read', `${err && err.name}: ${err && err.message}`)
+    } finally {
+      try { oldReader.destroy && oldReader.destroy() } catch {}
+      try { newReader.destroy && newReader.destroy() } catch {}
+    }
+  } finally {
+    cleanupNamespace(oldNamespace)
+    cleanupNamespace(newNamespace)
+  }
+}
+
+async function testWideFirstSeenRecovery (Old, Candidate) {
+  const bad = {
+    freshHead: 'a',
+    freshLong: '가'.repeat(300),
+    child: { childKey: 1 },
+    get boom () { throw new Error('wide first-seen boom') },
+    freshTail: 'z',
+  }
+  const good = {
+    freshHead: 'after',
+    freshTail: 'tail',
+    child: { childKey: [1, { nestedDeep: 2 }] },
+    unicode: '한글',
+  }
+  const repeated = { freshHead: 'again', freshTail: 'tail', child: { childKey: [3, { nestedDeep: 4 }] }, unicode: '끝' }
+  const verifyGood = (label, got) => {
+    const issue = compareValues(got, good)
+    if (issue) fail(label, issue)
+  }
+  {
+    const serializer = new Candidate({ options: { copyBuffers: true } })
+    try {
+      let failed = false
+      try { serializer.serialize(bad) } catch { failed = true }
+      checks++
+      if (!failed) fail('feature=wideRecovery surface=normal', 'bad value did not throw')
+      const frame = serializer.serialize(good)
+      if (frame instanceof Error) throw frame
+      verifyGood('feature=wideRecovery surface=normal value', serializer.deserialize(frame))
+      const oldGot = new Old({ options: { copyBuffers: true } }).deserialize(frame)
+      verifyGood('feature=wideRecovery surface=normal old', oldGot)
+      const frame2 = serializer.serialize(repeated)
+      if (frame2 instanceof Error) throw frame2
+      const issue = compareValues(serializer.deserialize(frame2), repeated)
+      if (issue) fail('feature=wideRecovery surface=normal repeated', issue)
+    } catch (err) {
+      checks++
+      fail('feature=wideRecovery surface=normal', `${err && err.name}: ${err && err.message}`)
+    }
+  }
+  for (const surface of ['dictionary', 'frame']) {
+    const context = `feature=wideRecovery surface=${surface}`
+    const chunks = []
+    const sink = new Writable({
+      highWaterMark: 1 << 20,
+      write (chunk, encoding, callback) {
+        chunks.push(Buffer.from(chunk))
+        callback()
+      },
+    })
+    sink.on('error', () => {})
+    const namespace = nextNamespace('wide-recover')
+    let serializer = null
+    let stream = null
+    try {
+      let failed = false
+      let wire
+      if (surface === 'dictionary') {
+        serializer = new Candidate({ namespace, options: { copyBuffers: true } })
+        try { serializer.serializeWithDictionary(bad) } catch { failed = true }
+        checks++
+        if (!failed) fail(context, 'bad value did not throw')
+        const frame = serializer.serializeWithDictionary(good)
+        if (frame instanceof Error) throw frame
+        wire = Buffer.from(frame)
+      } else {
+        serializer = new Candidate({ options: { copyBuffers: true } })
+        stream = Candidate.createFrameStream(serializer, sink)
+        try { await withTimeout(stream.write(bad), 5000, `${context} bad write`) } catch { failed = true }
+        checks++
+        if (!failed) fail(context, 'bad value did not throw')
+        await withTimeout(stream.write(good), 5000, `${context} good write`)
+        wire = Buffer.concat(chunks)
+      }
+      if (surface === 'dictionary') {
+        const oldReader = new Old({ namespace, options: { copyBuffers: true } })
+        try {
+          verifyGood(`${context} value`, serializer.deserializeWithDictionary(wire))
+          verifyGood(`${context} old`, oldReader.deserializeWithDictionary(wire))
+        } finally {
+          try { oldReader.destroy && oldReader.destroy() } catch {}
+        }
+      } else {
+        verifyGood(`${context} value`, await readFrameValue(Candidate, wire, context))
+        verifyGood(`${context} old`, await readFrameValue(Old, wire, context))
+      }
+    } catch (err) {
+      checks++
+      fail(context, `${err && err.name}: ${err && err.message}`)
+    } finally {
+      try { stream && stream.destroy && stream.destroy() } catch {}
+      try { serializer && serializer.destroy && serializer.destroy() } catch {}
+      try { sink.destroy() } catch {}
+      cleanupNamespace(namespace)
+    }
+  }
+  {
+    const context = 'feature=wideRecovery surface=block'
+    const chunks = []
+    const sink = new Writable({
+      highWaterMark: 1 << 20,
+      write (chunk, encoding, callback) {
+        chunks.push(Buffer.from(chunk))
+        callback()
+      },
+    })
+    sink.on('error', () => {})
+    const writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+    const first = { beforeKey: 'before', beforeLong: '가'.repeat(300) }
+    try {
+      await withTimeout(writer.write(first), 5000, `${context} first write`)
+      let failed = false
+      try {
+        await withTimeout(writer.write(bad), 5000, `${context} bad write`)
+      } catch { failed = true }
+      checks++
+      if (!failed) fail(context, 'bad value did not throw')
+      await withTimeout(writer.write(good), 5000, `${context} good write`)
+      await withTimeout(writer.write(repeated), 5000, `${context} repeated write`)
+      await withTimeout(writer.flush(), 5000, `${context} flush`)
+      const expected = [first, good, repeated]
+      for (const [label, Lib] of [['candidate', Candidate], ['old', Old]]) {
+        const read = await readBlockSequenceWithOptions(Lib, {}, chunks, [expected], `${context} read=${label}`)
+        checks++
+        if (read.error) fail(`${context} read=${label}`, read.error.message)
+      }
+    } catch (err) {
+      checks++
+      fail(context, `${err && err.name}: ${err && err.message}`)
+    } finally {
+      try { writer.destroy() } catch {}
+      try { sink.destroy() } catch {}
     }
   }
 }
@@ -6220,6 +6479,8 @@ async function main () {
   await testSendFailureRecovery(Old, Candidate)
   await testReviewCoreFixes(Old, Candidate)
   await testWideThresholds(Old, Candidate)
+  await testWideDictionaryMatchesOld(Old, Candidate)
+  await testWideFirstSeenRecovery(Old, Candidate)
   await testHostBinaryWide(Old, Candidate)
   await testHostBinaryWriteSources(Candidate, Old)
   await testHostBinaryDeferredCopies(Old, Candidate)
