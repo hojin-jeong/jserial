@@ -1004,22 +1004,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
             }
         }};
     }
-    macro_rules! num_f64 {
-        ($v:expr) => {{
-            let v: f64 = $v;
-            let bits = v.to_bits();
-            // Below 2^32 every nonzero low mantissa bit is fractional, so the
-            // common non-integer double needs no int conversion or range check.
-            if ((bits >> 52) & 0x7ff) < 1055 && (bits & 0x000f_ffff) != 0 {
-                emit!(F64);
-                // Safety: every F64 token consumes at least five input bytes,
-                // and `decode_root` reserves `end / 5 + 2` f64 entries.
-                push_f!(v);
-            } else {
-                num!(v);
-            }
-        }};
-    }
     // Read scalar tokens in the main dispatch after the token byte is consumed.
     macro_rules! scalar {
         ($s:expr) => {{
@@ -1075,7 +1059,7 @@ unsafe fn fast_loop<const LIMITED: bool>(
                 }
                 0xcb => {
                     need!(8);
-                    num_f64!(f64::from_bits(be64(src, p)));
+                    num!(f64::from_bits(be64(src, p)));
                     p += 8;
                     true
                 }
@@ -1187,7 +1171,7 @@ unsafe fn fast_loop<const LIMITED: bool>(
         ($n:expr) => {{
             let mut rest: usize = $n;
             while rest > 0 && end - p >= 9 && *src.add(p) == 0xcb {
-                num_f64!(f64::from_bits(be64(src, p + 1)));
+                num!(f64::from_bits(be64(src, p + 1)));
                 p += 9;
                 rest -= 1;
             }
