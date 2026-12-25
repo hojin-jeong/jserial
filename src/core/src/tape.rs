@@ -13,7 +13,6 @@
 
 use crate::error::{E_ALLOC, E_REC};
 use crate::shape::ShapeCache;
-use crate::util::hdr;
 use std::collections::HashMap;
 
 pub const T_MASK: u32 = 15;
@@ -388,50 +387,8 @@ impl Codec {
         Ok(())
     }
 
-    pub fn shape_limit_note(&mut self) -> u32 {
-        self.shapes.mark_over();
-        if self.shapes.over {
-            crate::error::FLAG_SHAPES_OVER
-        } else {
-            0
-        }
-    }
-
     /// Intern keys into the bounded cache, returning an id (existing or new).
     pub fn intern_keys(&mut self, keys: Vec<String>) -> crate::error::R<u32> {
         self.shapes.intern_keys(keys)
     }
-
-    /// Resolve a slot's cached shape id, interning its keys again if the cache
-    /// was cleared since the slot was created.
-    pub fn slot_shape(
-        &mut self,
-        keys: &[String],
-        enc: &[u8],
-        cached: &mut Option<u32>,
-    ) -> crate::error::R<u32> {
-        if let Some(id) = *cached {
-            if (id as usize) < self.shapes.shapes.len() {
-                return Ok(id);
-            }
-            *cached = None;
-        }
-        let id = if let Some(&id) = self.shapes.by_enc.get(enc) {
-            id
-        } else {
-            self.shapes.intern_keys_cloned(keys)?
-        };
-        *cached = Some(id);
-        Ok(id)
-    }
-}
-
-/// Build a msgpack array header for `n` items (used for record key arrays).
-pub fn keys_array_header(n: usize) -> [u8; 5] {
-    let mut v = Vec::with_capacity(5);
-    hdr(&mut v, n, 0x90, 16, 0, 0xdc);
-    let mut out = [0u8; 5];
-    let len = v.len();
-    out[..len].copy_from_slice(&v);
-    out
 }

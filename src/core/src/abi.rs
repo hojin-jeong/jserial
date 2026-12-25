@@ -64,14 +64,13 @@
 //!   detaches JS ArrayBuffers, so hosts must re-read pointers from memory.
 //! * `js_sync_addr() -> ptr`: optional fixed 72-byte sync block. Once a host
 //!   asks for it, decode/stream-read exports (`js_decode`, `js_decode_with_dict`,
-//!   `js_frame_next`, `js_frame_next_raw`, `js_block_next`,
-//!   `js_block_next_batch`) update it before returning, so the host can read
-//!   lengths without a second `js_sync` call. `js_sync(out_ptr)` still works.
-//!   Asking for it also marks the JS host, which enables `TYPED` 0x200 binary
-//!   references in decoded tape.
+//!   `js_frame_next`, `js_frame_next_raw`, `js_block_next_batch`) update it
+//!   before returning, so the host can read lengths without a second `js_sync`
+//!   call. `js_sync(out_ptr)` still works. Asking for it also marks the JS
+//!   host, which enables `TYPED` 0x200 binary references in decoded tape.
 //! * `js_shapes_clear()` drops the shape cache (live sequential/dictionary
 //!   structures keep their key copies and re-intern cached ids lazily).
-//! * `js_shapes_over() -> 0|1`, `js_subtype() -> u32`.
+//! * `js_subtype() -> u32`.
 //!
 //! Shapes:
 //! * `js_shape(ptr, len) -> id`: JSON UTF-8 array of key strings; returns
@@ -108,9 +107,7 @@
 //!   `js_seq_append_raw(ptr, len) -> status` (append msgpack bytes),
 //! * `js_block_reserve(len) -> ptr` reserves `len` more receive bytes and
 //!   returns their offset (0 on allocation failure); the host writes the bytes
-//!   there. `js_block_next() -> result`: 0 = need more input, 1 = one value
-//!   decoded into tape, `0x100 | error` = decode error (FLAG_SHAPES_OVER may
-//!   be OR'd with 1).
+//!   there. `js_block_next_batch() -> result` decodes the block into tape.
 //! * `js_block_need() -> n`: additional input bytes the block decoder needs
 //!   before it can make progress (rest of the 8-byte header, then rest of the
 //!   current block or skipped payload, following its 64 MiB limit and header
@@ -354,11 +351,6 @@ pub extern "C" fn js_shapes_clear() -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn js_shapes_over() -> u32 {
-    codec().shapes.over as u32
-}
-
-#[no_mangle]
 pub extern "C" fn js_subtype() -> u32 {
     codec().subtype
 }
@@ -538,39 +530,6 @@ pub extern "C" fn js_block_need() -> usize {
 }
 
 #[no_mangle]
-pub extern "C" fn js_block_next() -> u32 {
-    let c = codec();
-    c.json.clear();
-    c.out_len = 0;
-    if c.shapes.over {
-        c.clear_shapes();
-    }
-    let res = match c.block_next() {
-        Ok(0) => 0,
-        Ok(_) => match c.ensure_aux() {
-            Ok(()) => {
-                c.shapes.mark_over();
-                if c.shapes.over {
-                    1 | FLAG_SHAPES_OVER
-                } else {
-                    1
-                }
-            }
-            Err(e) => 0x100 | e,
-        },
-        Err(e) => {
-            if e & 0x4000_0000 != 0 {
-                0x100 | (e & 0x00ff_ffff)
-            } else {
-                0x100 | e
-            }
-        }
-    };
-    sync_static(c);
-    res
-}
-
-#[no_mangle]
 pub extern "C" fn js_block_next_batch() -> u32 {
     let c = codec();
     c.json.clear();
@@ -681,24 +640,6 @@ pub extern "C" fn js_frame_feed(ptr: *const u8, len: usize) -> u32 {
         unsafe { std::slice::from_raw_parts(ptr, len) }
     };
     match codec().frame_feed(bytes) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn js_frame_reserve(len: usize) -> u32 {
-    let c = codec();
-    if c.frame_recv.try_reserve(len).is_err() {
-        return 0;
-    }
-    let ptr = unsafe { c.frame_recv.as_mut_ptr().add(c.frame_recv.len()) };
-    ptr as u32
-}
-
-#[no_mangle]
-pub extern "C" fn js_frame_commit(len: usize) -> u32 {
-    match unsafe { codec().frame_commit(len) } {
         Ok(()) => 0,
         Err(e) => e,
     }

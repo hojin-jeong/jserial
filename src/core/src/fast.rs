@@ -343,6 +343,7 @@ unsafe fn be64(src: *const u8, p: usize) -> u64 {
 /// `dst` may receive up to 32 bytes; the caller reserves that much slack.
 /// Safety: `p + l <= end`, `l <= 31`, and `dst + 32` is writable.
 #[inline]
+#[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
 unsafe fn copy_short_string(src: *const u8, end: usize, p: usize, l: usize, dst: *mut u8) -> bool {
     #[cfg(target_arch = "wasm32")]
     {

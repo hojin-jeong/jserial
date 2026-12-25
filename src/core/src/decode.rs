@@ -1237,36 +1237,6 @@ pub fn decode_frame_to_tape(codec: &mut Codec, frame: &[u8], mode: DecodeMode) -
     result
 }
 
-/// Decode exactly one msgpack value starting at `start` into cleared tape lanes.
-/// Returns the byte position after the value (and its bundled strings).
-/// Sequential slots are restored if decoding fails mid-value.
-pub fn decode_one_from_mp(
-    codec: &mut Codec,
-    mp: &[u8],
-    start: usize,
-    mode: DecodeMode,
-) -> R<usize> {
-    codec.clear_tape();
-    let result = (|| -> R<usize> {
-        let p = decode_root(codec, mp, start, mode)?;
-        if p <= start {
-            return Err(E_EXT);
-        }
-        Ok(p)
-    })();
-    if result.is_err() {
-        if mode == DecodeMode::Sequential {
-            codec.seq_dec.rollback_undo();
-        }
-        if codec.shapes.is_over() {
-            codec.clear_shapes();
-        }
-    } else if mode == DecodeMode::Sequential {
-        codec.seq_dec.commit_undo();
-    }
-    result
-}
-
 /// Decode every remaining sequential value in a decompressed block into a
 /// single tape wrapped in a top-level ARR. Stops at a corrupt tail while
 /// keeping earlier complete values; truncates the failed value and restores

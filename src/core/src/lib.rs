@@ -4,6 +4,8 @@
 //! The pure Rust API in this module is used by the native Rust binding; the
 //! C ABI exports in `abi` are shared by the JS and Go hosts.
 
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+
 #[cfg(target_arch = "wasm32")]
 mod abi;
 mod bigint;
@@ -25,7 +27,7 @@ mod native_api;
 
 pub use value::{BigInt, Codec, Error, Value};
 
-use crate::decode::{decode_frame_to_tape, decode_one_from_mp, DecodeMode};
+use crate::decode::{decode_frame_to_tape, DecodeMode};
 use crate::encode::{encode_tape, EncodeMode};
 use crate::error::*;
 use crate::tape::{
@@ -452,35 +454,6 @@ impl InnerCodec {
                     self.block_len = 0;
                     continue;
                 }
-            }
-        }
-    }
-
-    /// Decode the next value from buffered BlockFrameStream data.
-    /// Returns `BLOCK_VALUE` after decoding one value into the tape lanes,
-    /// `BLOCK_NEED_MORE` when more bytes are required, or an error status.
-    pub fn block_next(&mut self) -> R<u32> {
-        loop {
-            if self.block_pos < self.block_len {
-                let start = self.block_pos;
-                let len = self.block_len;
-                let mp = std::mem::take(&mut self.block_mp);
-                let res = decode_one_from_mp(self, &mp[..len], start, DecodeMode::Sequential);
-                self.block_mp = mp;
-                match res {
-                    Ok(p) => {
-                        self.block_pos = p;
-                        return Ok(BLOCK_VALUE);
-                    }
-                    Err(e) => {
-                        self.block_len = 0;
-                        self.block_pos = 0;
-                        return Err(e);
-                    }
-                }
-            }
-            if !self.load_block()? {
-                return Ok(BLOCK_NEED_MORE);
             }
         }
     }

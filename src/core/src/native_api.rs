@@ -4,19 +4,6 @@ use crate::shape::MAX_SHAPES;
 use crate::tape::{word, Codec, F64, OBJ};
 
 #[test]
-fn frame_commit_appends_reserved_written_bytes() {
-    let mut c = Codec::default();
-    c.frame_recv.reserve(4);
-    unsafe {
-        c.frame_recv.as_mut_ptr().write_bytes(0xaa, 4);
-        c.frame_commit(4).unwrap();
-    }
-    assert_eq!(c.frame_recv, [0xaa; 4]);
-    let mut empty = Codec::default();
-    assert!(unsafe { empty.frame_commit(1) }.is_err());
-}
-
-#[test]
 fn seq_pack_failure_rolls_back_record_slots() {
     let mut c = Codec::default();
     let id = c.shapes.intern_keys(vec!["a".to_string()]).unwrap();

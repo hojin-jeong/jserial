@@ -5,7 +5,7 @@
 //! frame extraction all happen here.
 
 use crate::decode::{decode_frame_to_tape, DecodeMode};
-use crate::error::{E_ALLOC, E_TAPE, R};
+use crate::error::{E_ALLOC, R};
 use crate::tape::Codec;
 
 pub const FRAME_NEED_MORE: u32 = 0;
@@ -75,21 +75,6 @@ impl Codec {
             return Err(E_ALLOC);
         }
         self.frame_recv.extend_from_slice(src);
-        Ok(())
-    }
-
-    /// Append bytes already written into the reserved tail of `frame_recv`.
-    ///
-    /// # Safety
-    /// The caller must have initialized `len` bytes at the reserved tail.
-    pub unsafe fn frame_commit(&mut self, len: usize) -> R<()> {
-        let old = self.frame_recv.len();
-        if len > self.frame_recv.capacity().saturating_sub(old) {
-            return Err(E_TAPE);
-        }
-        unsafe {
-            self.frame_recv.set_len(old + len);
-        }
         Ok(())
     }
 

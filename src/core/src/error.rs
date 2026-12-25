@@ -2,7 +2,6 @@
 
 pub type R<T> = Result<T, u32>;
 
-pub const OK: u32 = 0;
 pub const E_JSON: u32 = 1;
 pub const E_EOF: u32 = 2;
 pub const E_EXT: u32 = 3;
@@ -21,9 +20,3 @@ pub const E_TRAILING: u32 = 14;
 /// Set (OR'd) on a successful tape encode/decode when the shape cache is over
 /// its limit and should be cleared by the host before the next call.
 pub const FLAG_SHAPES_OVER: u32 = 0x8000_0000;
-/// Strip the status flag bits, leaving the error code (0 = success).
-pub const STATUS_MASK: u32 = 0x7fff_ffff;
-
-pub fn status(code: u32) -> u32 {
-    code & STATUS_MASK
-}
