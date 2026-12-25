@@ -99,6 +99,33 @@ fn install_slot(
     Ok(())
 }
 
+fn set_slot(slots: &mut [Option<SlotKeys>], slot: usize, enc: &[u8], n: u32) -> R<()> {
+    let target = slots.get_mut(slot).ok_or(E_TAPE)?;
+    let mut slot_keys = match target.take() {
+        Some(mut s) => {
+            s.enc.clear();
+            reserve(&mut s.enc, enc.len())?;
+            s.enc.extend_from_slice(enc);
+            s.keys.clear();
+            s.cached = Some(n);
+            s
+        }
+        None => {
+            let mut e = Vec::new();
+            reserve(&mut e, enc.len())?;
+            e.extend_from_slice(enc);
+            SlotKeys {
+                keys: Vec::new(),
+                enc: e,
+                cached: Some(n),
+            }
+        }
+    };
+    slot_keys.cached = Some(n);
+    *target = Some(slot_keys);
+    Ok(())
+}
+
 struct Enc<'a> {
     w: &'a [u32],
     f: &'a [f64],
@@ -151,7 +178,6 @@ impl<'a> Enc<'a> {
         };
         if mode == EncodeMode::Dict {
             dict_enc.next = 0;
-            dict_enc.by_enc.clear();
             for s in dict_enc.slots.iter_mut() {
                 *s = None;
             }
@@ -311,23 +337,18 @@ impl<'a> Enc<'a> {
                     self.changed_shared = true;
                     self.mp.push(0x40 | idx as u8);
                 } else {
-                    let existing_slot = {
-                        let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                        self.dict_enc.by_enc.get(sh.enc.as_slice()).copied()
-                    };
+                    let enc = copy(self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc.as_slice())?;
+                    let existing_slot = self
+                        .dict_enc
+                        .slots
+                        .iter()
+                        .position(|s| s.as_ref().is_some_and(|s| s.enc == enc));
                     if let Some(slot) = existing_slot {
                         self.mp.push(0x60 | slot as u8);
                     } else {
-                        let enc = copy(self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc.as_slice())?;
                         let slot = self.dict_enc.next & 31;
                         self.dict_enc.next += 1;
-                        install_slot(
-                            &mut self.dict_enc.slots,
-                            &mut self.dict_enc.by_enc,
-                            slot,
-                            &enc,
-                            n as u32,
-                        )?;
+                        set_slot(&mut self.dict_enc.slots, slot, &enc, n as u32)?;
                         self.mp.extend_from_slice(&[0xd4, 0x72, 0x60 | slot as u8]);
                         self.mp.extend_from_slice(&enc);
                     }
@@ -476,6 +497,116 @@ impl<'a> Enc<'a> {
                         let key_count = raw_len as usize;
                         if key_count > MAX_PAYLOAD {
                             return Err(E_TAPE);
+                        }
+                        let seq_direct = self.mode == EncodeMode::Sequential
+                            && self.shapes.shapes.len() >= crate::shape::MAX_SHAPES;
+                        if self.mode == EncodeMode::Normal || seq_direct {
+                            let start = self.mp.len();
+                            let slot = if seq_direct {
+                                let s = self.seq_enc.next & 31;
+                                self.seq_enc.next = (s + 1) & 31;
+                                s
+                            } else {
+                                let k = self.nrec & 63;
+                                self.nrec += 1;
+                                self.owner[k] = u32::MAX;
+                                k
+                            };
+                            reserve(self.mp, 8)?;
+                            self.mp.extend_from_slice(&[0xd4, 0x72, 0x40 | slot as u8]);
+                            hdr(self.mp, key_count, 0x90, 16, 0, 0xdc);
+                            for _ in 0..key_count {
+                                let kw = *self.w.get(i).ok_or(E_TAPE)?;
+                                i += 1;
+                                if kw & T_MASK != STR {
+                                    return Err(E_TAPE);
+                                }
+                                let units = payload(kw);
+                                if units > MAX_PAYLOAD {
+                                    return Err(E_TAPE);
+                                }
+                                let end = self.si.checked_add(units).ok_or(E_TAPE)?;
+                                let len = if self.ascii {
+                                    if end > self.s.len() {
+                                        return Err(E_TAPE);
+                                    }
+                                    units
+                                } else {
+                                    str_end(self.s, self.si, units).ok_or(E_TAPE)? - self.si
+                                };
+                                let bytes = &self.s[self.si..self.si + len];
+                                if std::str::from_utf8(bytes).is_err() {
+                                    return Err(crate::error::E_UTF8);
+                                }
+                                reserve(self.mp, 5 + len)?;
+                                put_str(self.mp, bytes);
+                                self.si += len;
+                            }
+                            if seq_direct {
+                                let enc = &self.mp[start + 3..];
+                                install_slot(
+                                    &mut self.seq_enc.slots,
+                                    &mut self.seq_enc.by_enc,
+                                    slot,
+                                    enc,
+                                    u32::MAX,
+                                )?;
+                                self.shapes.over = true;
+                            }
+                            pending = pending.checked_add(key_count).ok_or(E_TAPE)?;
+                            continue;
+                        }
+                        if self.mode == EncodeMode::Dict && self.dict.shared.len() >= 32 {
+                            let start = self.mp.len();
+                            reserve(self.mp, 11)?;
+                            self.mp.extend_from_slice(&[0, 0, 0]);
+                            hdr(self.mp, key_count, 0x90, 16, 0, 0xdc);
+                            for _ in 0..key_count {
+                                let kw = *self.w.get(i).ok_or(E_TAPE)?;
+                                i += 1;
+                                if kw & T_MASK != STR {
+                                    return Err(E_TAPE);
+                                }
+                                let units = payload(kw);
+                                if units > MAX_PAYLOAD {
+                                    return Err(E_TAPE);
+                                }
+                                let end = self.si.checked_add(units).ok_or(E_TAPE)?;
+                                let len = if self.ascii {
+                                    if end > self.s.len() {
+                                        return Err(E_TAPE);
+                                    }
+                                    units
+                                } else {
+                                    str_end(self.s, self.si, units).ok_or(E_TAPE)? - self.si
+                                };
+                                let bytes = &self.s[self.si..self.si + len];
+                                if std::str::from_utf8(bytes).is_err() {
+                                    return Err(crate::error::E_UTF8);
+                                }
+                                reserve(self.mp, 5 + len)?;
+                                put_str(self.mp, bytes);
+                                self.si += len;
+                            }
+                            let enc_start = start + 3;
+                            if let Some(idx) =
+                                self.dict.by_enc.get(self.mp[enc_start..].as_ref()).copied()
+                            {
+                                self.mp.truncate(start);
+                                self.mp.push(0x40 | idx as u8);
+                                continue;
+                            }
+                            let slot = self.dict_enc.next & 31;
+                            self.dict_enc.next += 1;
+                            self.mp[start..start + 3].copy_from_slice(&[
+                                0xd4,
+                                0x72,
+                                0x60 | slot as u8,
+                            ]);
+                            let enc = &self.mp[enc_start..];
+                            set_slot(&mut self.dict_enc.slots, slot, enc, u32::MAX)?;
+                            pending = pending.checked_add(key_count).ok_or(E_TAPE)?;
+                            continue;
                         }
                         let mut keys: Vec<String> = Vec::new();
                         reserve(&mut keys, key_count)?;

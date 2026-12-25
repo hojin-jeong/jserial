@@ -177,7 +177,6 @@ impl SeqDec {
 
 pub struct DictEncFrame {
     pub slots: Vec<Option<SlotKeys>>,
-    pub by_enc: HashMap<Vec<u8>, usize>,
     pub next: usize,
 }
 
@@ -185,7 +184,6 @@ impl Default for DictEncFrame {
     fn default() -> Self {
         Self {
             slots: (0..32).map(|_| None).collect(),
-            by_enc: HashMap::new(),
             next: 0,
         }
     }
