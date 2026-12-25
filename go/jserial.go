@@ -164,7 +164,7 @@ func (c *Codec) Close() error {
 }
 
 func (c *Codec) checkOpen() error {
-	if c.closed {
+	if c.closed || c.ctx == nil {
 		return errClosed
 	}
 	if c.module == nil {

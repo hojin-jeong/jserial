@@ -115,3 +115,10 @@ func TestFailShapesWithNilModule(t *testing.T) {
 		t.Fatalf("failShapes(nil) = %v, want nil", got)
 	}
 }
+
+func TestZeroValueCodecReturnsClosedError(t *testing.T) {
+	var c Codec
+	if _, err := c.Encode(1); !errors.Is(err, errClosed) {
+		t.Fatalf("zero-value Codec Encode error = %v, want %v", err, errClosed)
+	}
+}
