@@ -28,7 +28,7 @@ use crate::bigint;
 use crate::date;
 use crate::decode::{resolve_slot, DecodeMode};
 use crate::error::*;
-use crate::shape::{ShapeCache, MAX_KEY_BYTES};
+use crate::shape::{ShapeCache, MAX_KEY_BYTES, MAX_SHAPES};
 use crate::tape::*;
 use crate::util::{copy, hdr, put_str, reserve};
 use std::mem::MaybeUninit;
@@ -84,18 +84,22 @@ impl SlotTable {
     }
 
     /// Slots for the general decoder, which needs a cached shape for each.
+    /// Only normal-mode record references use these slots; sequential and
+    /// dictionary decoders resolve their own structures, so wide ids can be
+    /// passed through for them.
     fn to_options(
         &self,
         mp: &[u8],
         wide_defs: &[usize],
         shapes: &mut ShapeCache,
+        mode: DecodeMode,
     ) -> R<[Option<u32>; 64]> {
         let mut slots = [None; 64];
         let mut mask = self.mask;
         while mask != 0 {
             let k = mask.trailing_zeros() as usize;
             let mut id = unsafe { self.shape[k].assume_init() };
-            if id >= WIDE_SHAPE {
+            if id >= WIDE_SHAPE && mode == DecodeMode::Normal {
                 let q = *wide_defs.get((id - WIDE_SHAPE) as usize).ok_or(E_REC)?;
                 let (n, _, keys, _) = scan_keys(mp, mp.len(), q).ok_or(E_REC)?;
                 let keys = parse_key_strings(mp, keys, n)?.ok_or(E_REC)?;
@@ -214,9 +218,15 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
         bin_refs,
         ..
     } = codec;
-    if reserve(w, end + 1).is_err()
-        || reserve(f, end / 5 + 2).is_err()
-        || reserve(s, end + 33).is_err()
+    let need_w = end + 1;
+    let need_f = end / 5 + 2;
+    let need_s = end + 33;
+    if (w.capacity() - w.len() < need_w
+        || f.capacity() - f.len() < need_f
+        || s.capacity() - s.len() < need_s)
+        && (reserve(w, need_w).is_err()
+            || reserve(f, need_f).is_err()
+            || reserve(s, need_s).is_err())
     {
         // Lower-memory path for large frames: the general decoder grows the
         // lanes incrementally. No lane was modified yet.
@@ -324,6 +334,8 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
     match res {
         Ok(FastOutcome::Done(p)) if p == end && counters.roots > 0 => {
             if counters.roots > 0x3fff_ffff {
+                seq_dec.rollback_undo();
+                seq_dec.clear_block_undo();
                 return Err(E_TAPE);
             }
             unsafe {
@@ -342,6 +354,7 @@ pub fn decode_block_fast(codec: &mut Codec, mp: &[u8], start: usize) -> R<Option
             }
             b.truncate(b_base);
             seq_dec.rollback_undo();
+            seq_dec.clear_block_undo();
             Ok(None)
         }
     }
@@ -439,7 +452,11 @@ unsafe fn copy_long_string(src: *const u8, p: usize, l: usize, dst: *mut u8) -> 
 /// Scan a record key array of plain string keys. Returns
 /// `(key_count, header_start, keys_start, keys_end)` or None to use the
 /// general decoder.
-fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize, usize)> {
+pub(crate) fn scan_keys(
+    b: &[u8],
+    end: usize,
+    mut q: usize,
+) -> Option<(usize, usize, usize, usize)> {
     if q >= end {
         return None;
     }
@@ -541,7 +558,7 @@ unsafe fn key_len(src: *const u8, p: &mut usize) -> usize {
 
 /// Parse the key strings already validated by `scan_keys`; None means an
 /// invalid UTF-8 key that the general decoder must sanitize.
-fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>> {
+pub(crate) fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>> {
     let mut keys = Vec::new();
     reserve(&mut keys, n)?;
     for _ in 0..n {
@@ -575,6 +592,103 @@ fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>>
         keys.push(copy(s)?);
     }
     Ok(Some(keys))
+}
+
+/// Marker for a wide shape that has not been offered to the shape cache yet.
+const WIDE_UNTRIED: u32 = u32::MAX;
+/// Marker for a wide shape that stays wide (cache budget or invalid keys).
+const WIDE_PROMOTE_OFF: u32 = u32::MAX - 1;
+
+/// Promote a frame-local wide record to a cached shape on a later reference.
+/// The cache bounds keep a long-lived stream of new key sets from growing it.
+fn promote_wide(
+    shapes: &mut ShapeCache,
+    mp: &[u8],
+    wide_defs: &[usize],
+    wide_shapes: &mut [u32],
+    ord: usize,
+) -> R<Option<u32>> {
+    let Some(&q) = wide_defs.get(ord) else {
+        return Ok(None);
+    };
+    let state = wide_shapes[ord];
+    if state != WIDE_UNTRIED {
+        return Ok((state < WIDE_SHAPE).then_some(state));
+    }
+    let Some((n, header_start, keys_start, q_end)) = scan_keys(mp, mp.len(), q) else {
+        wide_shapes[ord] = WIDE_PROMOTE_OFF;
+        return Ok(None);
+    };
+    let raw = &mp[header_start..q_end];
+    if let Some(id) = shapes.lookup(raw) {
+        wide_shapes[ord] = id;
+        return Ok(Some(id));
+    }
+    if shapes.shapes.len() >= MAX_SHAPES
+        || shapes.key_bytes.saturating_add(raw.len()) > MAX_KEY_BYTES
+    {
+        wide_shapes[ord] = WIDE_PROMOTE_OFF;
+        return Ok(None);
+    }
+    let Some(keys) = parse_key_strings(mp, keys_start, n)? else {
+        wide_shapes[ord] = WIDE_PROMOTE_OFF;
+        return Ok(None);
+    };
+    let id = shapes.intern_keys(keys)?;
+    wide_shapes[ord] = id;
+    Ok(Some(id))
+}
+
+/// Promote a sequential wide slot to a cached shape on a later reference.
+fn promote_seq_slot(shapes: &mut ShapeCache, slot: &mut SlotKeys) -> R<Option<u32>> {
+    if let Some(id) = shapes.lookup(&slot.enc) {
+        slot.cached = Some(id);
+        return Ok(Some(id));
+    }
+    if shapes.shapes.len() >= MAX_SHAPES
+        || shapes.key_bytes.saturating_add(slot.enc.len()) > MAX_KEY_BYTES
+    {
+        return Ok(None);
+    }
+    crate::decode::slot_materialize(slot)?;
+    let id = shapes.intern_keys_cloned(&slot.keys)?;
+    slot.cached = Some(id);
+    Ok(Some(id))
+}
+
+/// Turn the fast-loop record definitions into dictionary frame state so the
+/// general decoder can resolve references after a fallback.
+fn apply_dict_slots(
+    dict_dec: &mut DictDecFrame,
+    slots: &SlotTable,
+    mp: &[u8],
+    wide_defs: &[usize],
+    shapes: &mut ShapeCache,
+) -> R<()> {
+    let mut mask = slots.mask;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let id = unsafe { slots.shape[idx].assume_init() };
+        if id >= WIDE_SHAPE && (id & WIDE_SLOT) != 0 {
+            continue;
+        }
+        let shape_id = if id >= WIDE_SHAPE {
+            let q = *wide_defs.get((id - WIDE_SHAPE) as usize).ok_or(E_REC)?;
+            let (n, _, keys_start, _) = scan_keys(mp, mp.len(), q).ok_or(E_REC)?;
+            let keys = parse_key_strings(mp, keys_start, n)?.ok_or(E_REC)?;
+            shapes.intern_keys(keys)?
+        } else {
+            id
+        };
+        if idx < 32 {
+            dict_dec.set_shared_override(idx, shape_id)?;
+        } else {
+            dict_dec.own[idx - 32] = Some(shape_id);
+            dict_dec.own_mask |= 1u32 << (idx - 32);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,6 +732,7 @@ fn define_record_fast(
                 dict_dec.set_shared_override(idx, shape_id)?;
             } else {
                 dict_dec.own[idx - 32] = Some(shape_id);
+                dict_dec.own_mask |= 1u32 << (idx - 32);
             }
         }
     }
@@ -634,29 +749,60 @@ fn resolve_record_fast(
     dict: &mut DictState,
     dict_dec: &mut DictDecFrame,
     slots: &mut SlotTable,
+    bin_refs: bool,
 ) -> R<Option<(u32, u32)>> {
     let idx = (token & 0x3f) as usize;
     if let Some((shape_id, count)) = slots.get(idx) {
         return Ok(Some((shape_id, count)));
     }
-    let shape_id = match mode {
+    let (shape_id, count) = match mode {
         DecodeMode::Normal => return Ok(None),
         DecodeMode::Sequential => {
-            if idx >= 32 {
-                return Ok(None);
-            }
             let slot = match seq_dec.slots[idx].as_mut() {
                 Some(slot) => slot,
                 None => return Ok(None),
             };
-            resolve_slot(shapes, slot)?
+            let count = crate::decode::slot_count(slot);
+            if count > MAX_PAYLOAD {
+                return Err(E_TAPE);
+            }
+            if let Some(id) = slot.cached {
+                if id >= WIDE_SHAPE {
+                    if let Some(shape_id) = promote_seq_slot(shapes, slot)? {
+                        slots.set(idx, shape_id, count as u32);
+                        return Ok(Some((shape_id, count as u32)));
+                    }
+                    slots.set(idx, id, count as u32);
+                    return Ok(Some((id, count as u32)));
+                }
+                if (id as usize) < shapes.shapes.len() {
+                    slots.set(idx, id, count as u32);
+                    return Ok(Some((id, count as u32)));
+                }
+            }
+            (resolve_slot(shapes, slot)?, count)
         }
         DecodeMode::Dict => {
+            // On a reloaded retry the shared table is overlaid with the old
+            // keys for known ids and restored afterwards. Intern the keys into
+            // the shape cache instead of handing out a slot cache reference:
+            // shape keys survive restore with the old-key mapping, and the JS
+            // slot cache is never poisoned with overlay keys.
+            let wide_ok = bin_refs && !dict.reloaded;
+            let gen = dict.slot_gen(idx);
             if idx < 32 {
-                if let Some(&id) = dict_dec.shared_override.get(&idx) {
-                    id
+                if !dict_dec.shared_override.is_empty() {
+                    if let Some(&id) = dict_dec.shared_override.get(&idx) {
+                        (id, 0)
+                    } else if let Some(slot) = dict.shared.get_mut(idx) {
+                        resolve_dict_record(shapes, slot, idx, gen, wide_ok)?
+                    } else if dict.reloaded {
+                        return Ok(None);
+                    } else {
+                        return Err(E_NEED_SHARED);
+                    }
                 } else if let Some(slot) = dict.shared.get_mut(idx) {
-                    resolve_slot(shapes, slot)?
+                    resolve_dict_record(shapes, slot, idx, gen, wide_ok)?
                 } else if dict.reloaded {
                     return Ok(None);
                 } else {
@@ -664,23 +810,52 @@ fn resolve_record_fast(
                 }
             } else {
                 match dict_dec.own[idx - 32] {
-                    Some(id) => id,
+                    Some(id) => (id, 0),
                     None => return Ok(None),
                 }
             }
         }
     };
-    let count = shapes
-        .shapes
-        .get(shape_id as usize)
-        .ok_or(E_REC)?
-        .keys
-        .len();
+    let count = if shape_id >= WIDE_SHAPE {
+        count
+    } else if count != 0 {
+        count
+    } else {
+        shapes
+            .shapes
+            .get(shape_id as usize)
+            .ok_or(E_REC)?
+            .keys
+            .len()
+    };
     if shape_id as usize > MAX_PAYLOAD || count > MAX_PAYLOAD {
         return Err(E_TAPE);
     }
     slots.set(idx, shape_id, count as u32);
     Ok(Some((shape_id, count as u32)))
+}
+
+#[inline]
+fn resolve_dict_record(
+    shapes: &mut ShapeCache,
+    slot: &mut SlotKeys,
+    idx: usize,
+    gen: u32,
+    wide_ok: bool,
+) -> R<(u32, usize)> {
+    let count = crate::decode::slot_count(slot);
+    if count > MAX_PAYLOAD {
+        return Err(E_TAPE);
+    }
+    if wide_ok && slot.enc.len() > MAX_KEY_BYTES {
+        return Ok((wide_slot_id(false, idx, gen), count));
+    }
+    if let Some(id) = slot.cached {
+        if (id as usize) < shapes.shapes.len() && id < WIDE_SHAPE {
+            return Ok((id, count));
+        }
+    }
+    Ok((resolve_slot(shapes, slot)?, count))
 }
 
 /// Safety: lane pointers are writable for the reservations made in
@@ -715,8 +890,10 @@ unsafe fn fast_loop(
     let mut frames: Vec<FastFrame> = Vec::new();
     let mut keybuf: Vec<u8> = Vec::new();
     let mut enc: Vec<u8> = Vec::new();
-    // Start of the key array of every `WIDE_REC`, by ordinal.
+    // Start of the key array of every `WIDE_REC`, by ordinal, and its
+    // promoted shape (or a marker that it stays wide).
     let mut wide_defs: Vec<usize> = Vec::new();
+    let mut wide_shapes: Vec<u32> = Vec::new();
 
     macro_rules! emit {
         ($x:expr) => {{
@@ -748,13 +925,78 @@ unsafe fn fast_loop(
             }
         }};
     }
+    macro_rules! num_f64 {
+        ($v:expr) => {{
+            let v: f64 = $v;
+            let bits = v.to_bits();
+            // Below 2^32 every nonzero low mantissa bit is fractional, so the
+            // common non-integer double needs no int conversion or range check.
+            if ((bits >> 52) & 0x7ff) < 1055 && (bits & 0x000f_ffff) != 0 {
+                emit!(F64);
+                // Safety: every F64 token consumes at least five input bytes,
+                // and `decode_root` reserves `end / 5 + 2` f64 entries.
+                *f0.add(fi) = v;
+                fi += 1;
+            } else {
+                num!(v);
+            }
+        }};
+    }
     // Number arrays are common enough to read their leading doubles in a tight
     // loop; the result is the number of elements left for the main loop.
+    // Read the scalar tokens shared by the record field loop, the bypass
+    // before container dispatch, and the main token match. `at` is the number
+    // of token bytes already consumed from `p` (0 or 1).
+    macro_rules! scalar {
+        ($s:expr, $at:expr) => {{
+            let s: u8 = $s;
+            match s {
+                0x00..=0x3f => {
+                    emit!(((s as u32) << 4) | INT);
+                    p += 1 - $at;
+                    true
+                }
+                0xe0..=0xff => {
+                    emit!(((s as i8 as i32 as u32) << 4) | INT);
+                    p += 1 - $at;
+                    true
+                }
+                0xc0 => {
+                    emit!(NULL);
+                    p += 1 - $at;
+                    true
+                }
+                0xc2 => {
+                    emit!(FALSE);
+                    p += 1 - $at;
+                    true
+                }
+                0xc3 => {
+                    emit!(TRUE);
+                    p += 1 - $at;
+                    true
+                }
+                0xca => {
+                    need!(5 - $at);
+                    num!(f32::from_bits(be32(src, p + 1 - $at)) as f64);
+                    p += 5 - $at;
+                    true
+                }
+                0xcb => {
+                    need!(9 - $at);
+                    num_f64!(f64::from_bits(be64(src, p + 1 - $at)));
+                    p += 9 - $at;
+                    true
+                }
+                _ => false,
+            }
+        }};
+    }
     macro_rules! array_items {
         ($n:expr) => {{
             let mut rest: usize = $n;
             while rest > 0 && end - p >= 9 && *src.add(p) == 0xcb {
-                num!(f64::from_bits(be64(src, p + 1)));
+                num_f64!(f64::from_bits(be64(src, p + 1)));
                 p += 9;
                 rest -= 1;
             }
@@ -774,19 +1016,25 @@ unsafe fn fast_loop(
                 c.wi = wi;
                 c.fi = fi;
                 c.si = si;
+                if mode == DecodeMode::Dict {
+                    apply_dict_slots(dict_dec, &slots, mp, &wide_defs, shapes)?;
+                }
                 return Ok(FastOutcome::Fallback {
                     p: snap.token_start,
                     left: snap.left,
-                    slots: slots.to_options(mp, &wide_defs, shapes)?,
+                    slots: slots.to_options(mp, &wide_defs, shapes, mode)?,
                 });
             }
             c.wi = wi;
             c.fi = fi;
             c.si = si;
+            if mode == DecodeMode::Dict {
+                apply_dict_slots(dict_dec, &slots, mp, &wide_defs, shapes)?;
+            }
             return Ok(FastOutcome::Fallback {
                 p: $token_start,
                 left,
-                slots: slots.to_options(mp, &wide_defs, shapes)?,
+                slots: slots.to_options(mp, &wide_defs, shapes, mode)?,
             });
         }};
     }
@@ -858,6 +1106,52 @@ unsafe fn fast_loop(
         while left > 0 {
             if p >= end {
                 return Err(E_EOF);
+            }
+            if !map_active {
+                let t = *src.add(p);
+                if (0x40..0x80).contains(&t) {
+                    if let Some((mut shape_id, count)) = slots.get((t & 0x3f) as usize) {
+                        if shape_id >= WIDE_SHAPE
+                            && (shape_id & WIDE_SLOT) == 0
+                            && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
+                        {
+                            let ord = (shape_id - WIDE_SHAPE) as usize;
+                            if let Some(id) =
+                                promote_wide(shapes, mp, &wide_defs, &mut wide_shapes, ord)?
+                            {
+                                shape_id = id;
+                                slots.set((t & 0x3f) as usize, id, count);
+                            }
+                        }
+                        emit!(word(OBJ, shape_id as usize));
+                        p += 1;
+                        left = match left
+                            .checked_sub(1)
+                            .and_then(|v| v.checked_add(count as u64))
+                        {
+                            Some(v) => v,
+                            None => return Err(E_EOF),
+                        };
+                        let mut rem = count as usize;
+                        while rem > 0 {
+                            if p >= end {
+                                return Err(E_EOF);
+                            }
+                            let s = *src.add(p);
+                            if scalar!(s, 0) {
+                                left -= 1;
+                                rem -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if scalar!(t, 0) {
+                    left -= 1;
+                    continue;
+                }
             }
             let token_start = p;
             let t = *src.add(p);
@@ -993,19 +1287,33 @@ unsafe fn fast_loop(
             } else if t < 0x40 {
                 emit!(((t as u32) << 4) | INT);
             } else if t < 0x80 {
-                let (shape_id, count) = match resolve_record_fast(
-                    t, mode, shapes, seq_dec, dict, dict_dec, &mut slots,
-                )? {
-                    Some(v) => v,
-                    None => {
-                        emit!(((t as u32) << 4) | INT);
-                        (u32::MAX, 0)
+                if let Some((mut shape_id, count)) = slots.get((t & 0x3f) as usize) {
+                    if shape_id >= WIDE_SHAPE
+                        && (shape_id & WIDE_SLOT) == 0
+                        && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
+                    {
+                        let ord = (shape_id - WIDE_SHAPE) as usize;
+                        if let Some(id) =
+                            promote_wide(shapes, mp, &wide_defs, &mut wide_shapes, ord)?
+                        {
+                            shape_id = id;
+                            slots.set((t & 0x3f) as usize, id, count);
+                        }
                     }
-                };
-                if shape_id != u32::MAX {
                     emit!(word(OBJ, shape_id as usize));
                     add = count as u64;
+                } else {
+                    match resolve_record_fast(
+                        t, mode, shapes, seq_dec, dict, dict_dec, &mut slots, bin_refs,
+                    )? {
+                        Some((shape_id, count)) => {
+                            emit!(word(OBJ, shape_id as usize));
+                            add = count as u64;
+                        }
+                        None => emit!(((t as u32) << 4) | INT),
+                    }
                 }
+            } else if scalar!(t, 1) {
             } else {
                 match t {
                     0x90..=0x9f => {
@@ -1043,7 +1351,7 @@ unsafe fn fast_loop(
                                 emit!(word(MAP, n));
                                 add = (n as u64) * 2;
                             }
-                            DecodeMode::Normal => {
+                            DecodeMode::Normal | DecodeMode::Dict => {
                                 if n > MAX_PAYLOAD {
                                     return Err(E_TAPE);
                                 }
@@ -1077,12 +1385,8 @@ unsafe fn fast_loop(
                                 }
                                 new_map = Some((obj_pos, n, keybuf.len(), wide));
                             }
-                            DecodeMode::Dict => fallback!(token_start),
                         }
                     }
-                    0xc0 => emit!(NULL),
-                    0xc2 => emit!(FALSE),
-                    0xc3 => emit!(TRUE),
                     0xc4 | 0xc5 | 0xc6 => {
                         let len = match t {
                             0xc4 => {
@@ -1165,16 +1469,6 @@ unsafe fn fast_loop(
                         p += 8;
                         emit!(word(BIGINT, 8));
                     }
-                    0xca => {
-                        need!(4);
-                        num!(f32::from_bits(be32(src, p)) as f64);
-                        p += 4;
-                    }
-                    0xcb => {
-                        need!(8);
-                        num!(f64::from_bits(be64(src, p)));
-                        p += 8;
-                    }
                     0xd0 => {
                         need!(1);
                         let v = *src.add(p) as i8 as i32;
@@ -1252,8 +1546,54 @@ unsafe fn fast_loop(
                             Some(keys) => keys,
                             None => fallback!(token_start),
                         };
-                        let (n, _, keys_start, q_end) = keys;
-                        if q_end - q > MAX_KEY_BYTES && bin_refs && mode == DecodeMode::Normal {
+                        let (n, header_start, keys_start, q_end) = keys;
+                        let raw = &mp[header_start..q_end];
+                        if shapes.lookup(raw).is_some() {
+                            match define_record_fast(
+                                mp, keys, id_byte, mode, shapes, seq_dec, dict_dec, &mut slots,
+                            )? {
+                                Some((shape_id, count)) => {
+                                    p = q_end;
+                                    emit!(word(OBJ, shape_id as usize));
+                                    add = count as u64;
+                                }
+                                None => fallback!(token_start),
+                            }
+                        } else if bin_refs && mode == DecodeMode::Sequential {
+                            let idx = (id_byte & 0x3f) as usize;
+                            let (w_def, s_def) = (wi, si);
+                            let enc = copy(&mp[header_start..q_end])?;
+                            let gen = seq_dec.set_slot(
+                                idx,
+                                SlotKeys {
+                                    keys: Vec::new(),
+                                    enc,
+                                    cached: None,
+                                },
+                            )?;
+                            let wide_id = wide_slot_id(true, idx, gen);
+                            if let Some(slot) = seq_dec.slots[idx].as_mut() {
+                                slot.cached = Some(wide_id);
+                            }
+                            emit!(word(TYPED, WIDE_REC_SLOT));
+                            emit!(n as u32);
+                            emit!(wide_slot_word(idx, gen));
+                            let mut kp = keys_start;
+                            for _ in 0..n {
+                                let l = key_len(src, &mut kp);
+                                p = kp;
+                                string_token!(token_start, l, {
+                                    wi = w_def;
+                                    si = s_def;
+                                });
+                                kp = p;
+                            }
+                            slots.set(idx, wide_id, n as u32);
+                            p = q_end;
+                            add = n as u64;
+                        } else if bin_refs && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
+                        {
+                            let idx = (id_byte & 0x3f) as usize;
                             let (w_def, s_def) = (wi, si);
                             emit!(word(TYPED, WIDE_REC));
                             emit!(n as u32);
@@ -1266,9 +1606,11 @@ unsafe fn fast_loop(
                                 });
                             }
                             reserve(&mut wide_defs, 1)?;
+                            reserve(&mut wide_shapes, 1)?;
                             let id = WIDE_SHAPE | wide_defs.len() as u32;
                             wide_defs.push(q);
-                            slots.set((id_byte & 0x3f) as usize, id, n as u32);
+                            wide_shapes.push(WIDE_UNTRIED);
+                            slots.set(idx, id, n as u32);
                             add = n as u64;
                         } else {
                             match define_record_fast(
@@ -1379,7 +1721,6 @@ unsafe fn fast_loop(
                             }
                         }
                     }
-                    0xe0..=0xff => emit!(((t as i8 as i32 as u32) << 4) | INT),
                     _ => fallback!(token_start),
                 }
             }
@@ -1457,6 +1798,9 @@ unsafe fn fast_loop(
                     };
                 }
             }
+        }
+        if multi {
+            seq_dec.note_root(c.roots)?;
         }
         c.roots = match c.roots.checked_add(1) {
             Some(v) => v,

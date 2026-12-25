@@ -18,8 +18,12 @@
 //! * 6 STR: payload is UTF-16 code units; consumes UTF-8 bytes from `utf8`
 //! * 7 ARR: payload is element count; followed by that many nodes
 //! * 8 OBJ: payload is shape id (`js_shape`/`js_shape_keys`), or
-//!   `WIDE_SHAPE | ordinal` for a JS-host wide record; followed by value
-//!   nodes in key order (the shape's keys, or the matching `WIDE_REC` keys)
+//!   `WIDE_SHAPE | ordinal` for a frame-local `WIDE_REC`, or
+//!   `WIDE_SHAPE | WIDE_SLOT | [WIDE_SEQ] | gen << 6 | slot` for a wide slot;
+//!   followed by value nodes in key order (the shape's keys, or the matching
+//!   wide record keys). `WIDE_SEQ` selects the sequential namespace (slots
+//!   0..63) from the dictionary shared namespace (slots 0..31); gen is the
+//!   19-bit key generation of that slot.
 //! * 9 BIN: payload is byte length; consumes bytes from `bytes`
 //! * 10 DATE: consumes one f64 (milliseconds since epoch, NaN = invalid Date)
 //! * 11 BIGINT: payload is byte length of big-endian two's-complement bytes;
@@ -42,6 +46,12 @@
 //!     bytes. Later references to the record are `OBJ` nodes with payload
 //!     `WIDE_SHAPE | ordinal`, where the ordinal counts `WIDE_REC` nodes in
 //!     tape order.
+//!   - 0x203 WIDE_REC_SLOT: two raw words (key count, raw slot word), then key
+//!     `STR` nodes and values as for `WIDE_REC`. The slot word packs
+//!     `slot | gen << 6` (6-bit slot, 19-bit key generation). Later references
+//!     are `OBJ` nodes with payload from `wide_slot_id`; the host caches keys
+//!     per namespace, slot and generation, so a changed slot or unread
+//!     definition refreshes them through `js_seq_keys`/`js_dict_keys`.
 //!   - 0x204 STR_BYTES (JS-host writer only): the raw word is the UTF-8 byte
 //!     length; it consumes that many bytes from `s` instead of `b` and
 //!     encodes a msgpack str without scanning the string for its end.
@@ -86,7 +96,7 @@
 //!   `js_frame_next`, `js_frame_next_raw`, `js_block_next_batch`) update it
 //!   before returning, so the host can read lengths without a second `js_sync`
 //!   call. `js_sync(out_ptr)` still works. Asking for it also marks the JS
-//!   host, which enables `TYPED` 0x200 binary references and 0x201/0x202
+//!   host, which enables `TYPED` 0x200 binary references and 0x201/0x202/0x203
 //!   wide maps/records in decoded tape. Go and native Rust never ask for it.
 //! * `js_shapes_clear()` drops the shape cache (live sequential/dictionary
 //!   structures keep their key copies and re-intern cached ids lazily).
@@ -97,6 +107,10 @@
 //!   `0xffffffff` on error.
 //! * `js_shape_keys(id) -> len`: writes JSON key array to `aux`; returns
 //!   `0xffffffff` if the id is not in the cache.
+//! * `js_dict_keys(slot) -> len`: writes the loaded shared structure's key
+//!   array as JSON to `aux`; returns `0xffffffff` when the slot is missing.
+//! * `js_seq_keys(slot) -> len`: writes a sequential decoder slot's key array
+//!   as JSON to `aux`; returns `0xffffffff` when the slot is missing.
 //!
 //! Values:
 //! * `js_ext_set(ptr, 256) -> status` sets the extension decoding kind per
@@ -134,8 +148,13 @@
 //!   `js_seq_take_raw() -> status` (pending msgpack bytes in `out`),
 //!   `js_seq_append_raw(ptr, len) -> status` (append msgpack bytes),
 //! * `js_block_reserve(len) -> ptr` reserves `len` more receive bytes and
-//!   returns their offset (0 on allocation failure); the host writes the bytes
-//!   there. `js_block_next_batch() -> result` decodes the block into tape.
+//!   returns their offset (0 on allocation failure). The host writes there and
+//!   calls `js_block_commit(len)`; reserved bytes are not part of the receive
+//!   buffer and are invisible to decoding until that commit, and a host that
+//!   skips the commit leaves the buffered block unchanged.
+//!   `js_block_next_batch() -> result` decodes the block into tape.
+//! * `js_block_abort(consumed)`: the host failed while reading value `consumed`
+//!   of the current batch; drop sequential slot changes from roots after it.
 //! * `js_block_need() -> n`: additional input bytes the block decoder needs
 //!   before it can make progress (rest of the 8-byte header, then rest of the
 //!   current block or skipped payload, following its 64 MiB limit and header
@@ -422,6 +441,40 @@ pub extern "C" fn js_shape_keys(id: u32) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn js_dict_keys(slot: u32) -> u32 {
+    let c = codec();
+    let keys = match c.dict.shared.get(slot as usize) {
+        Some(entry) => &entry.keys,
+        None => return u32::MAX,
+    };
+    if crate::json::encode_json_key_array(keys, &mut c.aux).is_err() {
+        return u32::MAX;
+    }
+    c.aux.len() as u32
+}
+
+#[no_mangle]
+pub extern "C" fn js_seq_keys(slot: u32) -> u32 {
+    let c = codec();
+    let entry = match c
+        .seq_dec
+        .slots
+        .get_mut(slot as usize)
+        .and_then(|s| s.as_mut())
+    {
+        Some(entry) => entry,
+        None => return u32::MAX,
+    };
+    if crate::decode::slot_materialize(entry).is_err() {
+        return u32::MAX;
+    }
+    if crate::json::encode_json_key_array(&entry.keys, &mut c.aux).is_err() {
+        return u32::MAX;
+    }
+    c.aux.len() as u32
+}
+
+#[no_mangle]
 pub extern "C" fn js_encode() -> u32 {
     let c = codec();
     c.out_len = 0;
@@ -569,8 +622,22 @@ pub extern "C" fn js_block_reserve(len: usize) -> *mut u8 {
 }
 
 #[no_mangle]
+pub extern "C" fn js_block_commit(len: usize) -> u32 {
+    // Safety: the host writes exactly `len` bytes at the pointer returned by
+    // `js_block_reserve(len)` before calling this.
+    unsafe { codec().block_commit(len) };
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn js_block_need() -> usize {
     codec().block_need()
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_abort(consumed: u32) -> u32 {
+    codec().seq_dec.abort_after_root(consumed);
+    0
 }
 
 #[no_mangle]
