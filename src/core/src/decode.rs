@@ -409,11 +409,11 @@ impl<'a> Decoder<'a> {
             0xcb => Ok(js_number_string(f64::from_bits(self.be(8)?))),
             0xcf => {
                 let v = self.be(8)?;
-                Ok(bigint::to_decimal(&bigint::from_u64(v)))
+                bigint::u64_to_decimal_checked(v)
             }
             0xd3 => {
                 let v = self.be(8)? as i64;
-                Ok(bigint::to_decimal(&bigint::from_i64(v)))
+                bigint::i64_to_decimal_checked(v)
             }
             0xd4 => {
                 let ty = self.u8()?;
@@ -456,8 +456,8 @@ impl<'a> Decoder<'a> {
 
     fn ext_key(&self, ty: u8, data: &[u8]) -> R<String> {
         match ty {
-            0x00 => Ok("undefined".to_string()),
-            0x42 => Ok(bigint::to_decimal(bigint::canonical(data))),
+            0x00 => crate::util::small_string("undefined"),
+            0x42 => bigint::to_decimal_checked(bigint::canonical(data)),
             _ => Err(E_KEY),
         }
     }

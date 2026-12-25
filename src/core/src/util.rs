@@ -1,5 +1,17 @@
 //! Small shared helpers for msgpack headers, strings, numbers and base64.
 
+use crate::error::{E_ALLOC, R};
+
+/// Copy a short static string into a new fallible `String`.
+pub fn small_string(s: &str) -> R<String> {
+    let mut out = String::new();
+    if out.try_reserve(s.len()).is_err() {
+        return Err(E_ALLOC);
+    }
+    out.push_str(s);
+    Ok(out)
+}
+
 /// Write a msgpack header using the same choices as msgpackr:
 /// `fix | n` when `n < max`; else t8 (if non-zero and n < 256); else t16 for
 /// 16-bit sizes, or `t16 + 1` for 32-bit sizes.

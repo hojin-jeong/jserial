@@ -231,7 +231,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             let v: f64 = text.parse().map_err(|_| E_JSON)?;
             num_tape(self.codec, v)
         } else {
-            let canon = bigint::from_decimal(text).ok_or(E_JSON)?;
+            let canon = match bigint::from_decimal_checked(text)? {
+                Some(canon) => canon,
+                None => return Err(E_JSON),
+            };
             if let Some(v) = bigint::to_i64(&canon) {
                 if (-SAFE_INT..=SAFE_INT).contains(&v) {
                     return num_tape(self.codec, v as f64);
@@ -534,7 +537,7 @@ impl<'a> JsonWriter<'a> {
                 let end = self.bi.checked_add(n).ok_or(E_TAPE)?;
                 let bytes = self.b.get(self.bi..end).ok_or(E_TAPE)?;
                 self.bi = end;
-                let dec = bigint::to_decimal(bytes);
+                let dec = bigint::to_decimal_checked(bytes)?;
                 self.out.extend_from_slice(dec.as_bytes());
             }
             TYPED => {

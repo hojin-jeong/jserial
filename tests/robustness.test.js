@@ -339,6 +339,86 @@ function attemptPermissive (serializer, frame, label, useView, sentinelFrame, go
   return outcome
 }
 
+function testBigIntExactnessAndTiming () {
+  const serializer = new Json({ options: { copyBuffers: true } })
+  try {
+    const goodFrame = Buffer.from(serializer.serialize(RECOVERY_VALUE))
+    const keyBytes = 100000
+    const head = Buffer.alloc(7)
+    head[0] = 0x81
+    head[1] = 0xc9
+    head.writeUInt32BE(keyBytes, 2)
+    head[6] = 0x42
+    const keyPayload = Buffer.alloc(keyBytes, 0x55)
+    const keyFrame = makeFrame(Buffer.concat([head, keyPayload, Buffer.from([0x01])]))
+    const expectedKey = BigInt('0x' + keyPayload.toString('hex')).toString()
+    const started = performance.now()
+    let decodedKey
+    try {
+      decodedKey = serializer.deserialize(keyFrame)
+    } catch (err) {
+      noteTrap('bigint-key decode', err) || fail('bigint-key decode', `${err.name}: ${err.message}`)
+    }
+    const keyMs = performance.now() - started
+    if (decodedKey !== undefined) {
+      checks++
+      const keys = decodedKey && typeof decodedKey === 'object' ? Object.keys(decodedKey) : []
+      if (keys.length !== 1 || keys[0] !== expectedKey || decodedKey[expectedKey] !== 1) {
+        fail('bigint-key exact', `got ${keys.length} keys, match=${keys[0] === expectedKey}`)
+      }
+      checks++
+      if (keyMs > 2000) {
+        fail('bigint-key timing', `100000-byte BigInt key took ${keyMs.toFixed(1)}ms (limit 2000ms)`)
+      }
+    }
+    recover(serializer, 'bigint-key', goodFrame)
+
+    const values = [
+      0n, 1n, -1n, 127n, 128n, -128n, -129n, 255n, 256n, -256n,
+      (1n << 63n) - 1n, 1n << 63n, -(1n << 63n), -(1n << 63n) - 1n,
+      (1n << 64n) - 1n, 1n << 64n, -(1n << 64n), -(1n << 64n) - 1n,
+      (1n << 128n) - 1n, 1n << 128n, -(1n << 128n), -(1n << 128n) - 1n,
+    ]
+    const rng = makeRng(0xb16b00b5)
+    for (let i = 0; i < 30; i++) {
+      const len = 1 + Math.floor(rng() * 96)
+      const raw = Buffer.alloc(len)
+      for (let j = 0; j < len; j++) raw[j] = Math.floor(rng() * 256)
+      raw[0] = (raw[0] & 0x7f) | 0x40
+      values.push(BigInt('0x' + raw.toString('hex')))
+      raw[0] |= 0x80
+      values.push(BigInt('0x' + raw.toString('hex')) - (1n << BigInt(len * 8)))
+    }
+    for (const len of [1000, 10000, 100000]) {
+      const raw = makeBytes(len, 0x51a7c0de ^ len)
+      raw[0] = (raw[0] & 0x7f) | 0x40
+      values.push(BigInt('0x' + raw.toString('hex')))
+      raw[0] |= 0x80
+      values.push(BigInt('0x' + raw.toString('hex')) - (1n << BigInt(len * 8)))
+    }
+    let bigIntFailures = 0
+    for (const value of values) {
+      try {
+        const frame = serializer.serialize(value)
+        if (frame instanceof Error) throw frame
+        const got = serializer.deserialize(frame)
+        if (got !== value) throw new Error(`mismatch for ${value.toString(16).slice(0, 40)}`)
+      } catch (err) {
+        bigIntFailures++
+        if (bigIntFailures <= 5) {
+          noteTrap('bigint-roundtrip', err) ||
+            fail('bigint-roundtrip', `${err.name}: ${err.message}; bits=${value.toString(16).length * 4}`)
+        }
+      }
+    }
+    check('bigint-roundtrip exact', bigIntFailures === 0,
+      `${bigIntFailures}/${values.length} values failed`)
+    recover(serializer, 'bigint-roundtrip', goodFrame)
+  } finally {
+    try { serializer.destroy() } catch {}
+  }
+}
+
 function testMemoryBound () {
   trackedInstances.length = 0
   trackingInstances = true
@@ -1412,6 +1492,7 @@ async function main () {
     const namespace = process.argv[3]
     await runSections([
       ['memory-bound', testMemoryBound],
+      ['bigint-exactness-timing', testBigIntExactnessAndTiming],
       ['corrupt-frames', testCorruptFrames],
       ['fast-loop-malformed-frames', testFastLoopMalformedFrames],
       ['fast-loop-malformed-block-streams', testFastLoopMalformedBlockStreams],
