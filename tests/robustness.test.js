@@ -1524,6 +1524,7 @@ function installThrowOnce (method, message) {
   proto[method] = function (...args) {
     if (!fired) {
       fired = true
+      this.trapped = true
       throw new WebAssembly.RuntimeError(message)
     }
     return saved.apply(this, args)
@@ -1708,6 +1709,7 @@ async function testCoreTrapRecovery (namespace) {
       const proto = Core.CoreInstance.prototype
       const savedEncode = proto.encodeValues
       proto.encodeValues = function () {
+        this.reset()
         return { status: 1, over: false }
       }
       try {
@@ -1750,6 +1752,7 @@ async function testCoreTrapRecovery (namespace) {
         if (first) {
           first = false
           firedResolve()
+          this.trapped = true
           throw new WebAssembly.RuntimeError('timer flush trap')
         }
         return savedFlush.apply(this, args)
@@ -1792,6 +1795,7 @@ async function testCoreTrapRecovery (namespace) {
     const savedRelease = Core.releaseInstance
     proto.encodeValues = function () {
       trapped = this
+      this.trapped = true
       throw new WebAssembly.RuntimeError('nested spare trap')
     }
     Core.releaseInstance = function (instance) {
@@ -1822,6 +1826,68 @@ async function testCoreTrapRecovery (namespace) {
       Core.releaseInstance = savedRelease
       try { writer.destroy() } catch {}
       try { sink.destroy() } catch {}
+    }
+  }
+
+  for (const mode of ['callback', 'throw']) {
+    const chunks = []
+    const sink = new EventEmitter()
+    sink.destroy = () => {}
+    let writes = 0
+    sink.write = (chunk, callback) => {
+      writes++
+      chunks.push(Buffer.from(chunk))
+      if (writes === 1) {
+        if (mode === 'throw') throw new Error('timer transport failure')
+        callback(new Error('timer transport failure'))
+        return true
+      }
+      callback()
+      return true
+    }
+    const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 10 })
+    try {
+      await withTimeout(writer.write({ timer: 1 }), READ_TIMEOUT_MS, 'timer transport write')
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      const outcome = await settlePromise(writer.write({ after: 2 }), 'timer transport consume')
+      check(`timer ${mode} transport swallowed`, outcome.state === 'fulfilled',
+        outcome.state === 'fulfilled' ? 'ok' : valueText(outcome.error))
+      await withTimeout(writer.flush(), READ_TIMEOUT_MS, `timer ${mode} flush`)
+      await verifyRecoveredChunks(chunks, [{ timer: 1 }, { after: 2 }], `timer-${mode}-transport`)
+    } catch (err) {
+      if (!noteTrap(`timer-${mode}-transport`, err)) fail(`timer-${mode}-transport`, err)
+    } finally {
+      try { writer.destroy() } catch {}
+    }
+  }
+
+  {
+    const chunks = []
+    const sink = new EventEmitter()
+    sink.destroy = () => {}
+    let writes = 0
+    sink.write = (chunk, callback) => {
+      writes++
+      chunks.push(Buffer.from(chunk))
+      if (writes === 1) callback(new Error('flush transport failure'))
+      else callback()
+      return true
+    }
+    const writer = Json.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+    try {
+      await withTimeout(writer.write({ a: 1 }), READ_TIMEOUT_MS, 'flush transport write')
+      const outcome = await settlePromise(writer.flush(), 'explicit flush transport')
+      check('explicit flush transport rejects',
+        outcome.state === 'rejected' && outcome.error instanceof Error &&
+          outcome.error.message === 'flush transport failure',
+        outcome.state === 'rejected' ? valueText(outcome.error) : `state=${outcome.state}`)
+      await withTimeout(writer.write({ a: 2 }), READ_TIMEOUT_MS, 'flush transport write after')
+      await withTimeout(writer.flush(), READ_TIMEOUT_MS, 'flush transport flush after')
+      await verifyRecoveredChunks(chunks, [{ a: 1 }, { a: 2 }], 'flush-transport-recovery')
+    } catch (err) {
+      if (!noteTrap('flush-transport', err)) fail('flush-transport', err)
+    } finally {
+      try { writer.destroy() } catch {}
     }
   }
 }

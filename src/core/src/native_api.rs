@@ -2,6 +2,83 @@ use crate::decode::DecodeMode;
 use crate::encode::EncodeMode;
 use crate::shape::MAX_SHAPES;
 use crate::tape::{word, Codec, F64, OBJ};
+use crate::{Codec as NativeCodec, Error, Value};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+thread_local! {
+    static ALLOC_ARMED: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_REMAINING: Cell<usize> = const { Cell::new(0) };
+    static ALLOC_TRIGGERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn should_fail_alloc() -> bool {
+    ALLOC_ARMED
+        .try_with(|armed| {
+            if !armed.get() {
+                return false;
+            }
+            ALLOC_REMAINING
+                .try_with(|remaining| {
+                    let left = remaining.get();
+                    if left == 0 {
+                        let _ = ALLOC_TRIGGERED.try_with(|t| t.set(true));
+                        true
+                    } else {
+                        remaining.set(left - 1);
+                        false
+                    }
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+struct FailingAlloc;
+
+unsafe impl GlobalAlloc for FailingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if should_fail_alloc() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { System.alloc(layout) }
+        }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if should_fail_alloc() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { System.alloc_zeroed(layout) }
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if should_fail_alloc() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static TEST_ALLOC: FailingAlloc = FailingAlloc;
+
+fn arm_alloc_failure(remaining: usize) {
+    ALLOC_REMAINING.with(|r| r.set(remaining));
+    ALLOC_TRIGGERED.with(|t| t.set(false));
+    ALLOC_ARMED.with(|a| a.set(true));
+}
+
+fn disarm_alloc_failure() -> bool {
+    ALLOC_ARMED.with(|a| a.set(false));
+    ALLOC_TRIGGERED.with(|t| t.get())
+}
 
 #[test]
 fn seq_pack_failure_rolls_back_record_slots() {
@@ -67,10 +144,97 @@ fn native_decode_frame_respects_shape_budget() {
     assert!(dec.shapes.shapes.len() <= MAX_SHAPES + 2);
 }
 
+fn literal_block(mp: &[u8]) -> Vec<u8> {
+    let n = mp.len();
+    let mut out = Vec::with_capacity(n + 16);
+    if n < 15 {
+        out.push((n as u8) << 4);
+    } else {
+        out.push(0xf0);
+        let mut k = n - 15;
+        while k >= 255 {
+            out.push(255);
+            k -= 255;
+        }
+        out.push(k as u8);
+    }
+    out.extend_from_slice(mp);
+    out
+}
+
+fn lz4_frame(mp: &[u8]) -> Vec<u8> {
+    let comp = literal_block(mp);
+    let mut out = Vec::with_capacity(10 + comp.len());
+    out.extend_from_slice(&[4, 4]);
+    out.extend_from_slice(&(mp.len() as u32).to_be_bytes());
+    out.extend_from_slice(&(comp.len() as u32).to_be_bytes());
+    out.extend_from_slice(&comp);
+    out
+}
+
+fn sweep_decode_failure(name: &str, frame: &[u8], clean_frame: &[u8], clean_value: &Value) {
+    let mut saw_failure = false;
+    for fail_at in 1..=10_000usize {
+        let mut codec = NativeCodec::new();
+        arm_alloc_failure(fail_at);
+        let res = codec.decode(frame);
+        let triggered = disarm_alloc_failure();
+        if !triggered {
+            assert_eq!(
+                res,
+                Err(Error::TrailingData),
+                "{name}: fail_at={fail_at} unexpectedly returned {res:?}"
+            );
+            break;
+        }
+        saw_failure = true;
+        assert_eq!(
+            res,
+            Err(Error::OutOfMemory),
+            "{name}: fail_at={fail_at} returned {res:?} instead of OutOfMemory"
+        );
+        let clean = codec
+            .decode(clean_frame)
+            .unwrap_or_else(|e| panic!("{name}: clean decode after fail_at={fail_at}: {e:?}"));
+        assert_eq!(clean, *clean_value, "{name}: fail_at={fail_at}");
+    }
+    assert!(saw_failure, "{name}: allocator was never hit during decode");
+}
+
 #[test]
-fn block_reservation_failure_skips_block_and_keeps_stream() {
+fn decode_allocation_failures_are_fallible() {
+    let mut encoder = NativeCodec::new();
+    let clean_value = Value::String("ok".to_string());
+    let clean_frame = encoder.encode(&clean_value).expect("clean encode failed");
+
+    let mut key_frame = Vec::with_capacity(10 + 65536);
+    key_frame.push(0x81);
+    key_frame.push(0xdb);
+    key_frame.extend_from_slice(&65536u32.to_be_bytes());
+    key_frame.extend(std::iter::repeat_n(b'a', 65536));
+    key_frame.push(0x01);
+    key_frame.push(0x00);
+    sweep_decode_failure(
+        "long-interned-key",
+        &lz4_frame(&key_frame),
+        &clean_frame,
+        &clean_value,
+    );
+
+    let float_key_frame = [
+        0x81, 0xcb, 0x3f, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+    ];
+    sweep_decode_failure(
+        "float-map-key",
+        &lz4_frame(&float_key_frame),
+        &clean_frame,
+        &clean_value,
+    );
+}
+
+fn block_stream() -> Vec<u8> {
     let mut blocks = Vec::new();
-    // A block whose output reservation will be failed by the test hook.
+    // A block whose output reservation is failed by the allocator.
     blocks.extend_from_slice(&(1u32 << 20).to_le_bytes());
     blocks.extend_from_slice(&1u32.to_le_bytes());
     blocks.push(0);
@@ -78,19 +242,36 @@ fn block_reservation_failure_skips_block_and_keeps_stream() {
     blocks.extend_from_slice(&1u32.to_le_bytes());
     blocks.extend_from_slice(&2u32.to_le_bytes());
     blocks.extend_from_slice(&[0x10, 0x01]);
+    blocks
+}
+
+#[test]
+fn block_reservation_failure_skips_block_and_keeps_stream() {
+    let mut encoder = NativeCodec::new();
+    let clean_value = Value::String("ok".to_string());
+    let clean_frame = encoder.encode(&clean_value).expect("clean encode failed");
 
     let mut c = Codec::default();
-    c.recv = blocks.clone();
-    crate::util::fail_next_reserve();
-    assert_eq!(c.block_next_batch(), Err(crate::error::E_ALLOC));
+    c.recv = block_stream();
+    arm_alloc_failure(0);
+    let first = c.block_next_batch();
+    assert!(disarm_alloc_failure(), "load_block allocation was not hit");
+    assert_eq!(first, Err(crate::error::E_ALLOC));
     assert_eq!(c.block_next_batch(), Ok(1));
     assert_eq!(c.block_error, 0);
+    assert_eq!(c.decode_frame(&clean_frame, DecodeMode::Normal), Ok(()));
 
     let mut c = Codec::default();
-    c.recv = blocks;
-    crate::util::fail_next_reserve();
-    assert_eq!(c.block_next_raw(), Err(crate::error::E_ALLOC));
+    c.recv = block_stream();
+    arm_alloc_failure(0);
+    let first = c.block_next_raw();
+    assert!(
+        disarm_alloc_failure(),
+        "block_next_raw allocation was not hit"
+    );
+    assert_eq!(first, Err(crate::error::E_ALLOC));
     assert_eq!(c.block_next_raw(), Ok(crate::BLOCK_VALUE));
     assert_eq!(c.out_len, 1);
     assert_eq!(&c.out[c.out_start..c.out_start + c.out_len], &[0x01]);
+    assert_eq!(c.decode_frame(&clean_frame, DecodeMode::Normal), Ok(()));
 }

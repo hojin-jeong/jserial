@@ -53,29 +53,9 @@ impl<V: FallibleReserve + ?Sized> FallibleReserve for &mut V {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static FAIL_NEXT_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-pub fn fail_next_reserve() {
-    FAIL_NEXT_RESERVE.with(|flag| flag.set(true));
-}
-
-#[cfg(test)]
-#[inline]
-fn take_fail_reserve() -> bool {
-    FAIL_NEXT_RESERVE.with(|flag| flag.replace(false))
-}
-
 /// Fallibly reserve room for `additional` more elements/bytes.
 #[inline]
 pub fn reserve<V: FallibleReserve + ?Sized>(v: &mut V, additional: usize) -> R<()> {
-    #[cfg(test)]
-    if take_fail_reserve() {
-        return Err(E_ALLOC);
-    }
     v.try_reserve_more(additional).map_err(|_| E_ALLOC)
 }
 
