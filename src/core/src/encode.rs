@@ -45,6 +45,60 @@ fn container_header(o: &mut Vec<u8>, n: usize, fix: u8, max: usize, t16: u8) -> 
     Ok(())
 }
 
+fn install_slot(
+    slots: &mut [Option<SlotKeys>],
+    by_enc: &mut std::collections::HashMap<Vec<u8>, usize>,
+    slot: usize,
+    enc: &[u8],
+    n: u32,
+) -> R<()> {
+    let old = slots[slot].take();
+    let mut map_key = None;
+    if let Some(old_slot) = old.as_ref() {
+        if by_enc.get(old_slot.enc.as_slice()) == Some(&slot) {
+            if let Some((mut key, _)) = by_enc.remove_entry(old_slot.enc.as_slice()) {
+                key.clear();
+                reserve(&mut key, enc.len())?;
+                key.extend_from_slice(enc);
+                map_key = Some(key);
+            }
+        }
+    }
+    let slot_keys = match old {
+        Some(mut s) => {
+            s.enc.clear();
+            reserve(&mut s.enc, enc.len())?;
+            s.enc.extend_from_slice(enc);
+            s.keys.clear();
+            s.cached = Some(n);
+            s
+        }
+        None => {
+            let mut e = Vec::new();
+            reserve(&mut e, enc.len())?;
+            e.extend_from_slice(enc);
+            SlotKeys {
+                keys: Vec::new(),
+                enc: e,
+                cached: Some(n),
+            }
+        }
+    };
+    let key = match map_key {
+        Some(k) => k,
+        None => {
+            let mut k = Vec::new();
+            reserve(&mut k, enc.len())?;
+            k.extend_from_slice(enc);
+            k
+        }
+    };
+    reserve(by_enc, 1)?;
+    by_enc.insert(key, slot);
+    slots[slot] = Some(slot_keys);
+    Ok(())
+}
+
 struct Enc<'a> {
     w: &'a [u32],
     f: &'a [f64],
@@ -139,6 +193,150 @@ impl<'a> Enc<'a> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn encode_record(&mut self, n: usize) -> R<()> {
+        match self.mode {
+            EncodeMode::Normal => {
+                let (epoch, slot) = {
+                    let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
+                    (sh.epoch, sh.slot)
+                };
+                if epoch == self.ep && self.owner[slot as usize] == n as u32 {
+                    self.mp.push(0x40 | slot);
+                } else {
+                    let k = self.nrec & 63;
+                    self.nrec += 1;
+                    self.owner[k] = n as u32;
+                    let sh = &mut self.shapes.shapes[n];
+                    sh.epoch = self.ep;
+                    sh.slot = k as u8;
+                    self.mp.extend_from_slice(&[0xd4, 0x72, 0x40 | k as u8]);
+                    self.mp.extend_from_slice(&sh.enc);
+                }
+            }
+            EncodeMode::Sequential => {
+                let cached = {
+                    let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
+                    let slot = sh.seq_slot as usize;
+                    if slot < 32
+                        && self
+                            .seq_enc
+                            .slots
+                            .get(slot)
+                            .and_then(|s| s.as_ref())
+                            .and_then(|s| s.cached)
+                            == Some(n as u32)
+                    {
+                        Some(slot)
+                    } else {
+                        None
+                    }
+                };
+                let existing = cached.or_else(|| {
+                    let sh = self.shapes.shapes.get(n).ok_or(E_TAPE).ok()?;
+                    let slot = self.seq_enc.by_enc.get(sh.enc.as_slice()).copied()?;
+                    if slot < 32
+                        && self
+                            .seq_enc
+                            .slots
+                            .get(slot)
+                            .and_then(|s| s.as_ref())
+                            .is_some()
+                    {
+                        if let Some(s) = self.seq_enc.slots[slot].as_mut() {
+                            s.cached = Some(n as u32);
+                        }
+                        self.shapes.shapes[n].seq_slot = slot as u8;
+                        Some(slot)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(slot) = existing {
+                    self.mp.push(0x40 | slot as u8);
+                } else {
+                    let enc = copy(self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc.as_slice())?;
+                    let slot = self.seq_enc.next;
+                    self.seq_enc.next = (slot + 1) & 31;
+                    install_slot(
+                        &mut self.seq_enc.slots,
+                        &mut self.seq_enc.by_enc,
+                        slot,
+                        &enc,
+                        n as u32,
+                    )?;
+                    self.shapes.shapes[n].seq_slot = slot as u8;
+                    self.mp.extend_from_slice(&[0xd4, 0x72, 0x40 | slot as u8]);
+                    self.mp.extend_from_slice(&enc);
+                }
+            }
+            EncodeMode::Dict => {
+                let cached = {
+                    let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
+                    let idx = sh.dict_slot as usize;
+                    if idx < self.dict.shared.len()
+                        && self.dict.shared[idx].cached == Some(n as u32)
+                    {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                };
+                let existing = cached.or_else(|| {
+                    let sh = self.shapes.shapes.get(n).ok_or(E_TAPE).ok()?;
+                    let idx = self.dict.by_enc.get(sh.enc.as_slice()).copied()?;
+                    if idx < self.dict.shared.len() {
+                        self.dict.shared[idx].cached = Some(n as u32);
+                        self.shapes.shapes[n].dict_slot = idx as u8;
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(idx) = existing {
+                    self.mp.push(0x40 | idx as u8);
+                } else if self.dict.shared.len() < 32 {
+                    let (enc, keys) = {
+                        let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
+                        (copy(sh.enc.as_slice())?, copy_strings(&sh.keys)?)
+                    };
+                    let idx = self.dict.shared.len();
+                    self.dict.shared.push(SlotKeys {
+                        keys,
+                        enc: copy(enc.as_slice())?,
+                        cached: Some(n as u32),
+                    });
+                    self.dict.by_enc.insert(enc, idx);
+                    self.shapes.shapes[n].dict_slot = idx as u8;
+                    self.changed_shared = true;
+                    self.mp.push(0x40 | idx as u8);
+                } else {
+                    let existing_slot = {
+                        let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
+                        self.dict_enc.by_enc.get(sh.enc.as_slice()).copied()
+                    };
+                    if let Some(slot) = existing_slot {
+                        self.mp.push(0x60 | slot as u8);
+                    } else {
+                        let enc = copy(self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc.as_slice())?;
+                        let slot = self.dict_enc.next & 31;
+                        self.dict_enc.next += 1;
+                        install_slot(
+                            &mut self.dict_enc.slots,
+                            &mut self.dict_enc.by_enc,
+                            slot,
+                            &enc,
+                            n as u32,
+                        )?;
+                        self.mp.extend_from_slice(&[0xd4, 0x72, 0x60 | slot as u8]);
+                        self.mp.extend_from_slice(&enc);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Encode one preorder subtree starting at word index `start` with
     /// `pending` values to consume. Returns the word index after the subtree.
     fn encode_subtree(&mut self, start: usize, mut pending: usize) -> R<usize> {
@@ -196,108 +394,7 @@ impl<'a> Enc<'a> {
                 OBJ => {
                     let key_count = self.shapes.shapes.get(n).ok_or(E_TAPE)?.keys.len();
                     pending = pending.checked_add(key_count).ok_or(E_TAPE)?;
-                    match self.mode {
-                        EncodeMode::Normal => {
-                            let (epoch, slot) = {
-                                let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                (sh.epoch, sh.slot)
-                            };
-                            if epoch == self.ep && self.owner[slot as usize] == n as u32 {
-                                self.mp.push(0x40 | slot);
-                            } else {
-                                let k = self.nrec & 63;
-                                self.nrec += 1;
-                                self.owner[k] = n as u32;
-                                let sh = &mut self.shapes.shapes[n];
-                                sh.epoch = self.ep;
-                                sh.slot = k as u8;
-                                self.mp.extend_from_slice(&[0xd4, 0x72, 0x40 | k as u8]);
-                                self.mp.extend_from_slice(&sh.enc);
-                            }
-                        }
-                        EncodeMode::Sequential => {
-                            let existing = {
-                                let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                self.seq_enc.by_enc.get(sh.enc.as_slice()).copied()
-                            };
-                            if let Some(slot) = existing {
-                                self.mp.push(0x40 | slot as u8);
-                            } else {
-                                let (enc, keys) = {
-                                    let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                    (copy(sh.enc.as_slice())?, copy_strings(&sh.keys)?)
-                                };
-                                let slot = self.seq_enc.next;
-                                self.seq_enc.next = (slot + 1) % 32;
-                                if let Some(old) = self.seq_enc.slots[slot].take() {
-                                    if self.seq_enc.by_enc.get(old.enc.as_slice()) == Some(&slot) {
-                                        self.seq_enc.by_enc.remove(old.enc.as_slice());
-                                    }
-                                }
-                                self.seq_enc.by_enc.insert(copy(enc.as_slice())?, slot);
-                                self.seq_enc.slots[slot] = Some(SlotKeys {
-                                    keys,
-                                    enc: copy(enc.as_slice())?,
-                                    cached: Some(n as u32),
-                                });
-                                self.mp.extend_from_slice(&[0xd4, 0x72, 0x40 | slot as u8]);
-                                self.mp.extend_from_slice(&enc);
-                            }
-                        }
-                        EncodeMode::Dict => {
-                            let existing = {
-                                let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                self.dict.by_enc.get(sh.enc.as_slice()).copied()
-                            };
-                            if let Some(idx) = existing {
-                                self.mp.push(0x40 | idx as u8);
-                            } else if self.dict.shared.len() < 32 {
-                                let (enc, keys) = {
-                                    let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                    (copy(sh.enc.as_slice())?, copy_strings(&sh.keys)?)
-                                };
-                                let idx = self.dict.shared.len();
-                                self.dict.shared.push(SlotKeys {
-                                    keys,
-                                    enc: copy(enc.as_slice())?,
-                                    cached: Some(n as u32),
-                                });
-                                self.dict.by_enc.insert(enc, idx);
-                                self.changed_shared = true;
-                                self.mp.push(0x40 | idx as u8);
-                            } else {
-                                let existing_slot = {
-                                    let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                    self.dict_enc.by_enc.get(sh.enc.as_slice()).copied()
-                                };
-                                if let Some(slot) = existing_slot {
-                                    self.mp.push(0x60 | slot as u8);
-                                } else {
-                                    let (enc, keys) = {
-                                        let sh = self.shapes.shapes.get(n).ok_or(E_TAPE)?;
-                                        (copy(sh.enc.as_slice())?, copy_strings(&sh.keys)?)
-                                    };
-                                    let slot = self.dict_enc.next & 31;
-                                    self.dict_enc.next += 1;
-                                    if let Some(old) = self.dict_enc.slots[slot].take() {
-                                        if self.dict_enc.by_enc.get(old.enc.as_slice())
-                                            == Some(&slot)
-                                        {
-                                            self.dict_enc.by_enc.remove(old.enc.as_slice());
-                                        }
-                                    }
-                                    self.dict_enc.by_enc.insert(copy(enc.as_slice())?, slot);
-                                    self.dict_enc.slots[slot] = Some(SlotKeys {
-                                        keys,
-                                        enc: copy(enc.as_slice())?,
-                                        cached: Some(n as u32),
-                                    });
-                                    self.mp.extend_from_slice(&[0xd4, 0x72, 0x60 | slot as u8]);
-                                    self.mp.extend_from_slice(&enc);
-                                }
-                            }
-                        }
-                    }
+                    self.encode_record(n)?;
                 }
                 BIN => {
                     if n > MAX_PAYLOAD {

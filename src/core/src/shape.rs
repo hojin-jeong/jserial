@@ -16,6 +16,9 @@ pub struct Shape {
     /// Last frame epoch/slot used by the normal record encoder.
     pub epoch: u32,
     pub slot: u8,
+    /// Cached sequential/dictionary shared slot for this shape.
+    pub seq_slot: u8,
+    pub dict_slot: u8,
 }
 
 pub struct ShapeCache {
@@ -115,6 +118,8 @@ impl ShapeCache {
             enc,
             epoch: 0,
             slot: 0,
+            seq_slot: u8::MAX,
+            dict_slot: u8::MAX,
         });
         Ok(id)
     }

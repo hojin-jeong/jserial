@@ -157,6 +157,8 @@ use crate::tape::Codec;
 use crate::util::reserve;
 
 const FLAG_HOST_BINS: u32 = 0x4000_0000;
+const FLAG_DICT_CHANGED: u32 = 0x2000_0000;
+const FLAG_ERROR_MASK: u32 = 0x0000_ffff;
 
 static mut CODEC: Option<Codec> = None;
 
@@ -426,7 +428,7 @@ pub extern "C" fn js_encode() -> u32 {
     c.json.clear();
     let res = c.encode_frame(EncodeMode::Normal).map(|_| ());
     let status = finish_sync(c, res);
-    if status & 0x7fff_ffff == 0 && !c.aux.is_empty() {
+    if status & FLAG_ERROR_MASK == 0 && !c.aux.is_empty() {
         status | FLAG_HOST_BINS
     } else {
         status
@@ -448,8 +450,11 @@ pub extern "C" fn js_encode_with_dict() -> u32 {
     let res = c.encode_frame(EncodeMode::Dict).map(|changed| {
         c.dict_changed = changed;
     });
-    let status = finish_sync(c, res);
-    if status & 0x7fff_ffff == 0 && !c.aux.is_empty() {
+    let mut status = finish_sync(c, res);
+    if status & FLAG_ERROR_MASK == 0 && c.dict_changed {
+        status |= FLAG_DICT_CHANGED;
+    }
+    if status & FLAG_ERROR_MASK == 0 && !c.aux.is_empty() {
         status | FLAG_HOST_BINS
     } else {
         status
