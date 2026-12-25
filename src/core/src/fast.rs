@@ -23,8 +23,9 @@
 //! emits `n + 2` words before its `n` values for at least `n + 4` input bytes
 //! (the 3-byte token, the key array header and `n` key headers), so the same
 //! bound holds for both. A `BIN_ARR` with at least one payload byte emits no
-//! more words than the input bytes it consumes, and a `BIG_ARR` emits three
-//! words for at least ten input bytes.
+//! more words than the input bytes it consumes, a `BIG_ARR` emits three words
+//! for at least ten input bytes, and a `LONG_STR` emits three words for at
+//! least 256 input bytes.
 
 use crate::bigint;
 use crate::date;
@@ -1263,6 +1264,22 @@ unsafe fn fast_loop(
             }
         }};
     }
+    macro_rules! long_string_token {
+        ($token_start:expr, $len:expr) => {{
+            let l: usize = $len;
+            if bin_refs && l >= 256 {
+                need!(l);
+                emit!(word(TYPED, LONG_STR));
+                emit!(l as u32);
+                // Safety: wasm32 offset of the UTF-8 bytes in the unpacked
+                // msgpack buffer.
+                emit!(src.add(p) as usize as u32);
+                p += l;
+            } else {
+                string_token!($token_start, l);
+            }
+        }};
+    }
     macro_rules! string_token {
         ($token_start:expr, $len:expr) => {
             string_token!($token_start, $len, {})
@@ -1729,19 +1746,19 @@ unsafe fn fast_loop(
                         need!(1);
                         let l = *src.add(p) as usize;
                         p += 1;
-                        string_token!(token_start, l);
+                        long_string_token!(token_start, l);
                     }
                     0xda => {
                         need!(2);
                         let l = be16(src, p) as usize;
                         p += 2;
-                        string_token!(token_start, l);
+                        long_string_token!(token_start, l);
                     }
                     0xdb => {
                         need!(4);
                         let l = be32(src, p) as usize;
                         p += 4;
-                        string_token!(token_start, l);
+                        long_string_token!(token_start, l);
                     }
                     0xdc => {
                         need!(2);

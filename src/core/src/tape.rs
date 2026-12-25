@@ -64,6 +64,9 @@ pub const BIG_ARR: usize = 0x207;
 /// the unpacked msgpack buffer. The word is followed by raw shape-id and byte
 /// offset words; field values use fixint, `0xcc`, `0xcd` or `0xce` tokens.
 pub const SCALAR_REC: usize = 0x208;
+/// JS host only: a long UTF-8 string left in the unpacked msgpack buffer. The
+/// word is followed by raw byte-length and byte-offset words.
+pub const LONG_STR: usize = 0x209;
 /// JS host only: fewest pairs emitted as `WIDE_MAP`. A map whose first key is
 /// not a string uses `WIDE_INT_MIN`; one whose first key is a string waits for
 /// `WIDE_TEXT_MIN`, because below that point a cached shape is cheaper than
