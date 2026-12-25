@@ -1548,7 +1548,15 @@ unsafe fn fast_loop(
                         };
                         let (n, header_start, keys_start, q_end) = keys;
                         let raw = &mp[header_start..q_end];
-                        if shapes.lookup(raw).is_some() {
+                        let known = shapes.lookup(raw).is_some();
+                        let promote = !known
+                            && bin_refs
+                            && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
+                            && shapes.shapes.len() < MAX_SHAPES
+                            && shapes.key_bytes.saturating_add(raw.len()) <= MAX_KEY_BYTES
+                            && shapes.seen_wide_record(raw);
+                        let mut handled = false;
+                        if known || promote {
                             match define_record_fast(
                                 mp, keys, id_byte, mode, shapes, seq_dec, dict_dec, &mut slots,
                             )? {
@@ -1556,10 +1564,13 @@ unsafe fn fast_loop(
                                     p = q_end;
                                     emit!(word(OBJ, shape_id as usize));
                                     add = count as u64;
+                                    handled = true;
                                 }
-                                None => fallback!(token_start),
+                                None if known => fallback!(token_start),
+                                None => {}
                             }
-                        } else if bin_refs && mode == DecodeMode::Sequential {
+                        }
+                        if !handled && bin_refs && mode == DecodeMode::Sequential {
                             let idx = (id_byte & 0x3f) as usize;
                             let (w_def, s_def) = (wi, si);
                             let enc = copy(&mp[header_start..q_end])?;
@@ -1591,7 +1602,9 @@ unsafe fn fast_loop(
                             slots.set(idx, wide_id, n as u32);
                             p = q_end;
                             add = n as u64;
-                        } else if bin_refs && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
+                        } else if !handled
+                            && bin_refs
+                            && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
                         {
                             let idx = (id_byte & 0x3f) as usize;
                             let (w_def, s_def) = (wi, si);
@@ -1612,7 +1625,7 @@ unsafe fn fast_loop(
                             wide_shapes.push(WIDE_UNTRIED);
                             slots.set(idx, id, n as u32);
                             add = n as u64;
-                        } else {
+                        } else if !handled {
                             match define_record_fast(
                                 mp, keys, id_byte, mode, shapes, seq_dec, dict_dec, &mut slots,
                             )? {

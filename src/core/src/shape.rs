@@ -31,9 +31,15 @@ pub struct ShapeCache {
     pub over: bool,
     /// Last shape id seen per `quick_hash`, to skip the hash map for repeated keys.
     recent: [u32; RECENT],
+    /// Hashes of recently seen inline wide record definitions, so a key set
+    /// that recurs can be promoted to a shape without caching one-shot sets.
+    wide_recent: [u64; WIDE_RECENT],
+    wide_next: usize,
+    wide_len: usize,
 }
 
 const RECENT: usize = 64;
+const WIDE_RECENT: usize = 16;
 
 /// Cheap slot number from samples of the encoded keys; collisions only cost a
 /// hash map lookup.
@@ -62,6 +68,9 @@ impl Default for ShapeCache {
             epoch: 0,
             over: false,
             recent: [u32::MAX; RECENT],
+            wide_recent: [0; WIDE_RECENT],
+            wide_next: 0,
+            wide_len: 0,
         }
     }
 }
@@ -134,6 +143,27 @@ impl ShapeCache {
         self.intern_keys(owned)
     }
 
+    /// Record a wide record definition and report whether it was already seen.
+    pub fn seen_wide_record(&mut self, raw: &[u8]) -> bool {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in raw {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if self.wide_recent[..self.wide_len].contains(&h) {
+            return true;
+        }
+        if self.wide_len < WIDE_RECENT {
+            self.wide_recent[self.wide_len] = h;
+            self.wide_len += 1;
+        } else {
+            self.wide_recent[self.wide_next] = h;
+            self.wide_next = (self.wide_next + 1) % WIDE_RECENT;
+        }
+        false
+    }
+
     #[inline]
     pub fn is_over(&self) -> bool {
         self.shapes.len() > MAX_SHAPES || self.key_bytes > MAX_KEY_BYTES
@@ -153,5 +183,7 @@ impl ShapeCache {
         self.epoch = 0;
         self.over = false;
         self.recent = [u32::MAX; RECENT];
+        self.wide_next = 0;
+        self.wide_len = 0;
     }
 }
