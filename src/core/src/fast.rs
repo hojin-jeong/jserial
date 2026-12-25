@@ -284,7 +284,7 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
 // Cap the fast block pass reservations; blocks whose tape would exceed one of
 // these bounds fall back to the general decoder instead of growing all lanes
 // to the worst-case input-sized reservation on every fresh stream.
-const BLOCK_W_CAP: usize = 500_000;
+const BLOCK_W_CAP: usize = 800_000;
 const BLOCK_F_CAP: usize = 220_000;
 const BLOCK_S_CAP: usize = 1_572_864;
 
