@@ -472,6 +472,43 @@ impl<'a> Enc<'a> {
                         }
                         continue;
                     }
+                    if n == WIDE_REC {
+                        let key_count = raw_len as usize;
+                        if key_count > MAX_PAYLOAD {
+                            return Err(E_TAPE);
+                        }
+                        let mut keys: Vec<String> = Vec::new();
+                        reserve(&mut keys, key_count)?;
+                        for _ in 0..key_count {
+                            let kw = *self.w.get(i).ok_or(E_TAPE)?;
+                            i += 1;
+                            if kw & T_MASK != STR {
+                                return Err(E_TAPE);
+                            }
+                            let units = payload(kw);
+                            if units > MAX_PAYLOAD {
+                                return Err(E_TAPE);
+                            }
+                            let end = self.si.checked_add(units).ok_or(E_TAPE)?;
+                            let len = if self.ascii {
+                                if end > self.s.len() {
+                                    return Err(E_TAPE);
+                                }
+                                units
+                            } else {
+                                str_end(self.s, self.si, units).ok_or(E_TAPE)? - self.si
+                            };
+                            let bytes = &self.s[self.si..self.si + len];
+                            let key =
+                                std::str::from_utf8(bytes).map_err(|_| crate::error::E_UTF8)?;
+                            keys.push(copy(key)?);
+                            self.si += len;
+                        }
+                        let id = self.shapes.intern_keys(keys)? as usize;
+                        pending = pending.checked_add(key_count).ok_or(E_TAPE)?;
+                        self.encode_record(id)?;
+                        continue;
+                    }
                     let len = raw_len as usize;
                     let code = n;
                     let end = self.bi.checked_add(len).ok_or(E_TAPE)?;

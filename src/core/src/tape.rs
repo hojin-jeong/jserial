@@ -10,7 +10,7 @@
 //!   (not a tagged node), then the bytes from `b`. JS-host `BIN_REF` (code
 //!   0x200) instead has two raw u32 words (byte length, address in the unpacked
 //!   msgpack buffer) and consumes no bytes from `b`. JS-host `STR_BYTES` (code
-//!   0x203) has one raw u32 word (byte length) and consumes that many bytes from
+//!   0x204) has one raw u32 word (byte length) and consumes that many bytes from
 //!   `s` instead of `b`.
 
 use crate::error::{E_REC, R};
@@ -43,11 +43,11 @@ pub const BIN_REF: usize = 0x200;
 /// JS host writer only: a string already encoded in the utf8 lane. The
 /// following raw u32 word is its byte length; it consumes that many bytes from
 /// `s` instead of `b`.
-pub const STR_BYTES: usize = 0x203;
+pub const STR_BYTES: usize = 0x204;
 /// JS-host writer only: a binary payload written directly into the encoder
 /// output. The following raw u32 word is its byte length; it consumes no lane
 /// bytes. The encoder records a hole descriptor in `aux` for the host to fill.
-pub const BIN_HOST: usize = 0x204;
+pub const BIN_HOST: usize = 0x205;
 /// JS host only: a normal-mode map whose keys stay on the tape. The word is
 /// followed by the pair count, then key (`STR`, `INT` or `F64`) and value of
 /// each pair.

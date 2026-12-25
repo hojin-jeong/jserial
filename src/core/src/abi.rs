@@ -42,10 +42,10 @@
 //!     bytes. Later references to the record are `OBJ` nodes with payload
 //!     `WIDE_SHAPE | ordinal`, where the ordinal counts `WIDE_REC` nodes in
 //!     tape order.
-//!   - 0x203 STR_BYTES (JS-host writer only): the raw word is the UTF-8 byte
+//!   - 0x204 STR_BYTES (JS-host writer only): the raw word is the UTF-8 byte
 //!     length; it consumes that many bytes from `s` instead of `b` and
 //!     encodes a msgpack str without scanning the string for its end.
-//!   - 0x204 BIN_HOST (JS-host writer only): the raw word is the binary byte
+//!   - 0x205 BIN_HOST (JS-host writer only): the raw word is the binary byte
 //!     length; it consumes no lane bytes, leaves an uninitialized payload hole
 //!     in the encoder output, and records the hole in `aux` as
 //!     `[target u32 LE][count u32 LE][offset u32 LE, len u32 LE]...`. The host
