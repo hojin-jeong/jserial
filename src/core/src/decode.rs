@@ -46,6 +46,44 @@ enum Action {
 }
 
 #[inline]
+/// Decode-side sequential slots created from inline definitions keep only the
+/// encoded key array until something needs the key strings. Empty-key shapes
+/// have an empty key vector and an encoded empty array, so the header count
+/// distinguishes a lazy slot from an empty one.
+pub(crate) fn slot_count(slot: &SlotKeys) -> usize {
+    if !slot.keys.is_empty() {
+        return slot.keys.len();
+    }
+    match slot.enc.first() {
+        Some(&t) if (0x90..=0x9f).contains(&t) => (t & 15) as usize,
+        Some(&0xdc) if slot.enc.len() >= 3 => {
+            u16::from_be_bytes([slot.enc[1], slot.enc[2]]) as usize
+        }
+        Some(&0xdd) if slot.enc.len() >= 5 => {
+            u32::from_be_bytes([slot.enc[1], slot.enc[2], slot.enc[3], slot.enc[4]]) as usize
+        }
+        _ => 0,
+    }
+}
+
+pub(crate) fn slot_materialize(slot: &mut SlotKeys) -> R<()> {
+    if !slot.keys.is_empty() {
+        return Ok(());
+    }
+    let n = slot_count(slot);
+    if n == 0 {
+        return Ok(());
+    }
+    let (sn, _, keys_start, _) =
+        crate::fast::scan_keys(&slot.enc, slot.enc.len(), 0).ok_or(E_REC)?;
+    if sn != n {
+        return Err(E_REC);
+    }
+    let keys = crate::fast::parse_key_strings(&slot.enc, keys_start, sn)?.ok_or(E_REC)?;
+    slot.keys = keys;
+    Ok(())
+}
+
 pub(crate) fn resolve_slot(shapes: &mut ShapeCache, slot: &mut SlotKeys) -> R<u32> {
     if let Some(id) = slot.cached {
         if (id as usize) < shapes.shapes.len() {
@@ -56,6 +94,7 @@ pub(crate) fn resolve_slot(shapes: &mut ShapeCache, slot: &mut SlotKeys) -> R<u3
     let id = if let Some(&id) = shapes.by_enc.get(slot.enc.as_slice()) {
         id
     } else {
+        slot_materialize(slot)?;
         shapes.intern_keys_cloned(&slot.keys)?
     };
     slot.cached = Some(id);
@@ -624,6 +663,7 @@ impl<'a> Decoder<'a> {
                         None => return self.push_word(word(INT, token as usize)),
                     };
                     if slot.cached.map_or(false, |id| id >= WIDE_SHAPE) {
+                        slot_materialize(slot)?;
                         Some(copy_strings(&slot.keys)?)
                     } else {
                         None

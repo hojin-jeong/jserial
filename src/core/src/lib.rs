@@ -32,6 +32,8 @@ use crate::encode::{encode_tape, EncodeMode};
 use crate::error::*;
 use crate::tape::{
     payload, Codec as InnerCodec, SlotKeys, ARR, BIN_REF, EXT, MAP, OBJ, SET, STR, TYPED, T_MASK,
+    WIDE_GEN_MASK, WIDE_GEN_SHIFT, WIDE_MAP, WIDE_REC, WIDE_REC_SLOT, WIDE_SEQ, WIDE_SHAPE,
+    WIDE_SLOT,
 };
 use crate::util::{copy, hdr, put_str, reserve, str_end};
 
@@ -475,6 +477,7 @@ impl InnerCodec {
             w,
             shapes,
             block_shapes,
+            seq_dec,
             ..
         } = self;
         block_shapes.clear();
@@ -483,6 +486,10 @@ impl InnerCodec {
         let mut seen = Vec::new();
         reserve(&mut seen, nshapes)?;
         seen.resize(nshapes, false);
+        // Key counts of wide records defined in this tape, in tape order, and
+        // per sequential slot word so references still know their children.
+        let mut wide_counts: Vec<usize> = Vec::new();
+        let mut slot_counts: Vec<(u32, usize)> = Vec::new();
         let mut i = 0usize;
         let mut pending = 1usize;
         while pending > 0 {
@@ -493,6 +500,41 @@ impl InnerCodec {
             match wd & T_MASK {
                 ARR => pending = pending.checked_add(n).ok_or(E_TAPE)?,
                 OBJ => {
+                    if n >= WIDE_SHAPE as usize {
+                        let id = n as u32;
+                        let cnt = if id & WIDE_SLOT != 0 {
+                            if id & WIDE_SEQ == 0 {
+                                break;
+                            }
+                            let slot = (id & 63) as usize;
+                            let gen = (id >> WIDE_GEN_SHIFT) & WIDE_GEN_MASK;
+                            let word = (slot as u32) | (gen << WIDE_GEN_SHIFT);
+                            let mut found = None;
+                            for &(k, c) in slot_counts.iter().rev() {
+                                if k == word {
+                                    found = Some(c);
+                                    break;
+                                }
+                            }
+                            if found.is_none()
+                                && slot < seq_dec.slots.len()
+                                && (seq_dec.gens[slot] & WIDE_GEN_MASK) == gen
+                            {
+                                found = seq_dec.slots[slot].as_ref().map(crate::decode::slot_count);
+                            }
+                            match found {
+                                Some(c) => c,
+                                None => break,
+                            }
+                        } else {
+                            match wide_counts.get((id - WIDE_SHAPE) as usize) {
+                                Some(&c) => c,
+                                None => break,
+                            }
+                        };
+                        pending = pending.checked_add(cnt).ok_or(E_TAPE)?;
+                        continue;
+                    }
                     let idx = n;
                     if idx >= nshapes {
                         return Err(E_TAPE);
@@ -510,7 +552,41 @@ impl InnerCodec {
                     pending = pending.checked_add(children).ok_or(E_TAPE)?;
                 }
                 EXT => pending = pending.checked_add(1).ok_or(E_TAPE)?,
-                TYPED => i += if n == BIN_REF { 2 } else { 1 },
+                TYPED => match n {
+                    BIN_REF => i = i.checked_add(2).ok_or(E_TAPE)?,
+                    WIDE_MAP => {
+                        let pairs = *w.get(i).ok_or(E_TAPE)? as usize;
+                        i = i.checked_add(1).ok_or(E_TAPE)?;
+                        let children = pairs.checked_mul(2).ok_or(E_TAPE)?;
+                        pending = pending.checked_add(children).ok_or(E_TAPE)?;
+                    }
+                    WIDE_REC => {
+                        let cnt = *w.get(i).ok_or(E_TAPE)? as usize;
+                        i = i.checked_add(1).ok_or(E_TAPE)?;
+                        let end = i.checked_add(cnt).ok_or(E_TAPE)?;
+                        if end > w.len() {
+                            return Err(E_TAPE);
+                        }
+                        i = end;
+                        pending = pending.checked_add(cnt).ok_or(E_TAPE)?;
+                        reserve(&mut wide_counts, 1)?;
+                        wide_counts.push(cnt);
+                    }
+                    WIDE_REC_SLOT => {
+                        let cnt = *w.get(i).ok_or(E_TAPE)? as usize;
+                        let slot_word = *w.get(i + 1).ok_or(E_TAPE)?;
+                        i = i.checked_add(2).ok_or(E_TAPE)?;
+                        let end = i.checked_add(cnt).ok_or(E_TAPE)?;
+                        if end > w.len() {
+                            return Err(E_TAPE);
+                        }
+                        i = end;
+                        pending = pending.checked_add(cnt).ok_or(E_TAPE)?;
+                        reserve(&mut slot_counts, 1)?;
+                        slot_counts.push((slot_word, cnt));
+                    }
+                    _ => i = i.checked_add(1).ok_or(E_TAPE)?,
+                },
                 _ => {}
             }
         }

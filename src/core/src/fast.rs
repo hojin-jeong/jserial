@@ -28,7 +28,7 @@ use crate::bigint;
 use crate::date;
 use crate::decode::{resolve_slot, DecodeMode};
 use crate::error::*;
-use crate::shape::{ShapeCache, MAX_KEY_BYTES};
+use crate::shape::{ShapeCache, MAX_KEY_BYTES, MAX_SHAPES};
 use crate::tape::*;
 use crate::util::{copy, hdr, put_str, reserve};
 use std::mem::MaybeUninit;
@@ -452,7 +452,11 @@ unsafe fn copy_long_string(src: *const u8, p: usize, l: usize, dst: *mut u8) -> 
 /// Scan a record key array of plain string keys. Returns
 /// `(key_count, header_start, keys_start, keys_end)` or None to use the
 /// general decoder.
-fn scan_keys(b: &[u8], end: usize, mut q: usize) -> Option<(usize, usize, usize, usize)> {
+pub(crate) fn scan_keys(
+    b: &[u8],
+    end: usize,
+    mut q: usize,
+) -> Option<(usize, usize, usize, usize)> {
     if q >= end {
         return None;
     }
@@ -554,7 +558,7 @@ unsafe fn key_len(src: *const u8, p: &mut usize) -> usize {
 
 /// Parse the key strings already validated by `scan_keys`; None means an
 /// invalid UTF-8 key that the general decoder must sanitize.
-fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>> {
+pub(crate) fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>> {
     let mut keys = Vec::new();
     reserve(&mut keys, n)?;
     for _ in 0..n {
@@ -590,23 +594,101 @@ fn parse_key_strings(b: &[u8], mut q: usize, n: usize) -> R<Option<Vec<String>>>
     Ok(Some(keys))
 }
 
-/// Copy a key into the tape string lane and return its UTF-16 unit count.
-/// Safety: `dst` is writable for `key.len()` bytes at `*si`; the caller
-/// reserved enough space in the string lane before the fast loop.
-#[inline]
-unsafe fn put_tape_str(key: &str, dst: *mut u8, si: &mut usize) -> R<u32> {
-    let bytes = key.as_bytes();
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(*si), bytes.len());
-    *si += bytes.len();
-    let units = if key.is_ascii() {
-        bytes.len()
-    } else {
-        crate::util::utf16_units(bytes)
+/// Marker for a wide shape that has not been offered to the shape cache yet.
+const WIDE_UNTRIED: u32 = u32::MAX;
+/// Marker for a wide shape that stays wide (cache budget or invalid keys).
+const WIDE_PROMOTE_OFF: u32 = u32::MAX - 1;
+
+/// Promote a frame-local wide record to a cached shape on a later reference.
+/// The cache bounds keep a long-lived stream of new key sets from growing it.
+fn promote_wide(
+    shapes: &mut ShapeCache,
+    mp: &[u8],
+    wide_defs: &[usize],
+    wide_shapes: &mut [u32],
+    ord: usize,
+) -> R<Option<u32>> {
+    let Some(&q) = wide_defs.get(ord) else {
+        return Ok(None);
     };
-    if units > MAX_PAYLOAD {
-        return Err(E_TAPE);
+    let state = wide_shapes[ord];
+    if state != WIDE_UNTRIED {
+        return Ok((state < WIDE_SHAPE).then_some(state));
     }
-    Ok(units as u32)
+    let Some((n, header_start, keys_start, q_end)) = scan_keys(mp, mp.len(), q) else {
+        wide_shapes[ord] = WIDE_PROMOTE_OFF;
+        return Ok(None);
+    };
+    let raw = &mp[header_start..q_end];
+    if let Some(id) = shapes.lookup(raw) {
+        wide_shapes[ord] = id;
+        return Ok(Some(id));
+    }
+    if shapes.shapes.len() >= MAX_SHAPES
+        || shapes.key_bytes.saturating_add(raw.len()) > MAX_KEY_BYTES
+    {
+        wide_shapes[ord] = WIDE_PROMOTE_OFF;
+        return Ok(None);
+    }
+    let Some(keys) = parse_key_strings(mp, keys_start, n)? else {
+        wide_shapes[ord] = WIDE_PROMOTE_OFF;
+        return Ok(None);
+    };
+    let id = shapes.intern_keys(keys)?;
+    wide_shapes[ord] = id;
+    Ok(Some(id))
+}
+
+/// Promote a sequential wide slot to a cached shape on a later reference.
+fn promote_seq_slot(shapes: &mut ShapeCache, slot: &mut SlotKeys) -> R<Option<u32>> {
+    if let Some(id) = shapes.lookup(&slot.enc) {
+        slot.cached = Some(id);
+        return Ok(Some(id));
+    }
+    if shapes.shapes.len() >= MAX_SHAPES
+        || shapes.key_bytes.saturating_add(slot.enc.len()) > MAX_KEY_BYTES
+    {
+        return Ok(None);
+    }
+    crate::decode::slot_materialize(slot)?;
+    let id = shapes.intern_keys_cloned(&slot.keys)?;
+    slot.cached = Some(id);
+    Ok(Some(id))
+}
+
+/// Turn the fast-loop record definitions into dictionary frame state so the
+/// general decoder can resolve references after a fallback.
+fn apply_dict_slots(
+    dict_dec: &mut DictDecFrame,
+    slots: &SlotTable,
+    mp: &[u8],
+    wide_defs: &[usize],
+    shapes: &mut ShapeCache,
+) -> R<()> {
+    let mut mask = slots.mask;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let id = unsafe { slots.shape[idx].assume_init() };
+        if id >= WIDE_SHAPE && (id & WIDE_SLOT) != 0 {
+            continue;
+        }
+        let shape_id = if id >= WIDE_SHAPE {
+            let q = *wide_defs.get((id - WIDE_SHAPE) as usize).ok_or(E_REC)?;
+            let (n, _, keys_start, _) = scan_keys(mp, mp.len(), q).ok_or(E_REC)?;
+            let keys = parse_key_strings(mp, keys_start, n)?.ok_or(E_REC)?;
+            shapes.intern_keys(keys)?
+        } else {
+            id
+        };
+        if idx < 32 {
+            dict_dec.set_shared_override(idx, shape_id)?;
+        } else {
+            dict_dec.own[idx - 32] = Some(shape_id);
+            dict_dec.own_mask |= 1u32 << (idx - 32);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -680,16 +762,20 @@ fn resolve_record_fast(
                 Some(slot) => slot,
                 None => return Ok(None),
             };
-            let count = slot.keys.len();
+            let count = crate::decode::slot_count(slot);
             if count > MAX_PAYLOAD {
                 return Err(E_TAPE);
             }
             if let Some(id) = slot.cached {
                 if id >= WIDE_SHAPE {
+                    if let Some(shape_id) = promote_seq_slot(shapes, slot)? {
+                        slots.set(idx, shape_id, count as u32);
+                        return Ok(Some((shape_id, count as u32)));
+                    }
                     slots.set(idx, id, count as u32);
                     return Ok(Some((id, count as u32)));
                 }
-                if (id as usize) < shapes.shapes.len() && id < WIDE_SHAPE {
+                if (id as usize) < shapes.shapes.len() {
                     slots.set(idx, id, count as u32);
                     return Ok(Some((id, count as u32)));
                 }
@@ -757,7 +843,7 @@ fn resolve_dict_record(
     gen: u32,
     wide_ok: bool,
 ) -> R<(u32, usize)> {
-    let count = slot.keys.len();
+    let count = crate::decode::slot_count(slot);
     if count > MAX_PAYLOAD {
         return Err(E_TAPE);
     }
@@ -804,8 +890,10 @@ unsafe fn fast_loop(
     let mut frames: Vec<FastFrame> = Vec::new();
     let mut keybuf: Vec<u8> = Vec::new();
     let mut enc: Vec<u8> = Vec::new();
-    // Start of the key array of every `WIDE_REC`, by ordinal.
+    // Start of the key array of every `WIDE_REC`, by ordinal, and its
+    // promoted shape (or a marker that it stays wide).
     let mut wide_defs: Vec<usize> = Vec::new();
+    let mut wide_shapes: Vec<u32> = Vec::new();
 
     macro_rules! emit {
         ($x:expr) => {{
@@ -928,6 +1016,9 @@ unsafe fn fast_loop(
                 c.wi = wi;
                 c.fi = fi;
                 c.si = si;
+                if mode == DecodeMode::Dict {
+                    apply_dict_slots(dict_dec, &slots, mp, &wide_defs, shapes)?;
+                }
                 return Ok(FastOutcome::Fallback {
                     p: snap.token_start,
                     left: snap.left,
@@ -937,6 +1028,9 @@ unsafe fn fast_loop(
             c.wi = wi;
             c.fi = fi;
             c.si = si;
+            if mode == DecodeMode::Dict {
+                apply_dict_slots(dict_dec, &slots, mp, &wide_defs, shapes)?;
+            }
             return Ok(FastOutcome::Fallback {
                 p: $token_start,
                 left,
@@ -1016,7 +1110,19 @@ unsafe fn fast_loop(
             if !map_active {
                 let t = *src.add(p);
                 if (0x40..0x80).contains(&t) {
-                    if let Some((shape_id, count)) = slots.get((t & 0x3f) as usize) {
+                    if let Some((mut shape_id, count)) = slots.get((t & 0x3f) as usize) {
+                        if shape_id >= WIDE_SHAPE
+                            && (shape_id & WIDE_SLOT) == 0
+                            && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
+                        {
+                            let ord = (shape_id - WIDE_SHAPE) as usize;
+                            if let Some(id) =
+                                promote_wide(shapes, mp, &wide_defs, &mut wide_shapes, ord)?
+                            {
+                                shape_id = id;
+                                slots.set((t & 0x3f) as usize, id, count);
+                            }
+                        }
                         emit!(word(OBJ, shape_id as usize));
                         p += 1;
                         left = match left
@@ -1181,7 +1287,19 @@ unsafe fn fast_loop(
             } else if t < 0x40 {
                 emit!(((t as u32) << 4) | INT);
             } else if t < 0x80 {
-                if let Some((shape_id, count)) = slots.get((t & 0x3f) as usize) {
+                if let Some((mut shape_id, count)) = slots.get((t & 0x3f) as usize) {
+                    if shape_id >= WIDE_SHAPE
+                        && (shape_id & WIDE_SLOT) == 0
+                        && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
+                    {
+                        let ord = (shape_id - WIDE_SHAPE) as usize;
+                        if let Some(id) =
+                            promote_wide(shapes, mp, &wide_defs, &mut wide_shapes, ord)?
+                        {
+                            shape_id = id;
+                            slots.set((t & 0x3f) as usize, id, count);
+                        }
+                    }
                     emit!(word(OBJ, shape_id as usize));
                     add = count as u64;
                 } else {
@@ -1429,7 +1547,53 @@ unsafe fn fast_loop(
                             None => fallback!(token_start),
                         };
                         let (n, header_start, keys_start, q_end) = keys;
-                        if q_end - q > MAX_KEY_BYTES && bin_refs && mode == DecodeMode::Normal {
+                        let raw = &mp[header_start..q_end];
+                        if shapes.lookup(raw).is_some() {
+                            match define_record_fast(
+                                mp, keys, id_byte, mode, shapes, seq_dec, dict_dec, &mut slots,
+                            )? {
+                                Some((shape_id, count)) => {
+                                    p = q_end;
+                                    emit!(word(OBJ, shape_id as usize));
+                                    add = count as u64;
+                                }
+                                None => fallback!(token_start),
+                            }
+                        } else if bin_refs && mode == DecodeMode::Sequential {
+                            let idx = (id_byte & 0x3f) as usize;
+                            let (w_def, s_def) = (wi, si);
+                            let enc = copy(&mp[header_start..q_end])?;
+                            let gen = seq_dec.set_slot(
+                                idx,
+                                SlotKeys {
+                                    keys: Vec::new(),
+                                    enc,
+                                    cached: None,
+                                },
+                            )?;
+                            let wide_id = wide_slot_id(true, idx, gen);
+                            if let Some(slot) = seq_dec.slots[idx].as_mut() {
+                                slot.cached = Some(wide_id);
+                            }
+                            emit!(word(TYPED, WIDE_REC_SLOT));
+                            emit!(n as u32);
+                            emit!(wide_slot_word(idx, gen));
+                            let mut kp = keys_start;
+                            for _ in 0..n {
+                                let l = key_len(src, &mut kp);
+                                p = kp;
+                                string_token!(token_start, l, {
+                                    wi = w_def;
+                                    si = s_def;
+                                });
+                                kp = p;
+                            }
+                            slots.set(idx, wide_id, n as u32);
+                            p = q_end;
+                            add = n as u64;
+                        } else if bin_refs && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
+                        {
+                            let idx = (id_byte & 0x3f) as usize;
                             let (w_def, s_def) = (wi, si);
                             emit!(word(TYPED, WIDE_REC));
                             emit!(n as u32);
@@ -1442,42 +1606,11 @@ unsafe fn fast_loop(
                                 });
                             }
                             reserve(&mut wide_defs, 1)?;
+                            reserve(&mut wide_shapes, 1)?;
                             let id = WIDE_SHAPE | wide_defs.len() as u32;
                             wide_defs.push(q);
-                            slots.set((id_byte & 0x3f) as usize, id, n as u32);
-                            add = n as u64;
-                        } else if q_end - q > MAX_KEY_BYTES
-                            && bin_refs
-                            && mode == DecodeMode::Sequential
-                        {
-                            let idx = (id_byte & 0x3f) as usize;
-                            let keys = match parse_key_strings(mp, keys_start, n)? {
-                                Some(keys) => keys,
-                                None => fallback!(token_start),
-                            };
-                            let enc = copy(&mp[header_start..q_end])?;
-                            let gen = seq_dec.set_slot(
-                                idx,
-                                SlotKeys {
-                                    keys,
-                                    enc,
-                                    cached: None,
-                                },
-                            )?;
-                            let wide_id = wide_slot_id(true, idx, gen);
-                            if let Some(slot) = seq_dec.slots[idx].as_mut() {
-                                slot.cached = Some(wide_id);
-                            }
-                            emit!(word(TYPED, WIDE_REC_SLOT));
-                            emit!(n as u32);
-                            emit!(wide_slot_word(idx, gen));
-                            let keys = &seq_dec.slots[idx].as_ref().ok_or(E_REC)?.keys;
-                            for key in keys {
-                                let units = put_tape_str(key, s0, &mut si)?;
-                                emit!((units << 4) | STR);
-                            }
-                            slots.set(idx, wide_id, n as u32);
-                            p = q_end;
+                            wide_shapes.push(WIDE_UNTRIED);
+                            slots.set(idx, id, n as u32);
                             add = n as u64;
                         } else {
                             match define_record_fast(

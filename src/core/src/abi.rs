@@ -455,11 +455,19 @@ pub extern "C" fn js_dict_keys(slot: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn js_seq_keys(slot: u32) -> u32 {
     let c = codec();
-    let keys = match c.seq_dec.slots.get(slot as usize).and_then(|s| s.as_ref()) {
-        Some(entry) => &entry.keys,
+    let entry = match c
+        .seq_dec
+        .slots
+        .get_mut(slot as usize)
+        .and_then(|s| s.as_mut())
+    {
+        Some(entry) => entry,
         None => return u32::MAX,
     };
-    if crate::json::encode_json_key_array(keys, &mut c.aux).is_err() {
+    if crate::decode::slot_materialize(entry).is_err() {
+        return u32::MAX;
+    }
+    if crate::json::encode_json_key_array(&entry.keys, &mut c.aux).is_err() {
         return u32::MAX;
     }
     c.aux.len() as u32
