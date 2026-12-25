@@ -203,7 +203,9 @@ frame.close();
 
 ## BlockFrameStream
 
-On Node.js streams, `BlockFrameStream` batches messages into LZ4-compressed blocks and shares MessagePack structures across blocks. `write()` serializes the value when called; awaiting it does not guarantee that the block has been sent. Use `flush()` to send any buffered messages now. On a decode error, the underlying stream emits `'error'`, and pending reads are filled with `null` for messages still missing. Later valid blocks remain readable.
+On Node.js streams, `BlockFrameStream` batches messages into LZ4-compressed blocks and shares MessagePack structures across blocks. `write()` serializes the value when called; awaiting it does not guarantee that the block has been sent. Use `flush()` to send any buffered messages now.
+
+If a received block decompresses but contains invalid MessagePack, the underlying stream emits `'error'`, and pending reads are filled with `null` for messages still missing. A block that fails LZ4 decompression is skipped without an error, and reads waiting for its messages stay pending. After a lost or corrupt block, later blocks can decode to wrong values because they may use structures defined in that block. Discard the stream and start a new one on both sides.
 
 If an automatic flush (see `flushInterval`) fails while encoding or compressing a block, the error is not thrown from the timer, and the messages buffered in that block are discarded. The next `write()`, `writeV()`, or `flush()` rejects with the error once. For `write()` and `writeV()`, the value was not buffered, so send it again. Later calls continue normally.
 
