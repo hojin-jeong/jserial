@@ -917,7 +917,71 @@ const DEFINITIONS = [
   { id: 'new-pack-undefined', kind: 'new-pack-undefined', candidateOnly: true },
   { id: 'new-unpack-readat', kind: 'new-unpack-readat', candidateOnly: true },
   { id: 'new-write-no-pack-no-msgpackr', kind: 'new-write-no-pack-no-msgpackr', candidateOnly: true },
+  { id: 'date-extension', kind: 'date-extension' },
 ]
+
+async function runDateExtension (def, ctx) {
+  const { Old, Candidate, report } = ctx
+  const register = (Lib) => Lib.addExtension({
+    Class: Date,
+    type: 40,
+    write: (d) => d.toISOString(),
+    read: (s) => ({ isoDate: s }),
+  })
+  register(Old)
+  register(Candidate)
+  const fixtures = [
+    {
+      name: 'single',
+      value: { d: new Date(0) },
+      expected: { d: { isoDate: '1970-01-01T00:00:00.000Z' } },
+    },
+    {
+      name: 'containers',
+      value: {
+        list: [new Date(0), new Date(1000)],
+        mixed: [1, new Date(0), new Date(5)],
+        set: new Set([new Date(0)]),
+      },
+      expected: {
+        list: [{ isoDate: '1970-01-01T00:00:00.000Z' }, { isoDate: '1970-01-01T00:00:01.000Z' }],
+        mixed: [1, { isoDate: '1970-01-01T00:00:00.000Z' }, { isoDate: '1970-01-01T00:00:00.005Z' }],
+        set: new Set([{ isoDate: '1970-01-01T00:00:00.000Z' }]),
+      },
+    },
+  ]
+  for (const fixture of fixtures) {
+    const frames = {}
+    for (const [label, Lib] of [['old', Old], ['candidate', Candidate]]) {
+      const writer = new Lib()
+      try {
+        const frame = writer.serialize(fixture.value)
+        report.check(`${def.id} ${fixture.name} ${label}-write`,
+          frame instanceof Uint8Array && !(frame instanceof Error),
+          `got ${valueText(frame)}`)
+        if (frame instanceof Uint8Array) frames[label] = Buffer.from(frame)
+      } catch (err) {
+        report.fail(`${def.id} ${fixture.name} ${label}-write`, `${err.name}: ${err.message}`)
+      } finally {
+        try { writer.destroy() } catch {}
+      }
+    }
+    for (const [frameLabel, frame] of Object.entries(frames)) {
+      for (const [readerLabel, Lib] of [['old', Old], ['candidate', Candidate]]) {
+        const reader = new Lib()
+        try {
+          const got = reader.deserialize(frame)
+          const issue = compareValues(got, fixture.expected)
+          report.check(`${def.id} ${fixture.name} ${frameLabel}->${readerLabel}`, !issue, issue || '')
+        } catch (err) {
+          report.fail(`${def.id} ${fixture.name} ${frameLabel}->${readerLabel}`, `${err.name}: ${err.message}`)
+        } finally {
+          try { reader.destroy() } catch {}
+        }
+      }
+    }
+  }
+}
 
 async function childMain (definitionId) {
   const def = DEFINITIONS.find((entry) => entry.id === definitionId)
@@ -957,6 +1021,8 @@ async function childMain (definitionId) {
       await runNewUnpackReadAt(def, ctx)
     } else if (def.kind === 'new-write-no-pack-no-msgpackr') {
       await runNewWriteNoPackNoMsgpackr(def, ctx)
+    } else if (def.kind === 'date-extension') {
+      await runDateExtension(def, ctx)
     } else {
       throw new Error(`unknown definition kind: ${def.kind}`)
     }

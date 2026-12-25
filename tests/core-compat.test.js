@@ -879,6 +879,131 @@ function testDictionaryAcrossProcesses (Old, Candidate) {
   }
 }
 
+async function testWideRecordSlotWrapAndHostHoles (Old, Candidate) {
+  {
+    const context = 'feature=recordSlotWrap mode=normal'
+    const writer = new Candidate()
+    try {
+      writer.serialize({ a: 1 })
+      writer.serialize({ a: 1 })
+      let u = 0
+      const value = [{ a: 'first' }]
+      for (let i = 0; i < 64; i++) value.push({ ['fresh' + (u++)]: i })
+      value.push({ a: 'last' })
+      const frame = writer.serialize(value)
+      if (frame instanceof Error) {
+        fail(context, `serialize returned ${frame.name}: ${frame.message}`)
+      } else {
+        for (const [label, Lib] of [['candidate', Candidate], ['old', Old]]) {
+          let reader
+          try {
+            reader = new Lib()
+            const got = reader.deserialize(frame)
+            checks++
+            const issue = compareValues(got, value)
+            if (issue) fail(`${context} ${label}-reader`, issue)
+          } catch (err) {
+            fail(`${context} ${label}-reader`, `${err && err.name}: ${err && err.message}`)
+          } finally {
+            try { if (reader && typeof reader.destroy === 'function') reader.destroy() } catch {}
+          }
+        }
+      }
+    } catch (err) {
+      fail(context, `${err && err.name}: ${err && err.message}`)
+    } finally {
+      try { writer.destroy() } catch {}
+    }
+  }
+  {
+    const context = 'feature=recordSlotWrap mode=block'
+    const chunks = []
+    const sink = new Writable({
+      highWaterMark: 1 << 20,
+      write (chunk, encoding, callback) {
+        chunks.push(Buffer.from(chunk))
+        callback()
+      },
+    })
+    const all = []
+    const batch1 = []
+    for (let i = 0; i < 256; i++) batch1.push({ ['reg' + i]: i })
+    const batch2 = []
+    for (let i = 0; i < 40; i++) {
+      batch2.push({ ['direct' + i]: i })
+      batch2.push({ ['reg' + (255 - (i % 32))]: 'again' + i })
+    }
+    const batch3 = []
+    for (let i = 0; i < 64; i++) batch3.push({ ['reg' + (255 - (i % 40))]: 'later' + i })
+    all.push(...batch1, ...batch2, ...batch3)
+    let writer
+    try {
+      writer = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+      await withTimeout(writer.writeV(batch1), 5000, `${context} writeV batch1`)
+      await withTimeout(writer.writeV(batch2), 5000, `${context} writeV batch2`)
+      await withTimeout(writer.writeV(batch3), 5000, `${context} writeV batch3`)
+      await withTimeout(writer.flush(), 5000, `${context} flush`)
+    } catch (err) {
+      fail(context, `${err && err.name}: ${err && err.message}`)
+      return
+    } finally {
+      try { writer && writer.destroy() } catch {}
+      try { sink.destroy() } catch {}
+    }
+    const wire = Buffer.concat(chunks)
+    await readBlockWire(Candidate, wire, all, `${context} candidate-reader`)
+    await readBlockWire(Old, wire, all, `${context} old-reader`)
+  }
+  {
+    const context = 'feature=hostBinaryHoles mode=normal'
+    const serializer = new Candidate({ options: { copyBuffers: true } })
+    try {
+      const ab = new ArrayBuffer(8000, { maxByteLength: 16000 })
+      const u = Buffer.from(ab)
+      u.fill(5)
+      let failure = null
+      try {
+        const frame = serializer.serialize({
+          bin: u,
+          get x () {
+            ab.resize(4100)
+            return 1
+          },
+        })
+        if (frame instanceof Error) failure = frame
+      } catch (err) {
+        failure = err
+      }
+      checks++
+      if (!failure || !(failure instanceof Error) || !/binary source changed/.test(failure.message)) {
+        fail(context, `expected explicit binary failure, got ${failure ? valueText(failure) : 'success'}`)
+      }
+      const follow = { after: 1, bin: Buffer.alloc(5000, 0x3c), s: 'ok' }
+      const frame = serializer.serialize(follow)
+      if (frame instanceof Error) {
+        fail(`${context} follow-up`, `serialize returned ${frame.name}: ${frame.message}`)
+      } else {
+        let reader
+        try {
+          reader = new Candidate()
+          const got = reader.deserialize(frame)
+          checks++
+          const issue = compareValues(got, follow)
+          if (issue) fail(`${context} follow-up`, issue)
+        } catch (err) {
+          fail(`${context} follow-up`, `${err && err.name}: ${err && err.message}`)
+        } finally {
+          try { if (reader && typeof reader.destroy === 'function') reader.destroy() } catch {}
+        }
+      }
+    } catch (err) {
+      fail(context, `${err && err.name}: ${err && err.message}`)
+    } finally {
+      try { serializer.destroy() } catch {}
+    }
+  }
+}
+
 async function testBlockStreams (Old, Candidate) {
   const values = []
   for (let i = 0; i < 70; i++) {
@@ -7177,6 +7302,7 @@ async function main () {
   testCopyBuffersAlias(Old, Candidate)
   await testCopyBuffersExactMemory(Old, Candidate)
   await testBlockStreams(Old, Candidate)
+  await testWideRecordSlotWrapAndHostHoles(Old, Candidate)
   await testBlockPackrOptions(Old, Candidate)
   await testBlockCopyBuffersMulti(Old, Candidate)
   testExtensionPackers()
