@@ -1020,107 +1020,66 @@ unsafe fn fast_loop<const LIMITED: bool>(
             }
         }};
     }
-    // Number arrays are common enough to read their leading doubles in a tight
-    // loop; the result is the number of elements left for the main loop.
-    // Read the scalar tokens shared by the record field loop, the bypass
-    // before container dispatch, and the main token match. `at` is the number
-    // of token bytes already consumed from `p` (0 or 1).
+    // Read scalar tokens in the main dispatch after the token byte is consumed.
     macro_rules! scalar {
-        ($s:expr, $at:expr) => {{
+        ($s:expr) => {{
             let s: u8 = $s;
             match s {
-                0x00..=0x3f => {
-                    emit!(((s as u32) << 4) | INT);
-                    p += 1 - $at;
-                    true
-                }
                 0xe0..=0xff => {
                     emit!(((s as i8 as i32 as u32) << 4) | INT);
-                    p += 1 - $at;
                     true
                 }
                 0xcc => {
-                    need!(2 - $at);
-                    let v = *src.add(p + 1 - $at) as u32;
+                    need!(1);
+                    let v = *src.add(p) as u32;
                     emit!((v << 4) | INT);
-                    p += 2 - $at;
+                    p += 1;
                     true
                 }
                 0xcd => {
-                    need!(3 - $at);
-                    let v = be16(src, p + 1 - $at) as u32;
+                    need!(2);
+                    let v = be16(src, p) as u32;
                     emit!((v << 4) | INT);
-                    p += 3 - $at;
+                    p += 2;
                     true
                 }
                 0xce => {
-                    need!(5 - $at);
-                    let v = be32(src, p + 1 - $at);
+                    need!(4);
+                    let v = be32(src, p);
                     if v < (1 << 27) {
                         emit!((v << 4) | INT);
                     } else {
                         emit!(F64);
                         push_f!(v as f64);
                     }
-                    p += 5 - $at;
+                    p += 4;
                     true
                 }
                 0xc0 => {
                     emit!(NULL);
-                    p += 1 - $at;
                     true
                 }
                 0xc2 => {
                     emit!(FALSE);
-                    p += 1 - $at;
                     true
                 }
                 0xc3 => {
                     emit!(TRUE);
-                    p += 1 - $at;
                     true
                 }
                 0xca => {
-                    need!(5 - $at);
-                    num!(f32::from_bits(be32(src, p + 1 - $at)) as f64);
-                    p += 5 - $at;
+                    need!(4);
+                    num!(f32::from_bits(be32(src, p)) as f64);
+                    p += 4;
                     true
                 }
                 0xcb => {
-                    need!(9 - $at);
-                    num_f64!(f64::from_bits(be64(src, p + 1 - $at)));
-                    p += 9 - $at;
+                    need!(8);
+                    num_f64!(f64::from_bits(be64(src, p)));
+                    p += 8;
                     true
                 }
                 _ => false,
-            }
-        }};
-    }
-    macro_rules! try_bin_ref {
-        ($t:expr) => {{
-            let t: u8 = $t;
-            if bin_refs && (t == 0xc4 || t == 0xc5) {
-                let (hdr, len) = if t == 0xc4 {
-                    need!(1);
-                    (2usize, *src.add(p + 1) as usize)
-                } else {
-                    need!(2);
-                    (3usize, be16(src, p + 1) as usize)
-                };
-                if len >= BIN_REF_MIN {
-                    need!(hdr + len);
-                    emit!(word(TYPED, BIN_REF));
-                    emit!(len as u32);
-                    // Safety: wasm32 offset of the payload inside `mp`,
-                    // which outlives the tape for the JS reader.
-                    emit!(src.add(p + hdr) as usize as u32);
-                    p += hdr + len;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
             }
         }};
     }
@@ -1358,68 +1317,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
             if p >= end {
                 return Err(E_EOF);
             }
-            if !map_active {
-                let t = *src.add(p);
-                if (0x40..0x80).contains(&t) {
-                    if let Some((mut shape_id, count)) = slots.get((t & 0x3f) as usize) {
-                        if shape_id >= WIDE_SHAPE
-                            && (shape_id & WIDE_SLOT) == 0
-                            && matches!(mode, DecodeMode::Normal | DecodeMode::Dict)
-                        {
-                            let ord = (shape_id - WIDE_SHAPE) as usize;
-                            if let Some(id) =
-                                promote_wide(shapes, mp, &wide_defs, &mut wide_shapes, ord)?
-                            {
-                                shape_id = id;
-                                slots.set((t & 0x3f) as usize, id, count);
-                            }
-                        }
-                        if shape_id < WIDE_SHAPE && count >= 16 {
-                            if let Some(q) = scan_scalar_record(src, p + 1, end, count as usize)? {
-                                emit!(word(TYPED, SCALAR_REC));
-                                emit!(shape_id);
-                                // Safety: wasm32 offset of the record's scalar
-                                // bytes in the unpacked msgpack buffer.
-                                emit!(src.add(p + 1) as usize as u32);
-                                p = q;
-                                left -= 1;
-                                continue;
-                            }
-                        }
-                        emit!(word(OBJ, shape_id as usize));
-                        p += 1;
-                        left = match left
-                            .checked_sub(1)
-                            .and_then(|v| v.checked_add(count as u64))
-                        {
-                            Some(v) => v,
-                            None => return Err(E_EOF),
-                        };
-                        let mut rem = count as usize;
-                        while rem > 0 {
-                            if p >= end {
-                                return Err(E_EOF);
-                            }
-                            let s = *src.add(p);
-                            if scalar!(s, 0) {
-                                left -= 1;
-                                rem -= 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                }
-                if scalar!(t, 0) {
-                    left -= 1;
-                    continue;
-                }
-                if try_bin_ref!(t) {
-                    left -= 1;
-                    continue;
-                }
-            }
             let token_start = p;
             let t = *src.add(p);
             p += 1;
@@ -1578,8 +1475,8 @@ unsafe fn fast_loop<const LIMITED: bool>(
                         if let Some(q) = scan_scalar_record(src, p, end, count as usize)? {
                             emit!(word(TYPED, SCALAR_REC));
                             emit!(shape_id);
-                            // Safety: wasm32 offset of the record's scalar
-                            // bytes in the unpacked msgpack buffer.
+                            // Safety: wasm32 offset of the record's scalar bytes
+                            // in the unpacked msgpack buffer.
                             emit!(src.add(p) as usize as u32);
                             p = q;
                             raw = true;
@@ -1588,11 +1485,28 @@ unsafe fn fast_loop<const LIMITED: bool>(
                     if !raw {
                         emit!(word(OBJ, shape_id as usize));
                         add = count as u64;
+                        if !map_active {
+                            let mut rem = count as usize;
+                            while rem > 0 {
+                                if p >= end {
+                                    return Err(E_EOF);
+                                }
+                                let s = *src.add(p);
+                                p += 1;
+                                if scalar!(s) {
+                                    add -= 1;
+                                    rem -= 1;
+                                } else {
+                                    p -= 1;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 } else {
                     emit!(((t as u32) << 4) | INT);
                 }
-            } else if scalar!(t, 1) {
+            } else if scalar!(t) {
             } else {
                 match t {
                     0x90..=0x9f => {
@@ -1706,27 +1620,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
                             append_b!(data, token_start);
                             p += len;
                             emit!(word(BIN, len));
-                        }
-                    }
-                    0xcc => {
-                        need!(1);
-                        emit!((((*src.add(p) as u32) << 4) | INT) as u32);
-                        p += 1;
-                    }
-                    0xcd => {
-                        need!(2);
-                        emit!(((be16(src, p) as u32) << 4) | INT);
-                        p += 2;
-                    }
-                    0xce => {
-                        need!(4);
-                        let v = be32(src, p);
-                        p += 4;
-                        if v < (1 << 27) {
-                            emit!((v << 4) | INT);
-                        } else {
-                            emit!(F64);
-                            push_f!(v as f64);
                         }
                     }
                     0xcf => {
