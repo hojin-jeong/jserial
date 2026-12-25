@@ -366,7 +366,7 @@ From the repository, run the following with Node.js 26 and the project's depende
 node bench/readme.mjs
 ```
 
-To compare with an installed copy of 0.2.8, point the same script at that copy's `lib/jserial.js`. The copy's directory must also contain `lz4.js`. The check alternates versions in both native modes, covering English and Korean records, a small object, raw LZ4, `FrameStream`, and `BlockFrameStream`. A case fails if jserial takes more than 1/0.97 (about 1.031) times as long as 0.2.8, that is, if it is more than about 3% slower. Run with `--help` to list the case IDs.
+To compare with an installed copy of 0.2.8, point the same script at that copy's `lib/jserial.js`. The copy's directory must also contain `lz4.js`. The check alternates versions in both native modes, covering English and Korean records, a small object, raw LZ4, `FrameStream`, and `BlockFrameStream`. A case fails if jserial takes more than 1/0.97 (about 1.031) times as long as 0.2.8, that is, if it is more than about 3% slower. The check covers only these cases. Some other data is slower than with 0.2.8, for example reading objects or Maps with 100,000 or more keys, reading Maps or arrays of floats, and writing arrays of strings. Run with `--help` to list the case IDs.
 
 ```sh
 node bench/readme.mjs --check --baseline /path/to/jserial-0.2.8/lib/jserial.js
