@@ -194,6 +194,8 @@ impl Default for DictEncFrame {
 pub struct DictDecFrame {
     /// Own record definitions (ids 0x60..0x7f) for the current frame.
     pub own: Vec<Option<u32>>,
+    /// Bit `i` is set when `own[i]` was written during this frame.
+    pub own_mask: u32,
     /// Temporary overrides for shared slots (ids 0x40..0x5f) defined inline.
     pub shared_override: HashMap<usize, u32>,
 }
@@ -210,6 +212,7 @@ impl Default for DictDecFrame {
     fn default() -> Self {
         Self {
             own: (0..32).map(|_| None).collect(),
+            own_mask: 0,
             shared_override: HashMap::new(),
         }
     }
@@ -437,6 +440,7 @@ impl Codec {
         for slot in self.dict_dec.own.iter_mut() {
             *slot = None;
         }
+        self.dict_dec.own_mask = 0;
         self.dict_dec.shared_override.clear();
     }
 

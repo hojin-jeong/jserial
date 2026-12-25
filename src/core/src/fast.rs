@@ -44,7 +44,6 @@ pub enum FastOutcome {
 
 enum RecordFast {
     Shape { shape_id: u32, count: u32 },
-    DictWide { slot: usize, count: u32 },
 }
 
 struct Counters {
@@ -223,9 +222,15 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
         bin_refs,
         ..
     } = codec;
-    if reserve(w, end + 1).is_err()
-        || reserve(f, end / 5 + 2).is_err()
-        || reserve(s, end + 33).is_err()
+    let need_w = end + 1;
+    let need_f = end / 5 + 2;
+    let need_s = end + 33;
+    if (w.capacity() - w.len() < need_w
+        || f.capacity() - f.len() < need_f
+        || s.capacity() - s.len() < need_s)
+        && (reserve(w, need_w).is_err()
+            || reserve(f, need_f).is_err()
+            || reserve(s, need_s).is_err())
     {
         // Lower-memory path for large frames: the general decoder grows the
         // lanes incrementally. No lane was modified yet.
@@ -646,6 +651,7 @@ fn define_record_fast(
                 dict_dec.set_shared_override(idx, shape_id)?;
             } else {
                 dict_dec.own[idx - 32] = Some(shape_id);
+                dict_dec.own_mask |= 1u32 << (idx - 32);
             }
         }
     }
@@ -668,7 +674,7 @@ fn resolve_record_fast(
     if let Some((shape_id, count)) = slots.get(idx) {
         return Ok(Some(RecordFast::Shape { shape_id, count }));
     }
-    let shape_id = match mode {
+    let (shape_id, count) = match mode {
         DecodeMode::Normal => return Ok(None),
         DecodeMode::Sequential => {
             if idx >= 32 {
@@ -678,12 +684,19 @@ fn resolve_record_fast(
                 Some(slot) => slot,
                 None => return Ok(None),
             };
+            let count = slot.keys.len();
+            if count > MAX_PAYLOAD {
+                return Err(E_TAPE);
+            }
             if let Some(id) = slot.cached {
                 if id >= WIDE_SHAPE {
-                    let count = slot.keys.len();
-                    if count > MAX_PAYLOAD {
-                        return Err(E_TAPE);
-                    }
+                    slots.set(idx, id, count as u32);
+                    return Ok(Some(RecordFast::Shape {
+                        shape_id: id,
+                        count: count as u32,
+                    }));
+                }
+                if (id as usize) < shapes.shapes.len() && id < WIDE_SHAPE {
                     slots.set(idx, id, count as u32);
                     return Ok(Some(RecordFast::Shape {
                         shape_id: id,
@@ -691,24 +704,22 @@ fn resolve_record_fast(
                     }));
                 }
             }
-            resolve_slot(shapes, slot)?
+            (resolve_slot(shapes, slot)?, count)
         }
         DecodeMode::Dict => {
             if idx < 32 {
-                if let Some(&id) = dict_dec.shared_override.get(&idx) {
-                    id
-                } else if let Some(slot) = dict.shared.get_mut(idx) {
-                    if bin_refs && slot.enc.len() > MAX_KEY_BYTES {
-                        let count = slot.keys.len();
-                        if count > MAX_PAYLOAD {
-                            return Err(E_TAPE);
-                        }
-                        return Ok(Some(RecordFast::DictWide {
-                            slot: idx,
-                            count: count as u32,
-                        }));
+                if !dict_dec.shared_override.is_empty() {
+                    if let Some(&id) = dict_dec.shared_override.get(&idx) {
+                        (id, 0)
+                    } else if let Some(slot) = dict.shared.get_mut(idx) {
+                        resolve_dict_record(shapes, slot, idx, bin_refs)?
+                    } else if dict.reloaded {
+                        return Ok(None);
+                    } else {
+                        return Err(E_NEED_SHARED);
                     }
-                    resolve_slot(shapes, slot)?
+                } else if let Some(slot) = dict.shared.get_mut(idx) {
+                    resolve_dict_record(shapes, slot, idx, bin_refs)?
                 } else if dict.reloaded {
                     return Ok(None);
                 } else {
@@ -716,18 +727,24 @@ fn resolve_record_fast(
                 }
             } else {
                 match dict_dec.own[idx - 32] {
-                    Some(id) => id,
+                    Some(id) => (id, 0),
                     None => return Ok(None),
                 }
             }
         }
     };
-    let count = shapes
-        .shapes
-        .get(shape_id as usize)
-        .ok_or(E_REC)?
-        .keys
-        .len();
+    let count = if shape_id >= WIDE_SHAPE {
+        count
+    } else if count != 0 {
+        count
+    } else {
+        shapes
+            .shapes
+            .get(shape_id as usize)
+            .ok_or(E_REC)?
+            .keys
+            .len()
+    };
     if shape_id as usize > MAX_PAYLOAD || count > MAX_PAYLOAD {
         return Err(E_TAPE);
     }
@@ -736,6 +753,28 @@ fn resolve_record_fast(
         shape_id,
         count: count as u32,
     }))
+}
+
+#[inline]
+fn resolve_dict_record(
+    shapes: &mut ShapeCache,
+    slot: &mut SlotKeys,
+    idx: usize,
+    bin_refs: bool,
+) -> R<(u32, usize)> {
+    let count = slot.keys.len();
+    if count > MAX_PAYLOAD {
+        return Err(E_TAPE);
+    }
+    if bin_refs && slot.enc.len() > MAX_KEY_BYTES {
+        return Ok((WIDE_SHAPE | WIDE_SLOT | idx as u32, count));
+    }
+    if let Some(id) = slot.cached {
+        if (id as usize) < shapes.shapes.len() && id < WIDE_SHAPE {
+            return Ok((id, count));
+        }
+    }
+    Ok((resolve_slot(shapes, slot)?, count))
 }
 
 /// Safety: lane pointers are writable for the reservations made in
@@ -803,13 +842,30 @@ unsafe fn fast_loop(
             }
         }};
     }
+    macro_rules! num_f64 {
+        ($v:expr) => {{
+            let v: f64 = $v;
+            let bits = v.to_bits();
+            // Below 2^32 every nonzero low mantissa bit is fractional, so the
+            // common non-integer double needs no int conversion or range check.
+            if ((bits >> 52) & 0x7ff) < 1055 && (bits & 0x000f_ffff) != 0 {
+                emit!(F64);
+                // Safety: every F64 token consumes at least five input bytes,
+                // and `decode_root` reserves `end / 5 + 2` f64 entries.
+                *f0.add(fi) = v;
+                fi += 1;
+            } else {
+                num!(v);
+            }
+        }};
+    }
     // Number arrays are common enough to read their leading doubles in a tight
     // loop; the result is the number of elements left for the main loop.
     macro_rules! array_items {
         ($n:expr) => {{
             let mut rest: usize = $n;
             while rest > 0 && end - p >= 9 && *src.add(p) == 0xcb {
-                num!(f64::from_bits(be64(src, p + 1)));
+                num_f64!(f64::from_bits(be64(src, p + 1)));
                 p += 9;
                 rest -= 1;
             }
@@ -913,6 +969,124 @@ unsafe fn fast_loop(
         while left > 0 {
             if p >= end {
                 return Err(E_EOF);
+            }
+            if !map_active {
+                let t = *src.add(p);
+                if (0x40..0x80).contains(&t) {
+                    if let Some((shape_id, count)) = slots.get((t & 0x3f) as usize) {
+                        emit!(word(OBJ, shape_id as usize));
+                        p += 1;
+                        left = match left
+                            .checked_sub(1)
+                            .and_then(|v| v.checked_add(count as u64))
+                        {
+                            Some(v) => v,
+                            None => return Err(E_EOF),
+                        };
+                        let mut rem = count as usize;
+                        while rem > 0 {
+                            if p >= end {
+                                return Err(E_EOF);
+                            }
+                            let s = *src.add(p);
+                            match s {
+                                0x00..=0x3f => {
+                                    emit!(((s as u32) << 4) | INT);
+                                    p += 1;
+                                    left -= 1;
+                                    rem -= 1;
+                                }
+                                0xe0..=0xff => {
+                                    emit!(((s as i8 as i32 as u32) << 4) | INT);
+                                    p += 1;
+                                    left -= 1;
+                                    rem -= 1;
+                                }
+                                0xc0 => {
+                                    emit!(NULL);
+                                    p += 1;
+                                    left -= 1;
+                                    rem -= 1;
+                                }
+                                0xc2 => {
+                                    emit!(FALSE);
+                                    p += 1;
+                                    left -= 1;
+                                    rem -= 1;
+                                }
+                                0xc3 => {
+                                    emit!(TRUE);
+                                    p += 1;
+                                    left -= 1;
+                                    rem -= 1;
+                                }
+                                0xca => {
+                                    need!(5);
+                                    num!(f32::from_bits(be32(src, p + 1)) as f64);
+                                    p += 5;
+                                    left -= 1;
+                                    rem -= 1;
+                                }
+                                0xcb => {
+                                    need!(9);
+                                    num_f64!(f64::from_bits(be64(src, p + 1)));
+                                    p += 9;
+                                    left -= 1;
+                                    rem -= 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        continue;
+                    }
+                }
+                match t {
+                    0x00..=0x3f => {
+                        emit!(((t as u32) << 4) | INT);
+                        p += 1;
+                        left -= 1;
+                        continue;
+                    }
+                    0xe0..=0xff => {
+                        emit!(((t as i8 as i32 as u32) << 4) | INT);
+                        p += 1;
+                        left -= 1;
+                        continue;
+                    }
+                    0xc0 => {
+                        emit!(NULL);
+                        p += 1;
+                        left -= 1;
+                        continue;
+                    }
+                    0xc2 => {
+                        emit!(FALSE);
+                        p += 1;
+                        left -= 1;
+                        continue;
+                    }
+                    0xc3 => {
+                        emit!(TRUE);
+                        p += 1;
+                        left -= 1;
+                        continue;
+                    }
+                    0xca => {
+                        need!(5);
+                        num!(f32::from_bits(be32(src, p + 1)) as f64);
+                        p += 5;
+                        left -= 1;
+                        continue;
+                    }
+                    0xcb => {
+                        need!(9);
+                        num_f64!(f64::from_bits(be64(src, p + 1)));
+                        p += 9;
+                        left -= 1;
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let token_start = p;
             let t = *src.add(p);
@@ -1048,20 +1222,19 @@ unsafe fn fast_loop(
             } else if t < 0x40 {
                 emit!(((t as u32) << 4) | INT);
             } else if t < 0x80 {
-                match resolve_record_fast(
-                    t, mode, shapes, seq_dec, dict, dict_dec, &mut slots, bin_refs,
-                )? {
-                    Some(RecordFast::Shape { shape_id, count }) => {
-                        emit!(word(OBJ, shape_id as usize));
-                        add = count as u64;
+                if let Some((shape_id, count)) = slots.get((t & 0x3f) as usize) {
+                    emit!(word(OBJ, shape_id as usize));
+                    add = count as u64;
+                } else {
+                    match resolve_record_fast(
+                        t, mode, shapes, seq_dec, dict, dict_dec, &mut slots, bin_refs,
+                    )? {
+                        Some(RecordFast::Shape { shape_id, count }) => {
+                            emit!(word(OBJ, shape_id as usize));
+                            add = count as u64;
+                        }
+                        None => emit!(((t as u32) << 4) | INT),
                     }
-                    Some(RecordFast::DictWide { slot, count }) => {
-                        let id = WIDE_SHAPE | WIDE_SLOT | slot as u32;
-                        emit!(word(OBJ, id as usize));
-                        slots.set(slot, id, count);
-                        add = count as u64;
-                    }
-                    None => emit!(((t as u32) << 4) | INT),
                 }
             } else {
                 match t {
@@ -1228,7 +1401,7 @@ unsafe fn fast_loop(
                     }
                     0xcb => {
                         need!(8);
-                        num!(f64::from_bits(be64(src, p)));
+                        num_f64!(f64::from_bits(be64(src, p)));
                         p += 8;
                     }
                     0xd0 => {

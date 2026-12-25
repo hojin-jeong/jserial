@@ -285,9 +285,15 @@ impl InnerCodec {
     /// Reserve room for `len` more receive bytes and return the write position.
     pub fn block_reserve(&mut self, len: usize) -> R<*mut u8> {
         reserve(&mut self.recv, len)?;
-        let at = self.recv.len();
-        self.recv.resize(at + len, 0);
-        Ok(unsafe { self.recv.as_mut_ptr().add(at) })
+        Ok(unsafe { self.recv.as_mut_ptr().add(self.recv.len()) })
+    }
+
+    /// Mark `len` bytes written through the pointer from `block_reserve` as
+    /// received.
+    ///
+    /// Safety: `len` must not exceed the last reservation from `block_reserve`.
+    pub unsafe fn block_commit(&mut self, len: usize) {
+        self.recv.set_len(self.recv.len() + len);
     }
 
     /// Bytes still needed before the block decoder can make progress: the rest

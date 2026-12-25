@@ -45,6 +45,7 @@ enum Action {
     FinishMap(usize, Vec<String>),
 }
 
+#[inline]
 pub(crate) fn resolve_slot(shapes: &mut ShapeCache, slot: &mut SlotKeys) -> R<u32> {
     if let Some(id) = slot.cached {
         if (id as usize) < shapes.shapes.len() {
@@ -400,7 +401,8 @@ impl<'a> Decoder<'a> {
                     DecodeMode::Sequential => idx >= 32 || self.seq_dec.slots[idx].is_none(),
                     DecodeMode::Dict => {
                         if idx < 32 {
-                            if self.dict_dec.shared_override.contains_key(&idx)
+                            if (!self.dict_dec.shared_override.is_empty()
+                                && self.dict_dec.shared_override.contains_key(&idx))
                                 || self.dict.shared.get(idx).is_some()
                             {
                                 false
@@ -590,6 +592,7 @@ impl<'a> Decoder<'a> {
                     self.dict_dec.set_shared_override(idx, shape_id)?;
                 } else {
                     self.dict_dec.own[idx - 32] = Some(shape_id);
+                    self.dict_dec.own_mask |= 1u32 << (idx - 32);
                 }
             }
         }
@@ -621,7 +624,11 @@ impl<'a> Decoder<'a> {
             }
             DecodeMode::Dict => {
                 if idx < 32 {
-                    if let Some(&id) = self.dict_dec.shared_override.get(&idx) {
+                    if let Some(id) = if self.dict_dec.shared_override.is_empty() {
+                        None
+                    } else {
+                        self.dict_dec.shared_override.get(&idx).copied()
+                    } {
                         id
                     } else if let Some(slot) = self.dict.shared.get_mut(idx) {
                         resolve_slot(self.shapes, slot)?
@@ -1301,10 +1308,16 @@ fn decode_frame_inner(
         codec.clear_shapes();
     }
     if mode == DecodeMode::Dict {
-        for slot in codec.dict_dec.own.iter_mut() {
-            *slot = None;
+        let mut mask = codec.dict_dec.own_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            codec.dict_dec.own[idx] = None;
+            mask &= mask - 1;
         }
-        codec.dict_dec.shared_override.clear();
+        codec.dict_dec.own_mask = 0;
+        if !codec.dict_dec.shared_override.is_empty() {
+            codec.dict_dec.shared_override.clear();
+        }
     }
     let (header_size, s0, s1) = crate::lz4::parse_frame_header(frame).map_err(|e| {
         if e == crate::error::E_HEADER {

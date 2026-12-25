@@ -131,7 +131,8 @@
 //!   `js_seq_append_raw(ptr, len) -> status` (append msgpack bytes),
 //! * `js_block_reserve(len) -> ptr` reserves `len` more receive bytes and
 //!   returns their offset (0 on allocation failure); the host writes the bytes
-//!   there. `js_block_next_batch() -> result` decodes the block into tape.
+//!   there and calls `js_block_commit(len)`.
+//!   `js_block_next_batch() -> result` decodes the block into tape.
 //! * `js_block_need() -> n`: additional input bytes the block decoder needs
 //!   before it can make progress (rest of the 8-byte header, then rest of the
 //!   current block or skipped payload, following its 64 MiB limit and header
@@ -563,6 +564,14 @@ pub extern "C" fn js_seq_take_raw() -> u32 {
 #[no_mangle]
 pub extern "C" fn js_block_reserve(len: usize) -> *mut u8 {
     codec().block_reserve(len).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn js_block_commit(len: usize) -> u32 {
+    // Safety: the host writes exactly `len` bytes at the pointer returned by
+    // `js_block_reserve(len)` before calling this.
+    unsafe { codec().block_commit(len) };
+    0
 }
 
 #[no_mangle]
