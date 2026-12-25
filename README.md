@@ -201,11 +201,19 @@ frame.close();
 | `serializer.destroy()` | Release the serializer's WASM resources |
 | `JsonSerializer.isNativeAccelerationEnabled` | Whether `msgpackr-extract` native acceleration is active for msgpackr, not for the WASM core |
 
+### Size limit
+
+Each frame's payload, the bytes after its header, can be at most 64 MiB (67,108,864 bytes). The limit counts the compressed payload, so highly repetitive data can be larger than 64 MiB before compression and still be accepted. The writer does not check the limit, so `write()` and `writeV()` report success for a larger value. `writeV()` sends each value as its own frame, so the limit applies to each value.
+
+When the reader receives a frame over the limit, it discards the bytes it has buffered. In Node.js, the underlying stream then emits `'error'` with `Frame payload too large`. If the rest of the oversized frame arrives in pieces, as it does from a socket, the reader treats those bytes as frame headers, which can cause more errors, and the frames after it can be lost. In browsers, the error is caught and not reported: pending `read()` calls resolve with `null`, reading stops, and later `read()` calls never resolve. Keep each message well below 64 MiB, or split larger data into several messages.
+
 ## BlockFrameStream
 
 On Node.js streams, `BlockFrameStream` batches messages into LZ4-compressed blocks and shares MessagePack structures across blocks. `write()` serializes the value when called; awaiting it does not guarantee that the block has been sent. Use `flush()` to send any buffered messages now.
 
 If a received block decompresses but contains invalid MessagePack, the underlying stream emits `'error'`, and pending reads are filled with `null` for messages still missing. A block that fails LZ4 decompression is skipped without an error, and reads waiting for its messages stay pending. After a lost or corrupt block, later blocks can decode to wrong values because they may use structures defined in that block. Discard the stream and start a new one on both sides.
+
+A block is skipped without an error when its decompressed length or its compressed length is above 64 MiB (67,108,864 bytes). The writer does not check this and reports success. A block is sent once it reaches `blockSize`, but one `write()` value, and all the values of one `writeV()` call, always go into the same block, even when they are larger than `blockSize`. Two 40 MB values sent with one `writeV()` therefore form one 80 MB block, which the reader skips. The reader then looks for the next block header inside the skipped data, so the messages in that block and the messages after it can be lost. Keep each value, and each `writeV()` call in total, well below 64 MiB. jserial 0.2.8 has the same limit.
 
 If an automatic flush (see `flushInterval`) fails while encoding or compressing a block, the error is not thrown from the timer, and the messages buffered in that block are discarded. The next `write()`, `writeV()`, or `flush()` rejects with the error once. For `write()` and `writeV()`, the value was not buffered, so send it again. Later calls continue normally.
 
@@ -368,7 +376,7 @@ From the repository, run the following with Node.js 26 and the project's depende
 node bench/readme.mjs
 ```
 
-To compare with an installed copy of 0.2.8, point the same script at that copy's `lib/jserial.js`. The copy's directory must also contain `lz4.js`. The check alternates versions in both native modes, covering English and Korean records, a small object, raw LZ4, `FrameStream`, and `BlockFrameStream`. A case fails if jserial takes more than 1/0.97 (about 1.031) times as long as 0.2.8, that is, if it is more than about 3% slower. The check covers only these cases. Some other data is slower than with 0.2.8, for example reading objects or Maps with 100,000 or more keys, reading Maps or arrays of floats, and writing arrays of strings. Run with `--help` to list the case IDs.
+To compare with an installed copy of 0.2.8, point the same script at that copy's `lib/jserial.js`. The copy's directory must also contain `lz4.js`. The check alternates versions in both native modes, covering English and Korean records, a small object, raw LZ4, `FrameStream`, and `BlockFrameStream`. A case fails if jserial takes more than 1/0.97 (about 1.031) times as long as 0.2.8, that is, if it is more than about 3% slower. The check covers only these cases. Run with `--help` to list the case IDs.
 
 ```sh
 node bench/readme.mjs --check --baseline /path/to/jserial-0.2.8/lib/jserial.js
@@ -385,22 +393,22 @@ Ratio is the encoded size as a share of the `JSON.stringify` size.
 
 | Library              |      Size |   Ratio |  Serialize | Deserialize |
 | :------------------- | --------: | ------: | ---------: | ----------: |
-| JSON.stringify       |  441,753 B | 100.00% |    0.59 ms |     1.52 ms |
-| Msgpackr             |  179,234 B |  40.57% |    0.90 ms |     0.46 ms |
-| JSON + Gzip          |   40,986 B |   9.28% |    2.76 ms |     1.79 ms |
-| JSON + Brotli        |   15,154 B |   3.43% |  720.64 ms |     1.86 ms |
-| JSON + Zstd (Native) |   19,170 B |   4.34% |    0.94 ms |     1.70 ms |
-| JSON + Inflate       |   40,974 B |   9.28% |    2.60 ms |     1.72 ms |
-| **jserial**          |   64,795 B |  14.67% |    1.04 ms |     0.49 ms |
-| **jserial (view)**   |   64,795 B |  14.67% |    1.02 ms |     0.52 ms |
+| JSON.stringify       |  441,753 B | 100.00% |    0.59 ms |     1.51 ms |
+| Msgpackr             |  179,234 B |  40.57% |    0.91 ms |     0.46 ms |
+| JSON + Gzip          |   40,986 B |   9.28% |    2.78 ms |     1.85 ms |
+| JSON + Brotli        |   15,154 B |   3.43% |  715.98 ms |     1.87 ms |
+| JSON + Zstd (Native) |   19,170 B |   4.34% |    0.95 ms |     1.77 ms |
+| JSON + Inflate       |   40,974 B |   9.28% |    2.66 ms |     1.78 ms |
+| **jserial**          |   64,422 B |  14.58% |    0.93 ms |     0.46 ms |
+| **jserial (view)**   |   64,422 B |  14.58% |    0.89 ms |     0.49 ms |
 
 ### Node.js (`msgpackr-extract` disabled, `isNativeAccelerationEnabled: false`)
 
 | Library              |      Size |   Ratio |  Serialize | Deserialize |
 | :------------------- | --------: | ------: | ---------: | ----------: |
-| Msgpackr             |  179,234 B |  40.57% |    0.90 ms |     0.84 ms |
-| **jserial**          |   64,795 B |  14.67% |    1.00 ms |     0.48 ms |
-| **jserial (view)**   |   64,795 B |  14.67% |    1.02 ms |     0.53 ms |
+| Msgpackr             |  179,234 B |  40.57% |    0.88 ms |     0.75 ms |
+| **jserial**          |   64,422 B |  14.58% |    0.90 ms |     0.46 ms |
+| **jserial (view)**   |   64,422 B |  14.58% |    0.89 ms |     0.50 ms |
 
 ### BlockFrameStream vs FrameStream (1000 msgs)
 
@@ -408,19 +416,30 @@ Measured on Node v26.15.0 (`native=true`):
 
 | Metric | FrameStream | BlockFrameStream |
 | :--- | ---: | ---: |
-| Write (1000 msgs) | 1.06 ms | **0.52 ms** (2.05x faster) |
-| `readV(1000)` | 0.70 ms | **0.24 ms** (2.87x faster) |
-| `read()` × 1000 | 0.78 ms | **0.29 ms** (2.73x faster) |
+| Write (1000 msgs) | 1.05 ms | **0.37 ms** (2.84x faster) |
+| `readV(1000)` | 0.67 ms | **0.23 ms** (2.85x faster) |
+| `read()` × 1000 | 0.70 ms | **0.27 ms** (2.57x faster) |
 | Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
 
 Measured on Node v26.15.0 (`native=false`):
 
 | Metric | FrameStream | BlockFrameStream |
 | :--- | ---: | ---: |
-| Write (1000 msgs) | 1.12 ms | **0.51 ms** (2.22x faster) |
-| `readV(1000)` | 0.80 ms | **0.24 ms** (3.30x faster) |
-| `read()` × 1000 | 0.80 ms | **0.28 ms** (2.81x faster) |
+| Write (1000 msgs) | 1.07 ms | **0.38 ms** (2.82x faster) |
+| `readV(1000)` | 0.64 ms | **0.29 ms** (2.19x faster) |
+| `read()` × 1000 | 0.69 ms | **0.29 ms** (2.37x faster) |
 | Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
+
+### Data that is slower than 0.2.8
+
+Compared with 0.2.8 on Node.js 26, these cases took longer in our measurements. Each figure is jserial's time divided by 0.2.8's time.
+
+- Reading one small object written with a dictionary, such as `{ id: 7, name: "kim", ok: true, score: 1.5, tags: ["a", "b"] }`: 2.1 to 2.3 times as long. 0.2.8 takes about 0.2 microseconds per call, so this adds about 0.2 microseconds.
+- Writing an array of 300 records with a dictionary when each record has a key that no other record uses, such as `{ only0: 0, b: 1 }`: 1.21 to 1.23 times as long.
+- Reading frames whose key names differ from one frame to the next, when more than 256 different key sets keep coming back in turn. Measured with 300 to 1,000 key sets, read by one long-lived serializer: with 2 records per frame, reading takes 1.35 to 1.77 times as long, about 0.3 to 0.8 microseconds more per frame. With 20 records per frame, 1,000 key sets take 1.27 to 1.31 times as long, while 300 and 400 key sets take 0.82 to 1.05 times as long.
+- Reading an array of 100,000 floats: 1.14 to 1.20 times as long, about 0.2 ms more per read.
+
+Among the 55 kinds of data measured, several others also took longer, up to 1.14 times as long as 0.2.8. Data that was not measured can be slower too. To measure your own data, load both versions in separate processes, alternate between them, and compare the median times, as these measurements did.
 
 ## Optional Zstd API
 
