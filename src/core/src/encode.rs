@@ -6,7 +6,7 @@ use crate::date;
 use crate::error::{E_TAPE, R};
 use crate::shape::ShapeCache;
 use crate::tape::*;
-use crate::util::{copy, copy_strings, hdr, put_int, put_num, put_str, str_end};
+use crate::util::{copy, copy_strings, hdr, put_int, put_num, put_str, reserve, str_end};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EncodeMode {
@@ -155,7 +155,21 @@ impl<'a> Enc<'a> {
                         let end = str_end(self.s, self.si, n).ok_or(E_TAPE)?;
                         end - self.si
                     };
-                    put_str(self.mp, &self.s[self.si..self.si + len]);
+                    if len < 32 && self.s.len() - self.si >= 32 {
+                        reserve(self.mp, 33)?;
+                        let at = self.mp.len();
+                        // Safety: 32 source bytes exist, 33 bytes are reserved, and
+                        // only the `1 + len` initialized bytes become visible.
+                        unsafe {
+                            let dst = self.mp.as_mut_ptr().add(at);
+                            *dst = 0xa0 | len as u8;
+                            let src = self.s.as_ptr().add(self.si);
+                            std::ptr::copy_nonoverlapping(src, dst.add(1), 32);
+                            self.mp.set_len(at + 1 + len);
+                        }
+                    } else {
+                        put_str(self.mp, &self.s[self.si..self.si + len]);
+                    }
                     self.si += len;
                 }
                 ARR => {

@@ -413,13 +413,23 @@ pub fn json_in(codec: &mut Codec, json: &[u8]) -> R<()> {
 
 // ─── tape -> JSON text (iterative) ───────────────────────────────────────────
 
+/// True when `b` contains a byte that JSON strings must escape.
+#[inline]
+fn needs_escape(b: &[u8]) -> bool {
+    b.iter().any(|&c| c < 0x20 || c == b'"' || c == b'\\')
+}
+
 fn json_escaped_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    if !needs_escape(b) {
+        return b.len();
+    }
     let mut len = 0usize;
-    for ch in s.chars() {
-        len = len.saturating_add(match ch {
-            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
-            c if (c as u32) < 0x20 => 6,
-            c => c.len_utf8(),
+    for &c in b {
+        len = len.saturating_add(match c {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0..=0x1f => 6,
+            _ => 1,
         });
     }
     len
@@ -433,6 +443,11 @@ pub fn push_json_string(out: &mut Vec<u8>, s: &str) -> R<()> {
     };
     reserve(out, total)?;
     out.push(b'"');
+    if body == s.len() {
+        out.extend_from_slice(s.as_bytes());
+        out.push(b'"');
+        return Ok(());
+    }
     for ch in s.chars() {
         match ch {
             '"' => out.extend_from_slice(b"\\\""),

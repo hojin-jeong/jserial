@@ -404,7 +404,7 @@ impl<'a> Decoder<'a> {
                                 || self.dict.shared.get(idx).is_some()
                             {
                                 false
-                            } else if self.dict.loaded {
+                            } else if self.dict.reloaded {
                                 true
                             } else {
                                 return Err(E_NEED_SHARED);
@@ -592,7 +592,7 @@ impl<'a> Decoder<'a> {
                         id
                     } else if let Some(slot) = self.dict.shared.get_mut(idx) {
                         resolve_slot(self.shapes, slot)?
-                    } else if self.dict.loaded {
+                    } else if self.dict.reloaded {
                         return self.push_word(word(INT, token as usize));
                     } else {
                         return Err(E_NEED_SHARED);

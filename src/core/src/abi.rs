@@ -17,8 +17,9 @@
 //! * 5 F64: consumes one f64
 //! * 6 STR: payload is UTF-16 code units; consumes UTF-8 bytes from `utf8`
 //! * 7 ARR: payload is element count; followed by that many nodes
-//! * 8 OBJ: payload is shape id (`js_shape`/`js_shape_keys`); followed by
-//!   `keys.len()` value nodes in shape key order
+//! * 8 OBJ: payload is shape id (`js_shape`/`js_shape_keys`), or
+//!   `WIDE_SHAPE | ordinal` for a JS-host wide record; followed by value
+//!   nodes in key order (the shape's keys, or the matching `WIDE_REC` keys)
 //! * 9 BIN: payload is byte length; consumes bytes from `bytes`
 //! * 10 DATE: consumes one f64 (milliseconds since epoch, NaN = invalid Date)
 //! * 11 BIGINT: payload is byte length of big-endian two's-complement bytes;
@@ -26,11 +27,21 @@
 //!   leading zero, and larger values use minimal bytes; consumes bytes from
 //!   `bytes` (at least one byte)
 //! * 12 SET: payload is element count; followed by that many value nodes
-//! * 13 TYPED: payload is msgpackr typed-array code (0..10,16,17) or an
-//!   extension code (0x100 | type); followed by one raw, untagged `u32`
-//!   byte-length word; consumes bytes from `bytes`. JS-host code 0x200 is a
-//!   binary left in the unpacked msgpack buffer: two raw `u32` words follow
-//!   (byte length, linear-memory address) and it consumes no lane bytes.
+//! * 13 TYPED: payload is msgpackr typed-array code (0..10,16,17), an
+//!   extension code (0x100 | type), or a JS-host code; followed by one raw,
+//!   untagged `u32` word. It consumes `bytes` from the lane unless noted:
+//!   - 0x200 BIN_REF: a binary left in the unpacked msgpack buffer; the raw
+//!     word is its byte length and one more raw `u32` word follows with its
+//!     linear-memory address. Consumes no lane bytes.
+//!   - 0x201 WIDE_MAP: the raw word is the pair count; followed by `2 * count`
+//!     key and value nodes (keys are `STR`, `INT` or `F64`). The `TYPED` node
+//!     itself consumes no bytes; the following nodes use their lanes normally.
+//!   - 0x202 WIDE_REC: the raw word is the key count; followed by that many
+//!     plain `STR` key nodes and then that many value nodes. Key strings
+//!     consume `s` like any `STR` node; the `TYPED` node itself consumes no
+//!     bytes. Later references to the record are `OBJ` nodes with payload
+//!     `WIDE_SHAPE | ordinal`, where the ordinal counts `WIDE_REC` nodes in
+//!     tape order.
 //! * 14 MAP: payload is pair count; followed by `2 * count` nodes key,value
 //! * 15 EXT: payload is extension type; followed by exactly one value node
 //!   (Set/Error/RegExp/custom extension payload; write extensions encode as
@@ -67,7 +78,8 @@
 //!   `js_frame_next`, `js_frame_next_raw`, `js_block_next_batch`) update it
 //!   before returning, so the host can read lengths without a second `js_sync`
 //!   call. `js_sync(out_ptr)` still works. Asking for it also marks the JS
-//!   host, which enables `TYPED` 0x200 binary references in decoded tape.
+//!   host, which enables `TYPED` 0x200 binary references and 0x201/0x202
+//!   wide maps/records in decoded tape. Go and native Rust never ask for it.
 //! * `js_shapes_clear()` drops the shape cache (live sequential/dictionary
 //!   structures keep their key copies and re-intern cached ids lazily).
 //! * `js_subtype() -> u32`.
@@ -98,8 +110,12 @@
 //!   dropped in objects / null in arrays/root, non-finite numbers -> null.
 //! * `js_encode_with_dict() -> status`, `js_dict_changed()`,
 //!   `js_dict_save() -> status` (shared structures frame in `out`),
-//!   `js_dict_load(ptr, len) -> status`, `js_decode_with_dict(ptr, len) ->
-//!   status` (may return E_NEED_SHARED; host loads structures and retries once).
+//!   `js_dict_load(ptr, len) -> status`, `js_decode_with_dict(ptr, len,
+//!   reloaded) -> status`. E_NEED_SHARED reports a shared id the instance does
+//!   not know; the host loads the structures and retries once with
+//!   `reloaded = 1`. On that retry, ids known before the load keep their old
+//!   keys and only still-unknown ids decode as plain integers, matching
+//!   msgpackr when writers exchange structures.
 //! * `js_seq_pack() -> status` (sequential encode appended to pending block;
 //!   `js_seq_pending() -> len`), `js_seq_flush() -> status` (raw block frame
 //!   `[u32 LE decompressed][u32 LE compressed][LZ4]` in `out`),
@@ -715,7 +731,7 @@ pub extern "C" fn js_decode(ptr: *const u8, len: usize) -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn js_decode_with_dict(ptr: *const u8, len: usize) -> u32 {
+pub extern "C" fn js_decode_with_dict(ptr: *const u8, len: usize, reloaded: u32) -> u32 {
     if ptr.is_null() || len < 2 {
         sync_static(codec());
         return E_HEADER;
@@ -724,9 +740,17 @@ pub extern "C" fn js_decode_with_dict(ptr: *const u8, len: usize) -> u32 {
     let c = codec();
     c.out_len = 0;
     c.json.clear();
-    let res = c
-        .decode_frame(frame, DecodeMode::Dict)
-        .and_then(|()| c.ensure_aux());
+    c.dict.reloaded = reloaded != 0;
+    let res = if c.dict.reloaded {
+        c.dict.overlay().and_then(|loaded| {
+            let res = c.decode_frame(frame, DecodeMode::Dict);
+            c.dict.restore(loaded);
+            res
+        })
+    } else {
+        c.decode_frame(frame, DecodeMode::Dict)
+    };
+    let res = res.and_then(|()| c.ensure_aux());
     finish_sync(c, res)
 }
 

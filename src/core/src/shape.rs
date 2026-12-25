@@ -26,8 +26,27 @@ pub struct ShapeCache {
     pub max_json_keys: usize,
     pub epoch: u32,
     pub over: bool,
-    /// Recently interned/looked-up shape ids for cheap repeated record definitions.
-    recent: [u32; 4],
+    /// Last shape id seen per `quick_hash`, to skip the hash map for repeated keys.
+    recent: [u32; RECENT],
+}
+
+const RECENT: usize = 64;
+
+/// Cheap slot number from samples of the encoded keys; collisions only cost a
+/// hash map lookup.
+#[inline]
+fn quick_hash(raw: &[u8]) -> usize {
+    let at = |i: usize| match raw.get(i..i + 8) {
+        Some(b) => u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        None => 0,
+    };
+    let n = raw.len();
+    let h = if n >= 8 {
+        at(0) ^ at(n - 8).rotate_left(21) ^ at((n - 8) / 2).rotate_left(42)
+    } else {
+        raw.iter().fold(0, |h, &c| h << 8 | c as u64)
+    };
+    ((h ^ n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
 }
 
 impl Default for ShapeCache {
@@ -39,7 +58,7 @@ impl Default for ShapeCache {
             max_json_keys: 0,
             epoch: 0,
             over: false,
-            recent: [u32::MAX; 4],
+            recent: [u32::MAX; RECENT],
         }
     }
 }
@@ -47,29 +66,18 @@ impl Default for ShapeCache {
 impl ShapeCache {
     #[inline]
     pub fn lookup(&mut self, raw: &[u8]) -> Option<u32> {
-        for &id in &self.recent {
-            if id == u32::MAX {
-                continue;
-            }
-            if let Some(sh) = self.shapes.get(id as usize) {
-                if sh.enc.as_slice() == raw {
-                    return Some(id);
-                }
+        let slot = quick_hash(raw);
+        let id = self.recent[slot];
+        if let Some(sh) = self.shapes.get(id as usize) {
+            if sh.enc.as_slice() == raw {
+                return Some(id);
             }
         }
         let id = self.by_enc.get(raw).copied()?;
-        self.remember(id);
+        self.recent[slot] = id;
         Some(id)
     }
 
-    #[inline]
-    fn remember(&mut self, id: u32) {
-        if self.recent[0] == id {
-            return;
-        }
-        self.recent.copy_within(0..3, 1);
-        self.recent[0] = id;
-    }
     pub fn intern_keys(&mut self, keys: Vec<String>) -> R<u32> {
         if keys.len() > 0x0fff_ffff {
             return Err(E_TAPE);
@@ -86,10 +94,12 @@ impl ShapeCache {
             put_str(&mut enc, k.as_bytes());
         }
         if let Some(&id) = self.by_enc.get(enc.as_slice()) {
-            self.remember(id);
             return Ok(id);
         }
         let id = self.shapes.len() as u32;
+        if id >= crate::tape::WIDE_SHAPE {
+            return Err(E_TAPE);
+        }
         let new_key_bytes = self.key_bytes.checked_add(enc.len()).ok_or(E_ALLOC)?;
         reserve(&mut self.shapes, 1)?;
         reserve(&mut self.by_enc, 1)?;
@@ -106,7 +116,6 @@ impl ShapeCache {
             epoch: 0,
             slot: 0,
         });
-        self.remember(id);
         Ok(id)
     }
 
@@ -138,6 +147,6 @@ impl ShapeCache {
         self.max_json_keys = 0;
         self.epoch = 0;
         self.over = false;
-        self.recent = [u32::MAX; 4];
+        self.recent = [u32::MAX; RECENT];
     }
 }

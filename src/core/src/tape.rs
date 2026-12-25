@@ -11,7 +11,7 @@
 //!   0x200) instead has two raw u32 words (byte length, address in the unpacked
 //!   msgpack buffer) and consumes no bytes from `b`.
 
-use crate::error::E_REC;
+use crate::error::{E_REC, R};
 use crate::shape::ShapeCache;
 use crate::util::reserve;
 use std::collections::HashMap;
@@ -38,6 +38,23 @@ pub const MAX_PAYLOAD: usize = 0x0fff_ffff;
 
 /// TYPED code for a binary left in the unpacked msgpack buffer (JS host only).
 pub const BIN_REF: usize = 0x200;
+/// JS host only: a normal-mode map whose keys stay on the tape. The word is
+/// followed by the pair count, then key (`STR`, `INT` or `F64`) and value of
+/// each pair.
+pub const WIDE_MAP: usize = 0x201;
+/// JS host only: fewest pairs emitted as `WIDE_MAP`. A map whose first key is
+/// not a string uses `WIDE_INT_MIN`; one whose first key is a string waits for
+/// `WIDE_TEXT_MIN`, because below that point a cached shape is cheaper than
+/// repeating text keys on the tape.
+pub const WIDE_TEXT_MIN: usize = 8192;
+pub const WIDE_INT_MIN: usize = 32;
+/// JS host only: a record definition too large for the shape cache. The word is
+/// followed by the key count, one `STR` per key, then the values. Later uses in
+/// the frame are `OBJ` words with payload `WIDE_SHAPE | ordinal`.
+pub const WIDE_REC: usize = 0x202;
+/// Payloads at or above this value in an `OBJ` word are wide-record references;
+/// shape ids stay below it (see `shape::ShapeCache::intern_keys`).
+pub const WIDE_SHAPE: u32 = 1 << 27;
 /// Shortest binary emitted as `BIN_REF`.
 pub const BIN_REF_MIN: usize = 256;
 
@@ -193,7 +210,39 @@ impl Default for DictDecFrame {
 pub struct DictState {
     pub shared: Vec<SlotKeys>,
     pub by_enc: HashMap<Vec<u8>, usize>,
-    pub loaded: bool,
+    /// The table before the last load. See `DictState::overlay`.
+    pub previous: Vec<SlotKeys>,
+    /// The host reloaded the structures for the current frame, so ids that are
+    /// still unknown are plain integers. Otherwise they ask for a reload: another
+    /// instance may have added structures.
+    pub reloaded: bool,
+}
+
+impl DictState {
+    /// Decode one frame with `shared` as loaded from the host, except that ids
+    /// known before the load keep their old keys. msgpackr does the same, which
+    /// matters when writers overwrote each other's structures.
+    /// `restore` with the returned length puts the loaded table back.
+    pub fn overlay(&mut self) -> R<usize> {
+        let loaded = self.shared.len();
+        let known = self.previous.len().min(loaded);
+        reserve(&mut self.shared, self.previous.len() - known)?;
+        self.shared.extend(self.previous.drain(known..));
+        self.swap_known();
+        Ok(loaded)
+    }
+
+    pub fn restore(&mut self, loaded: usize) {
+        self.shared.truncate(loaded);
+        self.swap_known();
+        self.previous.clear();
+    }
+
+    fn swap_known(&mut self) {
+        for (slot, old) in self.shared.iter_mut().zip(self.previous.iter_mut()) {
+            std::mem::swap(slot, old);
+        }
+    }
 }
 
 pub struct Codec {
@@ -358,6 +407,11 @@ impl Codec {
             slot.cached = None;
         }
         for slot in self.dict.shared.iter_mut() {
+            slot.cached = None;
+        }
+        // Slots from the table replaced by `dict_load_frame` are swapped back in
+        // by `DictState::overlay`; shape ids from before the clear are not valid.
+        for slot in self.dict.previous.iter_mut() {
             slot.cached = None;
         }
         for slot in self.dict_enc.slots.iter_mut().flatten() {

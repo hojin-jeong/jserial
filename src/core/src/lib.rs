@@ -152,9 +152,7 @@ impl InnerCodec {
         }
         let mut slots: Vec<SlotKeys> = Vec::new();
         reserve(&mut slots, n)?;
-        let mut by_enc = std::collections::HashMap::new();
-        reserve(&mut by_enc, n)?;
-        for idx in 0..n {
+        for _ in 0..n {
             let wa = *w.get(wi).ok_or(E_DICT)?;
             if wa & T_MASK != ARR {
                 return Err(E_DICT);
@@ -181,7 +179,6 @@ impl InnerCodec {
                 keys.push(copy(key)?);
                 si = end;
             }
-            by_enc.insert(copy(enc.as_slice())?, idx);
             slots.push(SlotKeys {
                 keys,
                 enc,
@@ -191,9 +188,13 @@ impl InnerCodec {
         if wi != w.len() || si != s.len() || !self.f.is_empty() || !self.b.is_empty() {
             return Err(E_DICT);
         }
-        self.dict.shared = slots;
+        let mut by_enc = std::collections::HashMap::new();
+        reserve(&mut by_enc, n)?;
+        for (idx, slot) in slots.iter().enumerate() {
+            by_enc.insert(copy(slot.enc.as_slice())?, idx);
+        }
+        self.dict.previous = std::mem::replace(&mut self.dict.shared, slots);
         self.dict.by_enc = by_enc;
-        self.dict.loaded = true;
         self.dict_changed = false;
         self.clear_tape();
         Ok(())
