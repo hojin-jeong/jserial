@@ -3,12 +3,19 @@
 [![GitHub](https://img.shields.io/github/license/hojin-jeong/jserial)](https://github.com/hojin-jeong/jserial/blob/master/license.md)
 [![npm](https://img.shields.io/npm/v/jserial)](https://badge.fury.io/js/jserial)
 
-> Compressed and Fast JSON Serializer
+> Compressed JSON Serializer
+
+Serialize a value to a compressed frame and read it back in Node.js, Bun, a browser, Go, or Rust. The JavaScript API still includes dictionaries, streams, and raw LZ4 via `jserial/lz4`, and reads and writes data compatible with jserial 0.2.8. For Go and Rust, exchange plain frames using the [common types](#types-across-languages). Compressed bytes can differ between environments and versions; compare the decoded values, not the bytes.
+
+- [JavaScript quick start](#quick-start)
+- [Go](#go)
+- [Rust](#rust)
+- [Types across languages](#types-across-languages)
 
 ### Using Libraries
 
-> [msgpackr](https://github.com/kriszyp/msgpackr) - MessagePack serialization  
-> [lz4_flex](https://github.com/PSeitz/lz4_flex) (Rust -> WASM, SIMD with generic fallback) - LZ4 compression  
+> [lz4_flex](https://github.com/PSeitz/lz4_flex) - LZ4 compression in the Rust core  
+> [msgpackr](https://github.com/kriszyp/msgpackr) - loaded on demand for [msgpackr-specific APIs](#when-msgpackr-loads)  
 > [zstd](https://github.com/gyscos/zstd-rs) (Rust -> WASM, optional `jserial/zstd` subpath) - Zstd compression  
 > *WASM memory layout inspired by [@evan/wasm](https://github.com/evanwashere/wasm)*
 
@@ -16,24 +23,27 @@
 
 ## Installation
 
+Use Node.js 20 or later, or Bun. The WASM core requires fixed-width WebAssembly SIMD (`simd128`). There is no fallback. If the core cannot load, jserial reports `jserial requires WebAssembly SIMD (simd128)`.
+
+To use the npm release in an application:
+
 ```shell
 npm install jserial --save
 # or
 yarn add jserial
 ```
 
+To use this checkout instead of the registry release, run `npm install /path/to/jserial --install-links` from your application directory. This installs the checkout as a package rather than linking to it.
+
 ## Browser Support
 
-This library is compatible with modern browsers and module bundlers (Webpack, Rspack, Vite, etc.).
-It handles platform-specific dependencies internally and automatically falls back to `Uint8Array` when `Buffer` is unavailable, so no Node.js `Buffer` polyfill is required.
-
-Simply import and use it in your project:
+The minimum browser versions for fixed-width WASM SIMD are Chrome 91, Edge 91, Firefox 89, and Safari 16.4 (including iOS Safari 16.4), according to [MDN browser compatibility data for fixed-width SIMD](https://github.com/mdn/browser-compat-data/blob/main/webassembly/fixed-width-SIMD.json). Use a bundler that honors the package's `browser` field. No Node.js `Buffer` polyfill is required for the default API; jserial uses `Uint8Array` when `Buffer` is unavailable.
 
 ```javascript
 import JsonSerializer from 'jserial';
 
 const serializer = new JsonSerializer();
-// ...
+console.log(serializer.deserialize(serializer.serialize({ hello: 'world' })));
 ```
 
 ## Basic Usage
@@ -46,15 +56,15 @@ const json = {
   hello: "world",
 };
 const serialized = serializer.serialize(json);
+if (serialized instanceof Error) throw serialized;
 const deserialized = serializer.deserialize(serialized);
-if (deserialized instanceof Error) {
-  // Deserialize Error
-}
+if (deserialized instanceof Error) throw deserialized;
+console.log(deserialized); // { hello: 'world' }
 ```
 
 ## Zero-Copy API
 
-Use the view variants to avoid extra buffer copies:
+`serialize()` returns an independent `Buffer` (or `Uint8Array` when `Buffer` is unavailable). To avoid copying the output, use `serializeView()`:
 
 ```javascript
 const JsonSerializer = require("jserial")
@@ -70,17 +80,20 @@ const result = serializer.deserializeView(view)
 console.log(result) // { hello: "world", numbers: [1, 2, 3] }
 ```
 
-> **Lifetime**: `serializeView()` shares WASM memory and is overwritten on the next `serialize*()` or `deserialize*()` call.
+> **Lifetime**: Treat a `serializeView()` result as valid only until the next `serialize*()` or `deserialize*()` call on the same serializer. Copy it first if you need to keep it.
 >
-> **Binary fields (`copyBuffers`)**: By default `JsonSerializer` leaves msgpackr's `copyBuffers` unset (`false`), so decoded binary fields (`Buffer`/`Uint8Array`) inside `deserialize()`/`deserializeView()` results alias WASM memory until the next call. Pass `new JsonSerializer({ options: { copyBuffers: true } })` if you retain decoded binary fields across calls. `FrameStream` and `BlockFrameStream` default to `copyBuffers: true`.
+> **Binary fields (`copyBuffers`)**: `deserializeView()` has the same behavior as `deserialize()`. By default, decoded binary fields (`Buffer`/`Uint8Array`) can share WASM memory. Pass `new JsonSerializer({ options: { copyBuffers: true } })` to retain decoded binary fields across calls. Both stream APIs copy decoded binary fields by default.
 
 ## Msgpack Custom Extension
+
+Use `write` and `read` to round-trip a custom class:
+
 ```javascript
 const JSONSerializer = require("jserial");
 class CustomClass {}
 JSONSerializer.addExtension({
     Class: CustomClass,
-    type: 1, // 1 ~ 100
+    type: 1,
     write(instance) {
         return instance.customData;
     },
@@ -90,21 +103,42 @@ JSONSerializer.addExtension({
         return customClass;
     }
 });
+
+const serializer = new JSONSerializer();
+const value = new CustomClass();
+value.customData = { hello: 'world' };
+const result = serializer.deserialize(serializer.serialize(value));
+console.log(result instanceof CustomClass, result.customData); // true { hello: 'world' }
 ```
 
-## Using Msgpackr Dictionary
+Register the same extension on both sides. `write` returns a value for jserial to serialize, and `read` receives that value. Use `pack` and `unpack` instead to work with a custom byte payload. On the default path, `unpack` receives only the payload bytes (`Buffer` or `Uint8Array`); calling its second argument `readAt` throws an error.
+
+### When msgpackr loads
+
+The default serializer, dictionaries, and streams don't load `msgpackr`. It loads when you:
+
+- Access `defaultPacker`, `dictionaryPacker`, or `JsonSerializer.isNativeAccelerationEnabled`. Accessing `defaultPacker` switches that serializer to msgpackr. Accessing `dictionaryPacker` switches its dictionary methods to the same packer so they share its structures.
+- Set a constructor `options` key other than `copyBuffers`, `mapsAsObjects`, `variableMapSize`, `moreTypes`, or `bundleStrings`, or change one of the last four from its default. Those defaults are `mapsAsObjects: true`, `variableMapSize: false`, `moreTypes: true`, and `bundleStrings: false`. For `BlockFrameStream`, any `packrOptions` key other than `copyBuffers` selects msgpackr.
+- Encode with a `pack` extension or call `this.pack(...)` inside a `write` callback. Registering an extension does not by itself load msgpackr.
+
+`serializeTo(packer, value)` and `deserializeTo(packer, bytes)` use your supplied msgpackr packer. Pass `undefined` to use the serializer's regular path instead.
+
+## Using a Dictionary
+
+Use the same namespace and shared structures to encode and decode dictionary frames. The namespace identifies a local cache, not a copy of the dictionary carried in every frame. Node.js stores the structures in a local file; browsers keep them in memory. Use `serialize()` for self-contained frames that don't need a shared dictionary. The constructor also accepts an object with a `namespace` field.
 
 ```javascript
 const JSONSerializer = require("jserial");
 const serializer = new JSONSerializer("namespace");
-// or
-const serializer = new JSONSerializer({ namespace: "namespace" });
 
 const json = {
   hello: "world",
 };
 const serialized = serializer.serializeWithDictionary(json);
+if (serialized instanceof Error) throw serialized;
 const deserialized = serializer.deserializeWithDictionary(serialized);
+if (deserialized instanceof Error) throw deserialized;
+console.log(deserialized); // { hello: 'world' }
 ```
 
 ## Stream Framing
@@ -113,36 +147,38 @@ For TCP sockets, WebSockets, or other stream-based communication, use `FrameStre
 
 ### Node.js (Native Streams)
 
+This example loops frames back through a `PassThrough`. For a network connection, pass your socket instead.
+
 ```javascript
-const JsonSerializer = require("jserial");
-const net = require("net");
+import JsonSerializer from "jserial";
+import { PassThrough } from "node:stream";
 
 const serializer = new JsonSerializer();
-const socket = net.connect({ port: 8080 });
+const stream = new PassThrough();
+const frame = JsonSerializer.createFrameStream(serializer, stream);
 
-const frame = JsonSerializer.createFrameStream(serializer, socket);
-
-const message = await frame.read();
 await frame.write({ hello: "world" });
-await frame.writeV([
-  { id: 1, data: "first" },
-  { id: 2, data: "second" },
-  { id: 3, data: "third" },
-]);
+console.log(await frame.read()); // { hello: 'world' }
+await frame.writeV([{ id: 1 }, { id: 2 }]);
+console.log(await frame.readV(2)); // [{ id: 1 }, { id: 2 }]
+stream.destroy();
 ```
 
-### Browser (WhatWG Streams)
+### Browser (WHATWG Streams)
+
+Pass the readable and writable ends of your transport. This example loops frames back through a `TransformStream`:
 
 ```javascript
 import JsonSerializer from "jserial";
 
 const serializer = new JsonSerializer();
+const { readable, writable } = new TransformStream();
 const frame = JsonSerializer.createFrameStream(serializer, readable, writable);
 
-const message = await frame.read();
 await frame.write({ hello: "world" });
-await frame.writeV([obj1, obj2, obj3]);
-
+console.log(await frame.read()); // { hello: 'world' }
+await frame.writeV([{ id: 1 }, { id: 2 }]);
+console.log(await frame.read(), await frame.read()); // { id: 1 } { id: 2 }
 frame.close();
 ```
 
@@ -157,68 +193,33 @@ frame.close();
 | `frame.write(data)` | Write single message (Promise) |
 | `frame.writeV(dataArray)` | Write multiple messages in batch (Promise) |
 | `frame.unwrap()` | Get underlying stream (**Node.js only**) |
-| `frame.close()` | Release stream resources (**Browser only**) |
-| `serializeView(data)` | Return Uint8Array view into WASM memory without copying |
-| `deserializeView(buffer)` | Deserialize from Uint8Array directly (same fast path as `deserialize`) |
-| `serializer.destroy()` | Free WASM buffers owned by the `JsonSerializer` instance |
-| `JsonSerializer.isNativeAccelerationEnabled` | Whether `msgpackr-extract` native acceleration is active |
-
-## Benchmark
-
-```bash
-Node Version: v24.20.0
-Benchmark JSON Size: 438,376 bytes (2,450 structured records)
-```
-
-### Node.js (`msgpackr-extract` enabled, `isNativeAccelerationEnabled: true`)
-
-| Library              |      Size |   Ratio |  Serialize | Deserialize |
-| :------------------- | --------: | ------: | ---------: | ----------: |
-| JSON.stringify       | 438,376 B | 100.00% |    1.15 ms |     2.09 ms |
-| Msgpackr             | 201,677 B |  46.01% |    1.11 ms |     0.54 ms |
-| JSON + Gzip          |  24,424 B |   5.57% |    3.30 ms |     2.43 ms |
-| JSON + Brotli        |  11,542 B |   2.63% |  689.50 ms |     2.47 ms |
-| JSON + Zstd (Native) |  24,938 B |   5.69% |    1.65 ms |     2.29 ms |
-| JSON + Inflate       |  24,412 B |   5.57% |    3.25 ms |     2.45 ms |
-| **jserial**          |  49,712 B |  11.34% |    1.28 ms | **0.60 ms** |
-| **jserial (view)**   |  49,712 B |  11.34% |    1.20 ms | **0.60 ms** |
-
-### Pure-JS Mode (`isNativeAccelerationEnabled: false`, Browser / no native addon)
-
-| Library            |      Size |   Ratio | Serialize | Deserialize |
-| :----------------- | --------: | ------: | --------: | ----------: |
-| Msgpackr           | 201,677 B |  46.01% |   1.14 ms |     0.95 ms |
-| **jserial**        |  49,712 B |  11.34% |   1.22 ms | **0.96 ms** |
-| **jserial (view)** |  49,712 B |  11.34% |   1.22 ms | **0.96 ms** |
-
-### Summary
-* **Compression**: `jserial` compresses to 11.34% of raw JSON (4x smaller than Msgpackr) without Brotli/Gzip encode cost.
-* **Deserialization**: 3.5x faster than `JSON.parse` with `msgpackr-extract` (0.60 ms vs 2.09 ms) and ~2.0x faster in pure-JS mode (0.96 ms vs 1.95 ms).
-* **Serialization**: `jserial (view)` matches `JSON.stringify` (1.20 ms vs 1.15 ms) while outperforming `JSON + Zstd` (1.65 ms) and `JSON + Gzip` (3.30 ms).
+| `frame.close()` | Release the reader and writer locks (**Browser only**) |
+| `serializeView(data)` | Return a `Uint8Array` view into WASM memory without copying the output |
+| `deserializeView(buffer)` | Decode a `Uint8Array`, with the same behavior as `deserialize()` |
+| `serializer.destroy()` | Release the serializer's WASM resources |
+| `JsonSerializer.isNativeAccelerationEnabled` | Whether `msgpackr-extract` native acceleration is active for msgpackr, not for the WASM core |
 
 ## BlockFrameStream
 
-`BlockFrameStream` batches multiple messages into a single LZ4-compressed block using msgpackr sequential structures, reducing wire size at the cost of a buffering interval.
+On Node.js streams, `BlockFrameStream` batches messages into LZ4-compressed blocks and shares MessagePack structures across blocks. `write()` serializes the value when called; awaiting it does not guarantee that the block has been sent. Use `flush()` to send any buffered messages now. On a decode error, the underlying stream emits `'error'`, and pending reads are filled with `null` for messages still missing. Later valid blocks remain readable.
 
-**Wire format**: `[4B decompressed_len][4B compressed_len][LZ4(sequential msgpack...)]`
+**Wire format**: `[4B decompressed_len (LE)][4B compressed_len (LE)][LZ4(sequential msgpack...)]`
 
 ```javascript
-const JsonSerializer = require("jserial");
-const net = require("net");
+import JsonSerializer from "jserial";
+import { PassThrough } from "node:stream";
 
-const socket = net.connect({ port: 8080 });
-
-const frame = JsonSerializer.createBlockFrameStream(socket, {
-  blockSize: 64 * 1024,  // flush threshold in bytes (default: 64KB)
+const stream = new PassThrough();
+const frame = JsonSerializer.createBlockFrameStream(stream, {
+  blockSize: 64 * 1024,  // flush threshold in bytes (default: 64 KiB)
   flushInterval: 10,     // idle flush timeout in ms (0 disables)
-  packrOptions: {},      // forwarded to msgpackr Packr/Unpackr
 });
 
 await frame.write({ id: 1, action: "update" });
 await frame.writeV([{ id: 2 }, { id: 3 }]);
 await frame.flush();
 
-const messages = await frame.readV(100);
+console.log(await frame.readV(3)); // [{ id: 1, action: 'update' }, { id: 2 }, { id: 3 }]
 frame.destroy();
 ```
 
@@ -228,20 +229,9 @@ frame.destroy();
 | :--- | :--- | :--- | :--- |
 | `blockSize` | `number` | `65536` | Flush threshold in bytes. Smaller = lower latency, less compression. |
 | `flushInterval` | `number` | `10` | Auto-flush idle timeout (ms). `0` disables timer flushing. |
-| `packrOptions` | `object` | `{}` | Options forwarded to msgpackr `Packr`/`Unpackr` (`Unpackr` defaults to `copyBuffers: true`; pass `{ copyBuffers: false }` to override). |
+| `packrOptions` | `object` | `{}` | `copyBuffers` defaults to `true`. The core handles `copyBuffers`; any other key selects the msgpackr-backed stream and forwards the options to `Packr`/`Unpackr`. |
 
-### BlockFrameStream vs FrameStream (1000 msgs)
-
-Measured on Node v24.20.0 (`native=true`; pure-JS mode shows `FrameStream` write `3.31 ms` / readV `1.56 ms` vs `BlockFrameStream` write `1.17 ms` / readV `0.53 ms`):
-
-| Metric | FrameStream | BlockFrameStream |
-| :--- | :--- | :--- |
-| Write (1000 msgs) | 3.38 ms | **1.18 ms** (2.86x faster) |
-| `readV(1000)` | 1.48 ms | **0.50 ms** (2.96x faster) |
-| `read()` × 1000 | 1.57 ms | **0.59 ms** (2.66x faster) |
-| Wire size per message | 121.3 B | **19.4 B** (84.0% smaller) |
-
-> **Tip**: Use `readV(count)` with `BlockFrameStream` when reading batches to avoid creating `count` individual `Promise`s. Individual `read()` still waits for the entire block to arrive and decompress before returning the first message.
+> **Tip**: Use `readV(count)` with `BlockFrameStream` when reading batches to avoid creating `count` individual `Promise`s. Individual `read()` still waits for the entire block to arrive and decompress before returning the first message. With `packrOptions: { copyBuffers: false }`, copy binary fields before the next block is decoded if you need to retain them.
 
 ### BlockFrameStream API
 
@@ -256,18 +246,148 @@ Measured on Node v24.20.0 (`native=true`; pure-JS mode shows `FrameStream` write
 | `frame.destroy()` | Release WASM buffers and stream resources |
 | `frame.unwrap()` | Return underlying Node.js stream |
 
-## Optional Zstd API
+## Go
 
-Assemble pre-serialized MessagePack `Uint8Array` parts into a single standard JSerial frame and compress it once with Zstd:
+Use Go 1.24 or later and a local checkout of this repository. In your application directory, run `go mod init example.com/app` if you don't have a `go.mod` yet. Then add the dependency and point it to the checkout's `go/` directory:
 
-```javascript
-const { encodePackedParts } = require("jserial/zstd");
+```sh
+go mod edit -require=github.com/hojin-jeong/jserial/go@v0.0.0
+go mod edit -replace=github.com/hojin-jeong/jserial/go=/path/to/jserial/go
+```
 
-// Returns an independent Uint8Array, or undefined if out of supported size range / ratio
-const zstdFrame = encodePackedParts(msgpackParts);
-if (!zstdFrame) {
-  // Fall back to regular serialization
+Save this as `main.go` and run `go mod tidy`, then `go run .` from your application directory. The Go module embeds the WASM file and runs it with [wazero](https://github.com/tetratelabs/wazero). You do not need Node.js or a Rust build to use it.
+
+```go
+package main
+
+import (
+    "fmt"
+    "log"
+
+    "github.com/hojin-jeong/jserial/go"
+)
+
+func main() {
+    codec, err := jserial.New()
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer codec.Close()
+
+    frame, err := codec.Encode(map[string]any{"hello": "world"})
+    if err != nil {
+        log.Fatal(err)
+    }
+    value, err := codec.Decode(frame)
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(value) // map[hello:world]
+
+    frame, err = codec.EncodeJSON([]byte(`{"hello":"world"}`))
+    if err != nil {
+        log.Fatal(err)
+    }
+    text, err := codec.DecodeJSON(frame)
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(string(text)) // {"hello":"world"}
 }
 ```
 
-> **Decoding**: The format of `serialize()` and `deserialize()` is unchanged. Decompress the outer Zstd frame first, then pass the result to `deserialize()`.
+Use `codec.Marshal(value)` and `codec.Unmarshal(frame, &value)` to work with structs through `encoding/json`.
+
+`EncodeJSON` rejects JSON nested more than 512 levels, the same limit as Rust's `encode_from`.
+
+## Rust
+
+Use Rust 1.97.1, the repository's pinned toolchain. If you're starting a new application, run `cargo +1.97.1 new my-app` and enter its directory. Add the crate from a local checkout to your `Cargo.toml`. The example also uses `serde_json` for the JSON round trip. This uses the native core and does not require WASM.
+
+```toml
+[dependencies]
+jserial = { path = "/path/to/jserial/src/core" }
+serde_json = "1"
+```
+
+Save this as `src/main.rs` and run `cargo +1.97.1 run`:
+
+```rust
+use jserial::{Codec, Value};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut codec = Codec::new();
+    let value = Value::String("hello".into());
+    let frame = codec.encode(&value)?;
+    assert_eq!(codec.decode(&frame)?, value);
+
+    let json: serde_json::Value = serde_json::from_str(r#"{"hello":"world"}"#)?;
+    let frame = codec.encode_from(&json)?;
+    let decoded: serde_json::Value = codec.decode_to(&frame)?;
+    println!("{}", serde_json::to_string(&decoded)?); // {"hello":"world"}
+    Ok(())
+}
+```
+
+`encode_from` and `decode_to` work with Serde types through JSON. Use `Codec::encode` and `Codec::decode` when you need to preserve types such as Date or Set. `Codec::encode` and `Codec::decode` reject values nested more than 1,024 levels deep. A frame that JavaScript can read may be too deeply nested for Rust. The JSON path has lower limits: `encode_from` rejects JSON nested more than 512 levels, and `decode_to` fails on frames nested 128 or more levels because serde_json limits recursion to 128. A frame with duplicate keys, such as a JavaScript `Map` with keys `1` and `'1'`, decodes to both entries with `Codec::decode`, and encoding that value again fails with a duplicate-key error; `decode_to`, Go `Decode`, and JavaScript keep only the last entry.
+
+## Types Across Languages
+
+Exchange plain frames using JavaScript `serialize()` and `deserialize()`, Go `Encode` and `Decode`, or Rust `Codec::encode` and `Codec::decode`. Use plain objects with string keys rather than `Map` for interoperability. Here is what the Go and Rust value APIs return when they decode a frame:
+
+| JavaScript | Go | Rust (`Value`) |
+| :--- | :--- | :--- |
+| `null` | `nil` | `Null` |
+| `boolean` | `bool` | `Bool(bool)` |
+| `number` | `float64` | `Number(f64)` |
+| `string` | `string` | `String(String)` |
+| Array | `[]any` | `Array(Vec<Value>)` |
+| Object | `map[string]any` | `Object(Vec<(String, Value)>)` |
+| `Date` | `time.Time` (UTC, millisecond precision) | `Date(f64)` (Unix milliseconds) |
+| `BigInt` | `*big.Int` | `BigInt(jserial::BigInt)` |
+| `Set` | `jserial.Set` | `Set(Vec<Value>)` |
+| `Buffer` / `Uint8Array` | `[]byte` | `Bytes(Vec<u8>)` |
+| `undefined` | `jserial.Undefined{}` | `Undefined` |
+
+- **Integers:** Go `Encode` sends integer types as numbers within the inclusive range `[-2^53, 2^53]` and as BigInt outside it. Go `EncodeJSON` and Rust `encode_from` apply the same rule to integer literals in their JSON input. To send BigInt explicitly, use JavaScript `bigint` (for example, `9007199254740993n`), Go `*big.Int`, or Rust `Value::BigInt`. A JavaScript `number`, Go `float64`, or Rust `Value::Number` cannot recover precision already lost in floating-point conversion.
+- **JSON text:** On decode, valid dates become ISO strings, BigInt becomes an integer literal, Set becomes an array, and binary becomes a base64 string. Invalid dates and non-finite numbers become `null`. `undefined` is omitted from objects and becomes `null` in arrays or at the root. Re-encoding the text does not restore these types; for example, an ISO string is encoded as a string, not a Date. Use the value APIs if your JSON parser would round a large integer.
+- **JS-only types:** When decoding a frame, Go and Rust report an error naming the type for `RegExp`, `Error`, typed arrays other than `Uint8Array`, `ArrayBuffer`, `DataView`, and custom class extensions. Go `Decode` also rejects invalid dates; use valid dates for interoperability.
+- **Object keys:** Go `Encode` returns an error if replacing invalid UTF-8 makes two map keys equal. `__proto__` is outside the cross-language guarantee. Go and Rust keep it in both the value and JSON APIs. JavaScript decodes it as `__proto_`, as 0.2.8 does. If both keys are in one object, JavaScript keeps the entry written last, without an error.
+
+## Benchmark
+
+From the repository, run the following with Node.js 26 and the project's dependencies installed, including `msgpackr-extract` for the native-on run. It prints the Node version and JSON input size, serialization tables for 2,450 English-language records, and a 1,000-message `BlockFrameStream` vs `FrameStream` comparison. Both sets of tables run with `msgpackr-extract` enabled and disabled; this setting affects msgpackr, not jserial's WASM core.
+
+```sh
+node bench/readme.mjs
+```
+
+To compare with an installed copy of 0.2.8, point the same script at that copy's `lib/jserial.js`. The check alternates versions in both native modes, covering English and Korean records, a small object, raw LZ4, `FrameStream`, and `BlockFrameStream`. Run with `--help` to list the case IDs.
+
+```sh
+node bench/readme.mjs --check --baseline /path/to/jserial-0.2.8/lib/jserial.js
+```
+
+BENCHMARK_TABLES
+
+## Optional Zstd API
+
+Wrap one pre-serialized MessagePack value in a jserial frame and compress it with Zstd. If the value is split into several `Uint8Array` parts, pass them in order; don't pass separately serialized values or output from `serialize()` as the parts. `encodePackedParts()` returns an independent `Uint8Array`, or `undefined` if the input is outside the supported size range or doesn't compress enough.
+
+In this Node.js 26 example, decompress the outer Zstd frame before calling `deserialize()`:
+
+```javascript
+const JsonSerializer = require("jserial");
+const { encodePackedParts } = require("jserial/zstd");
+const { zstdDecompressSync } = require("node:zlib");
+
+const serializer = new JsonSerializer();
+const value = { data: Buffer.alloc(256 * 1024, 65) };
+const packed = serializer.defaultPacker.pack(value);
+const zstdFrame = encodePackedParts([packed]);
+const frame = zstdFrame ? zstdDecompressSync(zstdFrame) : serializer.serialize(value);
+if (frame instanceof Error) throw frame;
+const decoded = serializer.deserialize(frame);
+if (decoded instanceof Error) throw decoded;
+console.log(decoded.data.length); // 262144
+```
