@@ -76,18 +76,25 @@ impl InnerCodec {
     /// tape has host-filled binary holes, `aux` lists them and the frame is
     /// left uncompressed until `finish_encode_frame`.
     pub fn encode_frame(&mut self, mode: EncodeMode) -> R<bool> {
-        let changed = encode_tape(self, mode)?;
-        if !self.aux.is_empty() {
-            self.out_len = 0;
-            return Ok(changed);
-        }
-        match self.compress_mp_frame() {
-            Ok(()) => Ok(changed),
-            Err(e) => {
+        let shared_before = self.dict.shared.len();
+        let res = (|| {
+            let changed = encode_tape(self, mode)?;
+            if !self.aux.is_empty() {
                 self.out_len = 0;
-                Err(e)
+                return Ok(changed);
             }
+            match self.compress_mp_frame() {
+                Ok(()) => Ok(changed),
+                Err(e) => {
+                    self.out_len = 0;
+                    Err(e)
+                }
+            }
+        })();
+        if res.is_err() && mode == EncodeMode::Dict {
+            self.dict.truncate_shared(shared_before);
         }
+        res
     }
 
     /// Compress a frame left pending by `encode_frame` after the host filled

@@ -5913,6 +5913,141 @@ function testDictionarySameInstance (Old, Candidate) {
   }
 }
 
+function testDictionaryFullStructures (Old, Candidate) {
+  const mk = (i) => {
+    const o = {}
+    o['k' + i] = i
+    o.b = 'x'
+    return o
+  }
+  const created = []
+  const namespaces = []
+  const make = (Lib, namespace) => {
+    const instance = new Lib({ namespace, options: { copyBuffers: true } })
+    created.push(instance)
+    return instance
+  }
+  const readFresh = (Lib, namespace, frame, expected, context) => {
+    if (frame instanceof Error) {
+      fail(context, `serialize returned ${frame.name}: ${frame.message}`)
+      return
+    }
+    try {
+      const reader = make(Lib, namespace)
+      const got = reader.deserializeWithDictionary(frame)
+      checks++
+      if (got instanceof Error) {
+        fail(context, `deserialize returned ${got.name}: ${got.message}`)
+        return
+      }
+      const issue = compareValues(got, expected)
+      if (issue) fail(context, issue)
+    } catch (err) {
+      fail(context, `${err && err.name}: ${err && err.message}`)
+    }
+  }
+  const serializeExpected = (writer, value, context) => {
+    try {
+      const frame = writer.serializeWithDictionary(value)
+      if (frame instanceof Error) {
+        fail(context, `serialize returned ${frame.name}: ${frame.message}`)
+        return null
+      }
+      return Buffer.from(frame)
+    } catch (err) {
+      fail(context, `serialize threw ${err && err.name}: ${err && err.message}`)
+      return null
+    }
+  }
+  try {
+    // A full 32-structure dictionary, then a fresh writer and a writer whose
+    // host shape trie was cleared by shape-pressure: both must emit the shared
+    // id and consume the record's values.
+    const namespace = nextNamespace('dict-full')
+    namespaces.push(namespace)
+    const writerA = make(Candidate, namespace)
+    for (let i = 0; i < 32; i++) {
+      const frame = serializeExpected(writerA, mk(i), `feature=dictionaryFull seed=${i}`)
+      if (frame === null) return
+    }
+    const writerB = make(Candidate, namespace)
+    const freshFrame = serializeExpected(writerB, mk(5), 'feature=dictionaryFull fresh-writer')
+    if (freshFrame === null) return
+    readFresh(Candidate, namespace, freshFrame, mk(5), 'feature=dictionaryFull fresh-writer candidate-reader')
+    readFresh(Old, namespace, freshFrame, mk(5), 'feature=dictionaryFull fresh-writer old-reader')
+    for (let i = 0; i < 240; i++) {
+      const frame = serializeExpected(writerA, { ['clear_' + i]: i }, `feature=dictionaryFull clear-shapes seed=${i}`)
+      if (frame === null) return
+    }
+    const clearedFrame = serializeExpected(writerA, mk(5), 'feature=dictionaryFull cleared-writer')
+    if (clearedFrame === null) return
+    readFresh(Candidate, namespace, clearedFrame, mk(5), 'feature=dictionaryFull cleared-writer candidate-reader')
+    readFresh(Old, namespace, clearedFrame, mk(5), 'feature=dictionaryFull cleared-writer old-reader')
+
+    // Adding two structures and writing an already-known one in one failed
+    // value must not leave unsaved ids behind for the next successful write.
+    const mixedNamespace = nextNamespace('dict-full-mixed')
+    namespaces.push(mixedNamespace)
+    const seedWriter = make(Candidate, mixedNamespace)
+    for (let i = 0; i < 30; i++) {
+      const frame = serializeExpected(seedWriter, mk(i), `feature=dictionaryFull mixed-seed=${i}`)
+      if (frame === null) return
+    }
+    const mixedWriter = make(Candidate, mixedNamespace)
+    const mixedValue = [{ a: 1, b: 2 }, { c: 1 }, mk(5)]
+    const mixedFrame = serializeExpected(mixedWriter, mixedValue, 'feature=dictionaryFull mixed-value')
+    if (mixedFrame === null) return
+    readFresh(Candidate, mixedNamespace, mixedFrame, mixedValue, 'feature=dictionaryFull mixed-value candidate-reader')
+    readFresh(Old, mixedNamespace, mixedFrame, mixedValue, 'feature=dictionaryFull mixed-value old-reader')
+    const knownValue = { a: 7, b: 8 }
+    const knownFrame = serializeExpected(mixedWriter, knownValue, 'feature=dictionaryFull known-after-mixed')
+    if (knownFrame === null) return
+    readFresh(Candidate, mixedNamespace, knownFrame, knownValue, 'feature=dictionaryFull known-after-mixed candidate-reader')
+    readFresh(Old, mixedNamespace, knownFrame, knownValue, 'feature=dictionaryFull known-after-mixed old-reader')
+
+    // A value that adds new structures and then fails while filling host
+    // binary holes must not poison the next value for fresh readers.
+    const failedNamespace = nextNamespace('dict-full-failed')
+    namespaces.push(failedNamespace)
+    const failedSeed = make(Candidate, failedNamespace)
+    for (let i = 0; i < 30; i++) {
+      const frame = serializeExpected(failedSeed, mk(i), `feature=dictionaryFull failed-seed=${i}`)
+      if (frame === null) return
+    }
+    const failedWriter = make(Candidate, failedNamespace)
+    const ab = new ArrayBuffer(8000, { maxByteLength: 16000 })
+    const bytes = Buffer.from(ab)
+    bytes.fill(5)
+    let didFail = false
+    try {
+      const result = failedWriter.serializeWithDictionary({
+        fresh1: 1,
+        fresh2: 2,
+        bin: bytes,
+        get x () {
+          ab.resize(4100)
+          return 1
+        },
+      })
+      didFail = result instanceof Error
+    } catch (err) {
+      didFail = err instanceof Error
+    }
+    checks++
+    if (!didFail) fail('feature=dictionaryFull failed-value', 'expected serializeWithDictionary to fail')
+    const recovered = { fresh1: 7, fresh2: 8 }
+    const recoveredFrame = serializeExpected(failedWriter, recovered, 'feature=dictionaryFull recovered-value')
+    if (recoveredFrame === null) return
+    readFresh(Candidate, failedNamespace, recoveredFrame, recovered, 'feature=dictionaryFull recovered-value candidate-reader')
+    readFresh(Old, failedNamespace, recoveredFrame, recovered, 'feature=dictionaryFull recovered-value old-reader')
+  } finally {
+    for (const instance of created) {
+      try { if (typeof instance.destroy === 'function') instance.destroy() } catch {}
+    }
+    for (const namespace of namespaces) cleanupNamespace(namespace)
+  }
+}
+
 async function testCoreSlotNamespaces () {
   const keyA = 'a'.repeat(70000)
   const keyB = 'b'.repeat(70000)
@@ -7057,6 +7192,7 @@ async function main () {
   await testWideFirstSeenRecovery(Old, Candidate)
   testWideDictionaryReload(Old, Candidate)
   testDictionarySameInstance(Old, Candidate)
+  testDictionaryFullStructures(Old, Candidate)
   await testCoreSlotNamespaces()
   await testWideSequentialReload(Old, Candidate)
   await testWideSequentialSlots(Old, Candidate)

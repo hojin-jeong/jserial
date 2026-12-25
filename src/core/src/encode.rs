@@ -594,6 +594,7 @@ impl<'a> Enc<'a> {
                             {
                                 self.mp.truncate(start);
                                 self.mp.push(0x40 | idx as u8);
+                                pending = pending.checked_add(key_count).ok_or(E_TAPE)?;
                                 continue;
                             }
                             let slot = self.dict_enc.next & 31;

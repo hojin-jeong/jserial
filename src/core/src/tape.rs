@@ -369,6 +369,16 @@ impl DictState {
         self.previous.clear();
     }
 
+    /// Drop shared structures appended after `len` when an encode fails, so
+    /// ids added in memory are never emitted without being saved.
+    pub fn truncate_shared(&mut self, len: usize) {
+        if self.shared.len() <= len {
+            return;
+        }
+        self.shared.truncate(len);
+        self.by_enc.retain(|_, idx| *idx < len);
+    }
+
     fn swap_known(&mut self) {
         for (slot, old) in self.shared.iter_mut().zip(self.previous.iter_mut()) {
             std::mem::swap(slot, old);
