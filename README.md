@@ -82,9 +82,9 @@ const result = serializer.deserializeView(view)
 console.log(result) // { hello: "world", numbers: [1, 2, 3] }
 ```
 
-> **Lifetime**: Treat a `serializeView()` result as valid only until the next `serialize*()` or `deserialize*()` call on the same serializer. Copy it first if you need to keep it.
+> **Lifetime**: Treat a `serializeView()` result as valid only until the next `serialize*()` or `deserialize*()` call on the same serializer. Copy it first if you need to keep it. `copyBuffers` does not change the lifetime of this view.
 >
-> **Binary fields (`copyBuffers`)**: `deserializeView()` has the same behavior as `deserialize()`. By default, decoded binary fields (`Buffer`/`Uint8Array`) can share WASM memory. Pass `new JsonSerializer({ options: { copyBuffers: true } })` to retain decoded binary fields across calls. Both stream APIs copy decoded binary fields by default.
+> **Binary fields (`copyBuffers`)**: `deserializeView()` behaves like `deserialize()`. Treat decoded binary fields (`Buffer`/`Uint8Array`) as valid only until the next `serialize*()` or `deserialize*()` call on the same serializer, even with options that select msgpackr. This is the same limit as in 0.2.8. To keep the bytes, copy the fields before the next call or pass `new JsonSerializer({ options: { copyBuffers: true } })`. Both stream APIs copy decoded binary fields by default; see [Stream Framing](#stream-framing) and [BlockFrameStream](#blockframestream) for their rules.
 
 ## Msgpack Custom Extension
 
@@ -120,7 +120,7 @@ Register the same extension on both sides. `write` returns a value for jserial t
 The default serializer, dictionaries, and streams don't load `msgpackr`. It loads when you:
 
 - Access `defaultPacker`, `dictionaryPacker`, or `JsonSerializer.isNativeAccelerationEnabled`. Accessing `defaultPacker` switches that serializer to msgpackr. Accessing `dictionaryPacker` switches its dictionary methods to the same packer so they share its structures.
-- Set a constructor `options` key other than `copyBuffers`, `mapsAsObjects`, `variableMapSize`, `moreTypes`, or `bundleStrings`, or change one of the last four from its default. Those defaults are `mapsAsObjects: true`, `variableMapSize: false`, `moreTypes: true`, and `bundleStrings: false`. For `BlockFrameStream`, any `packrOptions` key other than `copyBuffers` selects msgpackr.
+- Set a `JsonSerializer` constructor `options` key other than `copyBuffers`, `mapsAsObjects`, `variableMapSize`, `moreTypes`, `bundleStrings`, or `useRecords`, or set one of the latter five to a non-default value. The defaults are `mapsAsObjects: true`, `variableMapSize: false`, `moreTypes: true`, `bundleStrings: false`, and `useRecords: true`. Setting `useRecords: true` explicitly gives the same bytes and values as leaving it unset; `useRecords: false` selects msgpackr. For `BlockFrameStream`, any `packrOptions` key other than `copyBuffers` still selects msgpackr.
 - Encode with a `pack` extension. Registering an extension, or encoding one with a `write` callback, does not load msgpackr.
 
 `serializeTo(packer, value)` and `deserializeTo(packer, bytes)` use your supplied msgpackr packer. Pass `undefined` to use the serializer's regular path instead.
@@ -145,9 +145,9 @@ console.log(deserialized); // { hello: 'world' }
 
 ## Stream Framing
 
-For TCP sockets, WebSockets, or other stream-based communication, use `FrameStream` to handle message framing automatically. `FrameStream` copies decoded binary fields by default. If `options.copyBuffers` is set on the `JsonSerializer` instance, the stream uses that setting instead.
+For TCP sockets, WebSockets, or other stream-based communication, use `FrameStream` to handle message framing automatically. `FrameStream` copies decoded binary fields by default, and always copies them when the serializer uses msgpackr, even if `options.copyBuffers` is `false`.
 
-With `copyBuffers: false`, decoding the next chunk can overwrite or detach the binary fields of earlier messages. Copy the fields you need right after `read()`. Don't rely on them in a `readV()` batch, which can span several chunks. 0.2.8 has the same limit.
+With `options.copyBuffers: false` on the default serializer path, `FrameStream` can return a view when a chunk contains exactly one complete frame and no partial frame is buffered. A later decode can overwrite or detach the view. Copy fields you need before more data is decoded. Don't rely on these views in a `readV()` batch, which can span several chunks. Leave copying enabled if you need binary fields to remain valid across chunks.
 
 ### Node.js (Native Streams)
 
@@ -379,7 +379,9 @@ From the repository, run the following with Node.js 26 and the project's depende
 node bench/readme.mjs
 ```
 
-To compare with an installed copy of 0.2.8, point the same script at that copy's `lib/jserial.js`. The copy's directory must also contain `lz4.js`. The check alternates versions in both native modes, covering English and Korean records, a small object, raw LZ4, `FrameStream`, and `BlockFrameStream`. A case fails if jserial takes more than 1/0.97 (about 1.031) times as long as 0.2.8, that is, if it is more than about 3% slower. The check covers only these cases. Run with `--help` to list the case IDs.
+To compare with an installed copy of 0.2.8, point the same script at that copy's `lib/jserial.js`. The copy's directory must also contain `lz4.js`. The check alternates versions in both native modes. Its 46 cases cover English and Korean records, a small object, raw LZ4, `FrameStream` and `BlockFrameStream`, reads and writes with `useRecords: true` and `useRecords: false`, reads that cycle through many key sets, dictionary writes with unique keys, float-array reads, and single TCP writes.
+
+Five cases allow up to 1.15 times the 0.2.8 time: `floats-deserialize`, `floats-deserialize-int-first`, `tcp-write-8k`, `tcp-write-64k`, and `tcp-write-1m`. The other cases allow up to 1/0.97 (about 1.031) times the 0.2.8 time. These limits apply only to the measured inputs and operations. Run with `--help` to list the case IDs. Use `--cases` with a comma-separated list to check a subset in both native modes.
 
 ```sh
 node bench/readme.mjs --check --baseline /path/to/jserial-0.2.8/lib/jserial.js
@@ -396,22 +398,22 @@ Ratio is the encoded size as a share of the `JSON.stringify` size.
 
 | Library              |      Size |   Ratio |  Serialize | Deserialize |
 | :------------------- | --------: | ------: | ---------: | ----------: |
-| JSON.stringify       |  441,753 B | 100.00% |    0.57 ms |     1.57 ms |
-| Msgpackr             |  179,234 B |  40.57% |    0.92 ms |     0.47 ms |
-| JSON + Gzip          |   40,986 B |   9.28% |    2.77 ms |     1.96 ms |
-| JSON + Brotli        |   15,154 B |   3.43% |  706.76 ms |     1.89 ms |
-| JSON + Zstd (Native) |   19,170 B |   4.34% |    0.94 ms |     1.72 ms |
-| JSON + Inflate       |   40,974 B |   9.28% |    2.82 ms |     1.78 ms |
-| **jserial**          |   64,422 B |  14.58% |    0.90 ms |     0.42 ms |
-| **jserial (view)**   |   64,422 B |  14.58% |    0.92 ms |     0.45 ms |
+| JSON.stringify       |  441,753 B | 100.00% |    0.59 ms |     1.51 ms |
+| Msgpackr             |  179,234 B |  40.57% |    0.89 ms |     0.45 ms |
+| JSON + Gzip          |   40,986 B |   9.28% |    2.68 ms |     1.86 ms |
+| JSON + Brotli        |   15,154 B |   3.43% |  706.94 ms |     1.94 ms |
+| JSON + Zstd (Native) |   19,170 B |   4.34% |    0.94 ms |     1.74 ms |
+| JSON + Inflate       |   40,974 B |   9.28% |    2.61 ms |     1.79 ms |
+| **jserial**          |   64,422 B |  14.58% |    0.89 ms |     0.41 ms |
+| **jserial (view)**   |   64,422 B |  14.58% |    0.87 ms |     0.44 ms |
 
 ### Node.js (`msgpackr-extract` disabled, `isNativeAccelerationEnabled: false`)
 
 | Library              |      Size |   Ratio |  Serialize | Deserialize |
 | :------------------- | --------: | ------: | ---------: | ----------: |
-| Msgpackr             |  179,234 B |  40.57% |    0.92 ms |     0.77 ms |
-| **jserial**          |   64,422 B |  14.58% |    0.92 ms |     0.42 ms |
-| **jserial (view)**   |   64,422 B |  14.58% |    0.91 ms |     0.44 ms |
+| Msgpackr             |  179,234 B |  40.57% |    0.89 ms |     0.79 ms |
+| **jserial**          |   64,422 B |  14.58% |    0.88 ms |     0.42 ms |
+| **jserial (view)**   |   64,422 B |  14.58% |    0.88 ms |     0.45 ms |
 
 ### BlockFrameStream vs FrameStream (1000 msgs)
 
@@ -419,40 +421,42 @@ Measured on Node v26.15.0 (`native=true`):
 
 | Metric | FrameStream | BlockFrameStream |
 | :--- | ---: | ---: |
-| Write (1000 msgs) | 1.15 ms | **0.38 ms** (3.01x faster) |
-| `readV(1000)` | 0.69 ms | **0.23 ms** (2.99x faster) |
-| `read()` × 1000 | 0.73 ms | **0.28 ms** (2.63x faster) |
+| Write (1000 msgs) | 1.08 ms | **0.37 ms** (2.94x faster) |
+| `readV(1000)` | 0.70 ms | **0.23 ms** (3.09x faster) |
+| `read()` × 1000 | 0.74 ms | **0.28 ms** (2.66x faster) |
 | Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
 
 Measured on Node v26.15.0 (`native=false`):
 
 | Metric | FrameStream | BlockFrameStream |
 | :--- | ---: | ---: |
-| Write (1000 msgs) | 1.17 ms | **0.38 ms** (3.06x faster) |
-| `readV(1000)` | 0.67 ms | **0.29 ms** (2.34x faster) |
-| `read()` × 1000 | 0.72 ms | **0.29 ms** (2.51x faster) |
+| Write (1000 msgs) | 1.08 ms | **0.37 ms** (2.95x faster) |
+| `readV(1000)` | 0.69 ms | **0.29 ms** (2.37x faster) |
+| `read()` × 1000 | 0.76 ms | **0.27 ms** (2.77x faster) |
 | Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
 
 ### Data that is slower than 0.2.8
 
-These cases took longer than in 0.2.8 in at least some of our measurements. We measured both versions on Node.js 26 on one machine shared with other projects. The ratios compare the new version's time with 0.2.8's time.
+These cases took longer than in 0.2.8 in at least some measurements on Node.js v26.15.0 on one machine shared with other projects. The ratios compare median times with 0.2.8.
 
-- Reading one small object written with a dictionary, such as `{ id: 7, name: "kim", ok: true, score: 1.5, tags: ["a", "b"] }`: about 2 to 2.5 times as long, or 0.2 to 0.3 microseconds more per call.
-- Writing an array of 300 records with a dictionary when each record has a key that no other record uses, such as `{ only0: 0, b: 1 }`: about 1.15 to 1.3 times as long.
-- Writing an array of 20 strings of about 4,000 characters each, made from repeated text: from about the same time to about 1.3 times as long. We measured plain serialization, dictionary serialization, and batched writes with `FrameStream` and `BlockFrameStream`. The results varied more across write methods and runs than for the other cases listed here.
-- Reading frames whose key names differ from one frame to the next, when more than 256 different key sets keep coming back in turn. Measured with 300 to 1,000 key sets, read by one long-lived serializer: with 2 records per frame, reading takes about 1.3 to 1.9 times as long, or 0.3 to 0.9 microseconds more per frame. With 20 records per frame, 1,000 key sets take about 1.15 to 1.4 times as long, while 300 and 400 key sets take about the same time or less.
-- Reading an array of 100,000 floats: about 1.15 to 1.2 times as long, or about 0.2 milliseconds more per read.
-- Awaiting single `FrameStream.write()` calls in Node.js, each with one binary that does not compress. The frame is now copied, because the stream can keep it after the call. Small objects, records, and 1 KB binaries took no longer than in 0.2.8, and `writeV()` with several messages does not make this extra copy.
+- **Single small values:** Reading one `null`, number, short string, empty array, or small binary took about 1.4 to 2.4 times as long, or 0.04 to 0.26 microseconds more in separate processes. Reading one small object written with a dictionary took about 2.2 to 2.4 times as long, or about 0.2 microseconds more per call.
+- **Many short arrays:** For arrays of `[x, y]` pairs or rows of eight floats, measured writes took 1.06 to 1.16 times as long and reads took 1.09 to 1.32 times as long.
+- **Long arrays with mixed values:** Reading an array with a string followed by 100,000 floats took 1.04 to 1.22 times as long. Alternating floats and integers took 1.08 times as long to read. Writing arrays of repeated strings or mixed types took 1.18 times as long in separate processes.
+- **Long strings:** Writing 20 strings of about 4,000 characters each, made from repeated text, took 1.09 to 1.11 times as long with plain serialization, 1.02 with dictionary serialization, and 1.04 to 1.05 with `FrameStream.writeV()`. `BlockFrameStream.writeV()` took 0.95 times as long for the same input.
 
-  | Binary | Loopback TCP | In-memory stream |
-  | :--- | :--- | :--- |
-  | 8 KB | 1.11 to 1.15 times | 1.12 times |
-  | 64 KB | 1.37 to 1.38 times, about 7 microseconds more | 2.1 times, about 6 microseconds more |
-  | 1 MB | 1.27 to 1.35 times, about 0.1 milliseconds more | 2.0 times, about 0.07 milliseconds more |
+Awaiting a single `FrameStream.write()` at a time with a binary that does not compress gave these results:
 
-- Using constructor `options` that [select msgpackr](#when-msgpackr-loads). Each call copies the data into and out of WASM memory once more. In one run with `{ useRecords: true }`, `serialize()` took 1.1 to 2.0 times as long, except for 50 small records (at most 1.03 times), and `deserialize()` took 1.2 to 3.0 times as long.
+| Binary | Loopback TCP | In-memory stream |
+| :--- | :--- | :--- |
+| 8 KB | 0.97 to 0.98 times | 1.35 to 1.37 times |
+| 64 KB | 1.05 to 1.10 times | 2.7 to 2.9 times |
+| 1 MB | About the same to about 1.1 times | About 2.1 times |
 
-Among the 55 kinds of data measured with default options, repeat measurements found that several cases not listed above also took longer, up to about 1.2 times as long as 0.2.8. Data that was not measured can be slower too. To measure your own data, load both versions in separate processes, alternate between them, and compare the median times.
+For 64 KB over loopback TCP, the extra time was about one microsecond, spent mostly waiting for the socket rather than serializing. `FrameStream.write()` can avoid copying the frame on a plain, connected Node.js TCP socket with nothing queued. It copies if four writes on the same serializer still need their frames, or when writing to other streams, including TLS sockets and streams on Bun. No change to your code is needed.
+
+We measured reads and writes for 56 kinds of data with default options. With each operation and version in a separate process, 23 of the 112 operations took at least 1.03 times as long as in 0.2.8. With all 56 kinds measured in turn in one process per version, 20 more operations reached that threshold, mostly record writes. Record writes took up to about 1.6 times as long for records of floats. Those record-writing cases took 0.70 to 0.99 times as long in separate processes. A process that serializes many different kinds of data can see these slowdowns. We did not investigate the cause.
+
+Other data can be slower too. To measure your own data, load the versions in separate processes, run your workload in each, alternate between versions, and compare the median times.
 
 ## Optional Zstd API
 
