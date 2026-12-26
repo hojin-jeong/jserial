@@ -2,9 +2,11 @@
 'use strict'
 
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { accessSync, constants as fsConstants, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import net from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
@@ -302,9 +304,9 @@ async function readWire(JsonSerializer, kind, chunks, count) {
     return got
 }
 
-function jserialPair(ctx, operation, value) {
-    const baseSerializer = new ctx.Base()
-    const candSerializer = new ctx.Cand()
+function jserialPair(ctx, operation, value, makeSerializer) {
+    const baseSerializer = makeSerializer ? makeSerializer(ctx.Base) : new ctx.Base()
+    const candSerializer = makeSerializer ? makeSerializer(ctx.Cand) : new ctx.Cand()
     const baseFrame = Buffer.from(baseSerializer.serialize(value))
     const candFrame = Buffer.from(candSerializer.serialize(value))
     assert.deepStrictEqual(baseSerializer.deserialize(baseFrame), value)
@@ -632,6 +634,174 @@ async function keptStreamPair(ctx, kind, action) {
     }
 }
 
+function recordsPair(ctx, operation, value) {
+    return jserialPair(ctx, operation, value, (Cls) => new Cls({
+        namespace: `bench-records-${process.pid}`,
+        options: { useRecords: true }
+    }))
+}
+
+function keysetsReadPair(ctx, keyCount, perFrame) {
+    const makeFrames = (Cls) => {
+        const writer = new Cls()
+        const frames = new Array(keyCount)
+        for (let i = 0; i < keyCount; i++) {
+            const records = new Array(perFrame)
+            for (let j = 0; j < perFrame; j++) {
+                records[j] = { ['a' + i]: j, ['b' + i]: j, name: 'n' + j, ok: true }
+            }
+            frames[i] = { frame: Buffer.from(writer.serialize(records)), records }
+        }
+        writer.destroy()
+        return frames
+    }
+    const baseFrames = makeFrames(ctx.Base)
+    const candFrames = makeFrames(ctx.Cand)
+    const baseReader = new ctx.Base()
+    const candReader = new ctx.Cand()
+    for (const { frame, records } of baseFrames) {
+        assert.deepStrictEqual(baseReader.deserialize(frame), records)
+    }
+    for (const { frame, records } of candFrames) {
+        assert.deepStrictEqual(candReader.deserialize(frame), records)
+        assert.deepStrictEqual(baseReader.deserialize(frame), records)
+    }
+    const makeOperation = (reader, frames) => {
+        let index = 0
+        return () => reader.deserialize(frames[index++ % frames.length].frame)
+    }
+    return {
+        base: makeTimer(makeOperation(baseReader, baseFrames)),
+        cand: makeTimer(makeOperation(candReader, candFrames)),
+        cleanup() {
+            baseReader.destroy()
+            candReader.destroy()
+        }
+    }
+}
+
+function dictionaryUniquePair(ctx) {
+    const value = new Array(300)
+    for (let i = 0; i < 300; i++) value[i] = { ['only' + i]: i, b: 1 }
+    const baseSerializer = new ctx.Base({ namespace: `bench-dict-base-${process.pid}` })
+    const candSerializer = new ctx.Cand({ namespace: `bench-dict-cand-${process.pid}` })
+    const baseFrame = Buffer.from(baseSerializer.serializeWithDictionary(value))
+    const candFrame = Buffer.from(candSerializer.serializeWithDictionary(value))
+    assert.deepStrictEqual(baseSerializer.deserializeWithDictionary(baseFrame), value)
+    assert.deepStrictEqual(candSerializer.deserializeWithDictionary(candFrame), value)
+    const crossReader = new ctx.Base({ namespace: `bench-dict-cand-${process.pid}` })
+    assert.deepStrictEqual(crossReader.deserializeWithDictionary(candFrame), value)
+    crossReader.destroy()
+    const makeOperation = (serializer) => () => serializer.serializeWithDictionary(value)
+    return {
+        base: makeTimer(makeOperation(baseSerializer)),
+        cand: makeTimer(makeOperation(candSerializer)),
+        cleanup() {
+            baseSerializer.destroy()
+            candSerializer.destroy()
+        }
+    }
+}
+
+function floatsPair(ctx, intFirst) {
+    const value = new Array(100000)
+    for (let i = 0; i < 100000; i++) value[i] = Math.sin(i) * 1000 + (intFirst ? 0 : 0.5)
+    return jserialPair(ctx, 'deserialize', value)
+}
+
+async function recordsFrameReadPair(ctx) {
+    const msgs = ctx.data.en.slice(0, 8)
+    const makeSide = async (Cls) => {
+        const writer = new Cls({ options: { useRecords: true } })
+        const captureStream = new MemoryStream(true)
+        const writeFrame = Cls.createFrameStream(writer, captureStream)
+        await writeFrame.writeV(msgs)
+        const chunk = Buffer.concat(captureStream.chunks)
+        writer.destroy()
+        const serializer = new Cls({ options: { useRecords: true } })
+        const stream = new MemoryStream(false)
+        const frame = Cls.createFrameStream(serializer, stream)
+        return { serializer, stream, frame, chunk }
+    }
+    const base = await makeSide(ctx.Base)
+    const cand = await makeSide(ctx.Cand)
+    for (const side of [base, cand]) {
+        const read = side.frame.readV(msgs.length)
+        side.stream.emit('data', side.chunk)
+        assert.deepStrictEqual(await read, msgs)
+    }
+    const makeTimerFor = (side) => makeTimer(() => ({
+        run: async () => {
+            const read = side.frame.readV(msgs.length)
+            side.stream.emit('data', side.chunk)
+            await read
+        }
+    }), true)
+    return {
+        base: makeTimerFor(base),
+        cand: makeTimerFor(cand),
+        cleanup() {
+            base.serializer.destroy()
+            cand.serializer.destroy()
+        }
+    }
+}
+
+async function tcpWritePair(ctx, size, writesPerRound) {
+    const value = { d: randomBytes(size) }
+    const makeSide = async (Cls, label) => {
+        const serializer = new Cls({ namespace: `bench-tcp-${label}-${size}-${process.pid}` })
+        const chunks = []
+        const server = net.createServer((sock) => {
+            sock.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+            sock.on('error', () => {})
+        })
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+        const socket = net.connect(server.address().port, '127.0.0.1')
+        await new Promise((resolve) => socket.once('connect', resolve))
+        socket.setNoDelay(true)
+        const frame = Cls.createFrameStream(serializer, socket)
+        return { Cls, serializer, server, socket, frame, chunks }
+    }
+    const sides = [await makeSide(ctx.Base, 'base'), await makeSide(ctx.Cand, 'cand')]
+    for (const side of sides) {
+        const expected = side.serializer.serialize(value).length
+        const before = side.chunks.reduce((sum, chunk) => sum + chunk.length, 0)
+        await side.frame.write(value)
+        const deadline = Date.now() + 5000
+        while (side.chunks.reduce((sum, chunk) => sum + chunk.length, 0) < before + expected) {
+            if (Date.now() > deadline) throw new Error('TCP validation timed out')
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        const bytes = Buffer.concat(side.chunks).subarray(before, before + expected)
+        side.chunks.length = 0
+        const readerStream = new MemoryStream(false)
+        const readerSerializer = new side.Cls()
+        const reader = side.Cls.createFrameStream(readerSerializer, readerStream)
+        const read = reader.readV(1)
+        readerStream.emit('data', bytes)
+        assert.deepStrictEqual(await read, [value])
+        readerSerializer.destroy()
+    }
+    const makeTimerFor = (side) => makeTimer(() => ({
+        run: async () => {
+            for (let i = 0; i < writesPerRound; i++) await side.frame.write(value)
+        },
+        done: () => { side.chunks.length = 0 }
+    }), true)
+    return {
+        base: makeTimerFor(sides[0]),
+        cand: makeTimerFor(sides[1]),
+        cleanup() {
+            for (const side of sides) {
+                side.socket.destroy()
+                side.server.close()
+                side.serializer.destroy()
+            }
+        }
+    }
+}
+
 function buildMsgpackBytes(Msgpackr, value) {
     const packer = new Msgpackr.Packr(PACKER_OPTIONS)
     return Buffer.from(packer.pack(value))
@@ -660,7 +830,23 @@ const CHECK_CASES = [
     { id: 'block-kept-writeV', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'writeV') },
     { id: 'block-kept-read', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'read') },
     { id: 'block-kept-readV', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'readV') },
-    { id: 'block-kept-read-per-block', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'readBlock') }
+    { id: 'block-kept-read-per-block', async: true, trials: KEPT_TRIALS, bench: KEPT_BENCH, setup: (ctx) => keptStreamPair(ctx, 'block', 'readBlock') },
+    { id: 'records-serialize-small', setup: (ctx) => recordsPair(ctx, 'serialize', ctx.data.small) },
+    { id: 'records-deserialize-small', setup: (ctx) => recordsPair(ctx, 'deserialize', ctx.data.small) },
+    { id: 'records-serialize-50', setup: (ctx) => recordsPair(ctx, 'serialize', ctx.data.en.slice(0, 50)) },
+    { id: 'records-deserialize-50', setup: (ctx) => recordsPair(ctx, 'deserialize', ctx.data.en.slice(0, 50)) },
+    { id: 'records-serialize-binary', setup: (ctx) => recordsPair(ctx, 'serialize', { d: randomBytes(65536) }) },
+    { id: 'records-deserialize-binary', setup: (ctx) => recordsPair(ctx, 'deserialize', { d: randomBytes(65536) }) },
+    { id: 'records-frame-read', async: true, setup: (ctx) => recordsFrameReadPair(ctx) },
+    { id: 'keysets-read-300x2', setup: (ctx) => keysetsReadPair(ctx, 300, 2) },
+    { id: 'keysets-read-1000x2', setup: (ctx) => keysetsReadPair(ctx, 1000, 2) },
+    { id: 'keysets-read-1000x20', setup: (ctx) => keysetsReadPair(ctx, 1000, 20) },
+    { id: 'dictionary-serialize-unique-keys', setup: (ctx) => dictionaryUniquePair(ctx) },
+    { id: 'floats-deserialize', limit: 1.15, setup: (ctx) => floatsPair(ctx, false) },
+    { id: 'floats-deserialize-int-first', limit: 1.15, setup: (ctx) => floatsPair(ctx, true) },
+    { id: 'tcp-write-8k', async: true, limit: 1.15, trials: 3, bench: { warmupRounds: 8, measureRounds: 21 }, setup: (ctx) => tcpWritePair(ctx, 8192, 200) },
+    { id: 'tcp-write-64k', async: true, limit: 1.15, trials: 3, bench: { warmupRounds: 8, measureRounds: 21 }, setup: (ctx) => tcpWritePair(ctx, 65536, 60) },
+    { id: 'tcp-write-1m', async: true, limit: 1.15, trials: 3, bench: { warmupRounds: 8, measureRounds: 21 }, setup: (ctx) => tcpWritePair(ctx, 1048576, 12) }
 ]
 
 const CASE_IDS = CHECK_CASES.map((entry) => entry.id)
@@ -945,11 +1131,12 @@ async function runCheckParent(opts) {
             const candMs = median(results.map((entry) => entry.candMs))
             const ratio = median(results.map((entry) => entry.ratio))
             const speed = 100 / ratio
-            const passed = ratio <= MAX_TIME_RATIO
+            const limit = caseDef.limit ?? MAX_TIME_RATIO
+            const passed = ratio <= limit
             if (!passed) failed = true
             const warmup = results.every((entry) => Number.isInteger(entry.warmup)) ? median(results.map((entry) => entry.warmup)) : null
             const warmupText = warmup === null ? '' : `, warmup ${warmup} samples/side`
-            console.log(`[native=${mode}] ${caseId}: baseline ${baseMs.toFixed(4)} ms, candidate ${candMs.toFixed(4)} ms, ratio ${ratio.toFixed(3)}, speed ${speed.toFixed(1)}% of baseline, limit ${MAX_TIME_RATIO.toFixed(4)} -> ${passed ? 'PASS' : 'FAIL'}${warmupText}`)
+            console.log(`[native=${mode}] ${caseId}: baseline ${baseMs.toFixed(4)} ms, candidate ${candMs.toFixed(4)} ms, ratio ${ratio.toFixed(3)}, speed ${speed.toFixed(1)}% of baseline, limit ${limit.toFixed(4)} -> ${passed ? 'PASS' : 'FAIL'}${warmupText}`)
         }
     }
     if (failed) process.exitCode = 1
