@@ -1795,6 +1795,36 @@ function testReadsKeepOwnMemory (Old, Candidate) {
       }
     }
   }
+  // The host can refuse the new memory that such a read asks for.
+  const namespace = nextNamespace('refusedmemory')
+  const Instance = WebAssembly.Instance
+  try {
+    const writer = new Candidate({ namespace })
+    const seed = unwrap(writer.serializeWithDictionary({ ok: true }))
+    const frame = unwrap(writer.serializeWithDictionary([Buffer.alloc(4000, 3), wide]))
+    const large = { data: Buffer.alloc(5000000) }
+    const largeFrame = unwrap(new Old().serialize(large))
+    run('read after a refused memory', large, () => {
+      const reader = new Candidate({ namespace })
+      reader.deserializeWithDictionary(seed)
+      let refused = 0
+      WebAssembly.Instance = function () {
+        refused++
+        throw new RangeError('refused')
+      }
+      try {
+        reader.deserializeWithDictionary(frame)
+      } catch (err) {
+        if (err.message !== 'refused') throw err
+      } finally {
+        WebAssembly.Instance = Instance
+      }
+      if (refused === 0) throw new Error('no new memory was asked for')
+      return reader.deserializeWithDictionary(largeFrame)
+    })
+  } finally {
+    cleanupNamespace(namespace)
+  }
 }
 
 // Decoded binaries are views of the serializer's memory by default. Writing such

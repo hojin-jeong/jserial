@@ -147,6 +147,8 @@ console.log(deserialized); // { hello: 'world' }
 
 For TCP sockets, WebSockets, or other stream-based communication, use `FrameStream` to handle message framing automatically. `FrameStream` copies decoded binary fields by default. If `options.copyBuffers` is set on the `JsonSerializer` instance, the stream uses that setting instead.
 
+With `copyBuffers: false`, decoding the next chunk can overwrite or detach the binary fields of earlier messages. Copy the fields you need right after `read()`. Don't rely on them in a `readV()` batch, which can span several chunks. 0.2.8 has the same limit.
+
 ### Node.js (Native Streams)
 
 This example loops frames back through a `PassThrough`. For a network connection, pass your socket instead.
@@ -440,8 +442,17 @@ These cases took longer than in 0.2.8 in at least some of our measurements. We m
 - Writing an array of 20 strings of about 4,000 characters each, made from repeated text: from about the same time to about 1.3 times as long. We measured plain serialization, dictionary serialization, and batched writes with `FrameStream` and `BlockFrameStream`. The results varied more across write methods and runs than for the other cases listed here.
 - Reading frames whose key names differ from one frame to the next, when more than 256 different key sets keep coming back in turn. Measured with 300 to 1,000 key sets, read by one long-lived serializer: with 2 records per frame, reading takes about 1.3 to 1.9 times as long, or 0.3 to 0.9 microseconds more per frame. With 20 records per frame, 1,000 key sets take about 1.15 to 1.4 times as long, while 300 and 400 key sets take about the same time or less.
 - Reading an array of 100,000 floats: about 1.15 to 1.2 times as long, or about 0.2 milliseconds more per read.
+- Awaiting single `FrameStream.write()` calls in Node.js, each with one binary that does not compress. The frame is now copied, because the stream can keep it after the call. Small objects, records, and 1 KB binaries took no longer than in 0.2.8, and `writeV()` with several messages does not make this extra copy.
 
-Among the 55 kinds of data measured, repeat measurements found that several cases not listed above also took longer, up to about 1.2 times as long as 0.2.8. Data that was not measured can be slower too. To measure your own data, load both versions in separate processes, alternate between them, and compare the median times.
+  | Binary | Loopback TCP | In-memory stream |
+  | :--- | :--- | :--- |
+  | 8 KB | 1.11 to 1.15 times | 1.12 times |
+  | 64 KB | 1.37 to 1.38 times, about 7 microseconds more | 2.1 times, about 6 microseconds more |
+  | 1 MB | 1.27 to 1.35 times, about 0.1 milliseconds more | 2.0 times, about 0.07 milliseconds more |
+
+- Using constructor `options` that [select msgpackr](#when-msgpackr-loads). Each call copies the data into and out of WASM memory once more. In one run with `{ useRecords: true }`, `serialize()` took 1.1 to 2.0 times as long, except for 50 small records (at most 1.03 times), and `deserialize()` took 1.2 to 3.0 times as long.
+
+Among the 55 kinds of data measured with default options, repeat measurements found that several cases not listed above also took longer, up to about 1.2 times as long as 0.2.8. Data that was not measured can be slower too. To measure your own data, load both versions in separate processes, alternate between them, and compare the median times.
 
 ## Optional Zstd API
 

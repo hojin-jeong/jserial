@@ -5,7 +5,9 @@ const { execFileSync } = require('node:child_process')
 const crypto = require('node:crypto')
 const net = require('node:net')
 const path = require('node:path')
+const EventEmitter = require('node:events')
 const { PassThrough } = require('node:stream')
+const { isDeepStrictEqual } = require('node:util')
 
 const Core = require('../lib/core')
 const JsonSerializer = require('../lib/jserial')
@@ -13,6 +15,9 @@ const LZ4 = require('../lib/lz4')
 const BaseFrameProcessor = require('../lib/stream')
 const BrowserPlatform = require('../lib/platform/browser')
 const { installExportTrap } = require('./core-helpers')
+
+// Frames are decoded in the receive core, in the serializer's core or by msgpackr.
+const FRAME_DECODERS = [{}, { copyBuffers: false }, { useRecords: false }]
 
 const withTimeout = (promise, ms, label) => {
   let timer
@@ -143,8 +148,8 @@ function testFrameProcessorIdleCoreReuse () {
 }
 
 function testFrameProcessorErrorRecovery () {
-  for (const raw of [false, true]) {
-    const ser = raw ? new JsonSerializer({ options: { copyBuffers: false } }) : new JsonSerializer()
+  for (const options of FRAME_DECODERS) {
+    const ser = new JsonSerializer({ options })
     try {
       const frame = ser.serialize({ ok: 'after-error' })
       const corrupt = Buffer.from([1, 1, 10, 1, 0xff])
@@ -198,8 +203,8 @@ function testFrameProcessorInterleavedStreams () {
   const frames = values.map((v) => encoder.serialize(v))
   const cut = frames[0].length >> 1
   const cut2 = cut + (frames[0].length >> 2)
-  for (const raw of [false, true]) {
-    const ser = raw ? new JsonSerializer({ options: { copyBuffers: false } }) : new JsonSerializer()
+  for (const options of FRAME_DECODERS) {
+    const ser = new JsonSerializer({ options })
     try {
       const p1 = new BaseFrameProcessor(ser)
       const p2 = new BaseFrameProcessor(ser)
@@ -270,8 +275,8 @@ function testFrameProcessorSplitAroundComplete () {
     { id: 4, data: deterministicBytes(70000, 'split-4') }
   ]
   const frames = values.map((v) => encoder.serialize(v))
-  for (const raw of [false, true]) {
-    const ser = raw ? new JsonSerializer({ options: { copyBuffers: false } }) : new JsonSerializer()
+  for (const options of FRAME_DECODERS) {
+    const ser = new JsonSerializer({ options })
     try {
       const proc = new BaseFrameProcessor(ser)
       const out = []
@@ -327,8 +332,8 @@ function testFrameProcessorReentrant () {
     encoder.serialize({ tag: 'b' }),
     encoder.serialize({ tag: 'c' })
   ]
-  for (const raw of [false, true]) {
-    const ser = raw ? new JsonSerializer({ options: { copyBuffers: false } }) : new JsonSerializer()
+  for (const options of FRAME_DECODERS) {
+    const ser = new JsonSerializer({ options })
     try {
       proc = new BaseFrameProcessor(ser)
       nested = new Uint8Array(frames[2])
@@ -481,6 +486,73 @@ async function testNodeFrameStream () {
     assert.strictEqual(r2.data[0], 0x42)
     pt.destroy()
     serNoCopy.destroy()
+  }
+
+  // A stream can keep written chunks: later calls must not change them.
+  {
+    const kept = []
+    const sink = new EventEmitter()
+    sink.write = (chunk, callback) => {
+      kept.push(chunk)
+      if (callback) setImmediate(callback)
+      return true
+    }
+    const shared = new JsonSerializer()
+    const fs = JsonSerializer.createFrameStream(shared, sink)
+    const values = Array.from({ length: 6 }, (_, i) => ({ id: i, data: deterministicBytes(i < 3 ? 200 : 70000, `kept-${i}`) }))
+    await Promise.all(values.map((value, i) => i % 2 ? fs.write(value) : fs.writeV([value])))
+    shared.serializeView({ data: Buffer.alloc(70000, 0xee) })
+    const reader = new JsonSerializer({ options: { copyBuffers: true } })
+    values.forEach((value, i) => assert.ok(isDeepStrictEqual(reader.deserialize(kept[i]), value), `FrameStream write reused kept chunk ${i}`))
+    reader.destroy()
+    shared.destroy()
+  }
+
+  // A chunk can be a view of the memory that its own decode grows or replaces.
+  for (const copyBuffers of [undefined, false, true]) {
+    const both = new JsonSerializer({ options: copyBuffers === undefined ? {} : { copyBuffers } })
+    const pt = new PassThrough({ highWaterMark: 4 * 1024 * 1024 })
+    const fs = JsonSerializer.createFrameStream(both, pt)
+    for (const size of [100, 70000, 2000000]) {
+      const value = { data: Buffer.alloc(size, size & 255) }
+      pt.write(both.serializeView(value))
+      const got = await withTimeout(fs.read(), 5000, 'FrameStream own view')
+      assert.ok(isDeepStrictEqual(got, value), `copyBuffers ${copyBuffers}: own view of ${size} bytes`)
+    }
+    pt.destroy()
+    both.destroy()
+  }
+
+  // Values of one chunk reach the caller together, so none may be lost to the next.
+  for (const options of [{ copyBuffers: false }, { copyBuffers: true }, { copyBuffers: false, useRecords: true }]) {
+    const writer = new JsonSerializer({ options })
+    const values = [
+      { data: Buffer.alloc(1000, 1) },
+      { data: Buffer.alloc(1000, 2) },
+      { list: new Array(50000).fill(1) },
+      { data: Buffer.alloc(300000, 3) },
+      { data: Buffer.alloc(1000, 4) }
+    ]
+    const frames = values.map((value) => writer.serialize(value))
+    const all = Buffer.concat(frames)
+    const last = all.length - frames[4].length
+    for (const cuts of [[], [last], [last - 100], [frames[0].length + 1, last]]) {
+      const pt = new PassThrough({ highWaterMark: 4 * 1024 * 1024 })
+      const reader = new JsonSerializer({ options })
+      const fs = JsonSerializer.createFrameStream(reader, pt)
+      const reads = values.map((value, i) => fs.read().then((got) => assert.ok(
+        isDeepStrictEqual(got, value), `${JSON.stringify(options)} cut at [${cuts}] lost value ${i}`)))
+      let from = 0
+      for (const to of [...cuts, all.length]) {
+        pt.write(all.subarray(from, to))
+        from = to
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      await withTimeout(Promise.all(reads), 5000, 'FrameStream several frames per chunk')
+      pt.destroy()
+      reader.destroy()
+    }
+    writer.destroy()
   }
 
   ser.destroy()
@@ -751,6 +823,8 @@ function testBrowserNoBuffer () {
 }
 
 async function main () {
+  // A promise that never settles ends the process early, without an error.
+  process.exitCode = 1
   await testLz4Simd()
   testBaseFrameProcessor()
   testFrameProcessorIdleCoreReuse()
@@ -767,6 +841,7 @@ async function main () {
   await testBrowserFrameStream()
   testBrowserNoBuffer()
   console.log('STREAM TESTS: ALL PASSED')
+  process.exitCode = 0
 }
 
 main().catch((err) => {

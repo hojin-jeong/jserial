@@ -1665,7 +1665,8 @@ async function verifyRecoveredChunks (chunks, expected, context) {
     `got ${values.map(valueText).join(', ')}; errors=${errors.map((e) => e.message).join(', ')}`)
 }
 
-async function trapFrameStream (trap, label, message, secondValue, options) {
+// With `cut`, frames arrive in two pieces, so the stream has to buffer them.
+async function trapFrameStream (trap, label, message, secondValue, options, cut = false) {
   const setup = new Json()
   let firstFrame
   let secondFrame
@@ -1690,11 +1691,12 @@ async function trapFrameStream (trap, label, message, secondValue, options) {
   const stream = Json.createFrameStream(serializer, transport)
   try {
     trap.arm()
-    transport.emit('data', firstFrame)
+    transport.emit('data', cut ? firstFrame.subarray(0, 1) : firstFrame)
     check(`${label} trap reported`,
       errors.length === 1 && isWasmTrap(errors[0]) && errors[0].message.includes(message),
       `got ${errors.length} errors: ${errors.map(valueText).join(', ')}`)
-    transport.emit('data', secondFrame)
+    if (cut) transport.emit('data', secondFrame.subarray(0, 1))
+    transport.emit('data', cut ? secondFrame.subarray(1) : secondFrame)
     check(`${label} no reuse error`, errors.length === 1,
       `got ${errors.length} errors: ${errors.map(valueText).join(', ')}`)
     if (errors.length === 1) {
@@ -1921,7 +1923,19 @@ async function testCoreTrapRecovery (namespace) {
       label: 'trap-frame-next-raw',
       exportName: 'js_frame_next_raw',
       message: 'frame raw trap',
-      run: (trap, label, message) => trapFrameStream(trap, label, message, { keep: 8 }, { options: { copyBuffers: true } }),
+      run: (trap, label, message) => trapFrameStream(trap, label, message, { keep: 8 }, { options: { useRecords: false } }, true),
+    },
+    {
+      label: 'trap-frame-whole-header',
+      exportName: 'js_frame_header',
+      message: 'whole frame header trap',
+      run: (trap, label, message) => trapFrameStream(trap, label, message, { keep: 8 }, { options: { copyBuffers: false } }),
+    },
+    {
+      label: 'trap-frame-whole-decode',
+      exportName: 'js_decode',
+      message: 'whole frame decode trap',
+      run: (trap, label, message) => trapFrameStream(trap, label, message, { keep: 8 }, { options: { copyBuffers: false } }),
     },
     {
       label: 'trap-fallback-compress',

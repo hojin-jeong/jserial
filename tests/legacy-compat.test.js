@@ -1269,6 +1269,8 @@ function workerMain () {
 // --- main ------------------------------------------------------------------
 
 async function main () {
+  // A promise that never settles ends the process early, without an error.
+  process.exitCode = 1
   if (!process.env.JSERIAL_LEGACY) throw new Error('JSERIAL_LEGACY is not set')
   const oldClasses = {}
   for (const version of LEGACY_VERSIONS) oldClasses[version] = loadSerializerClass(version)
@@ -1307,6 +1309,7 @@ async function main () {
     const entries = Object.entries(bucket).map(([key, value]) => `${key}=${value}`).join(', ')
     console.log(`  ${feature}: ${entries}`)
   }
+  process.exitCode = 0
 }
 
 if (process.argv[2] === '--legacy-worker') {
