@@ -71,6 +71,11 @@ pub const SCALAR_REC: usize = 0x208;
 /// JS host only: a long UTF-8 string left in the unpacked msgpack buffer. The
 /// word is followed by raw byte-length and byte-offset words.
 pub const LONG_STR: usize = 0x209;
+/// JS host only: a run of at least 16 f64 values pushed onto the float lane.
+/// The word is followed by raw count and float-lane offset words. It only
+/// appears as array elements after the `ARR` word and any leading integer
+/// element words, filling that many array slots from the float lane.
+pub const FLOAT_ARR: usize = 0x20b;
 /// JS host only: fewest pairs emitted as `WIDE_MAP`. A map whose first key is
 /// not a string uses `WIDE_INT_MIN`; one whose first key is a string waits for
 /// `WIDE_TEXT_MIN`, because below that point a cached shape is cheaper than

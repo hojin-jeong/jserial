@@ -367,7 +367,12 @@ impl<'a> Enc<'a> {
                         .dict_enc
                         .slots
                         .iter()
-                        .position(|s| s.as_ref().is_some_and(|s| s.enc == *enc));
+                        .position(|s| {
+                            s.as_ref().is_some_and(|s| match s.cached {
+                                Some(id) => id == n as u32,
+                                None => s.enc == *enc,
+                            })
+                        });
                     if let Some(slot) = existing_slot {
                         self.mp.push(0x60 | slot as u8);
                     } else {

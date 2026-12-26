@@ -5,7 +5,7 @@ use crate::util::{copy, hdr, put_str, reserve};
 use std::collections::HashMap;
 
 /// Drop all shapes once either limit is exceeded between top-level calls.
-pub const MAX_SHAPES: usize = 256;
+pub const MAX_SHAPES: usize = 4096;
 pub const MAX_KEY_BYTES: usize = 131_072;
 /// Uncached record definitions a full cache may refuse before it is dropped, so
 /// it follows the data without being rebuilt for every call.

@@ -25,7 +25,9 @@
 //! bound holds for both. A `BIN_ARR` with at least one payload byte emits no
 //! more words than the input bytes it consumes, a `BIG_ARR` emits three words
 //! for at least ten input bytes, and a `LONG_STR` emits three words for at
-//! least 256 input bytes.
+//! least 256 input bytes. A `FLOAT_ARR` emits three words for a run of at
+//! least 16 f64 tokens (144 input bytes), after the array's leading integer
+//! element words, which stay within one word per input byte.
 
 use crate::bigint;
 use crate::date;
@@ -1151,23 +1153,133 @@ unsafe fn fast_loop<const LIMITED: bool>(
     macro_rules! try_big_array {
         ($n:expr) => {{
             let n: usize = $n;
-            let mut ok = bin_refs && n > 0 && p < end && *src.add(p) == 0xd3;
-            if ok {
-                let mut q = p;
-                for _ in 0..n {
-                    if q >= end || *src.add(q) != 0xd3 || end - q < 9 {
-                        ok = false;
-                        break;
+            let mut ok = false;
+            if bin_refs && n > 0 && p < end {
+                let first = *src.add(p);
+                if first == 0xd3 {
+                    let mut q = p;
+                    let mut scan_ok = true;
+                    for _ in 0..n {
+                        if q >= end || *src.add(q) != 0xd3 || end - q < 9 {
+                            scan_ok = false;
+                            break;
+                        }
+                        q += 9;
                     }
-                    q += 9;
-                }
-                if ok {
-                    emit!(word(TYPED, BIG_ARR));
-                    emit!(n as u32);
-                    // Safety: wasm32 offset of the first payload inside `mp`,
-                    // which outlives the tape for the JS reader.
-                    emit!(src.add(p + 1) as usize as u32);
-                    p = q;
+                    if scan_ok {
+                        emit!(word(TYPED, BIG_ARR));
+                        emit!(n as u32);
+                        // Safety: wasm32 offset of the first payload inside `mp`,
+                        // which outlives the tape for the JS reader.
+                        emit!(src.add(p + 1) as usize as u32);
+                        p = q;
+                        ok = true;
+                    }
+                } else if first == 0xcb || first < 0x80 || first >= 0xe0 || matches!(first, 0xcc..=0xce | 0xd0..=0xd2) {
+                    // Leading non-64-bit integers, then a run of f64 tokens to
+                    // the end of the array. The 64-bit integer tags stay on
+                    // the general path so their exact values are preserved.
+                    let mut q = p;
+                    let mut ints = 0usize;
+                    let mut scan_ok = true;
+                    while ints < n {
+                        if q >= end {
+                            scan_ok = false;
+                            break;
+                        }
+                        let t = *src.add(q);
+                        let sz = match t {
+                            0x00..=0x7f | 0xe0..=0xff => 1,
+                            0xcc | 0xd0 => 2,
+                            0xcd | 0xd1 => 3,
+                            0xce => 5,
+                            0xd2 => {
+                                if end - q < 5 {
+                                    scan_ok = false;
+                                    break;
+                                }
+                                let v = be32(src, q + 1) as i32;
+                                if v < -(1 << 27) || v >= (1 << 27) {
+                                    scan_ok = false;
+                                    break;
+                                }
+                                5
+                            }
+                            _ => break,
+                        };
+                        if end - q < sz {
+                            scan_ok = false;
+                            break;
+                        }
+                        q += sz;
+                        ints += 1;
+                    }
+                    if scan_ok && n - ints >= 16 {
+                        let mut r = q;
+                        let mut floats_ok = true;
+                        for _ in ints..n {
+                            if end - r < 9 || *src.add(r) != 0xcb {
+                                floats_ok = false;
+                                break;
+                            }
+                            r += 9;
+                        }
+                        if floats_ok {
+                            emit!(word(ARR, n));
+                            let mut s2 = p;
+                            for _ in 0..ints {
+                                let t = *src.add(s2);
+                                s2 += 1;
+                                match t {
+                                    0x00..=0x7f => emit!(((t as u32) << 4) | INT),
+                                    0xe0..=0xff => {
+                                        emit!((((t as i8 as i32) as u32) << 4) | INT)
+                                    }
+                                    0xcc => {
+                                        emit!(((*src.add(s2) as u32) << 4) | INT);
+                                        s2 += 1;
+                                    }
+                                    0xcd => {
+                                        emit!(((be16(src, s2) as u32) << 4) | INT);
+                                        s2 += 2;
+                                    }
+                                    0xce => {
+                                        let v = be32(src, s2);
+                                        if v < (1 << 27) {
+                                            emit!((v << 4) | INT);
+                                        } else {
+                                            emit!(F64);
+                                            push_f!(v as f64);
+                                        }
+                                        s2 += 4;
+                                    }
+                                    0xd0 => {
+                                        emit!(((((*src.add(s2)) as i8 as i32) as u32) << 4) | INT);
+                                        s2 += 1;
+                                    }
+                                    0xd1 => {
+                                        emit!(((((be16(src, s2)) as i16 as i32) as u32) << 4) | INT);
+                                        s2 += 2;
+                                    }
+                                    _ => {
+                                        emit!(((be32(src, s2)) << 4) | INT);
+                                        s2 += 4;
+                                    }
+                                }
+                            }
+                            let f_start = fi;
+                            let mut s3 = q;
+                            for _ in ints..n {
+                                push_f!(f64::from_bits(be64(src, s3 + 1)));
+                                s3 += 9;
+                            }
+                            emit!(word(TYPED, FLOAT_ARR));
+                            emit!((n - ints) as u32);
+                            emit!(f_start as u32);
+                            p = r;
+                            ok = true;
+                        }
+                    }
                 }
             }
             ok
@@ -1176,6 +1288,27 @@ unsafe fn fast_loop<const LIMITED: bool>(
     macro_rules! array_items {
         ($n:expr) => {{
             let mut rest: usize = $n;
+            if bin_refs && rest >= 16 {
+                let mut q = p;
+                let mut run = 0usize;
+                while run < rest && end - q >= 9 && *src.add(q) == 0xcb {
+                    q += 9;
+                    run += 1;
+                }
+                if run >= 16 {
+                    let f_start = fi;
+                    let mut s3 = p;
+                    for _ in 0..run {
+                        push_f!(f64::from_bits(be64(src, s3 + 1)));
+                        s3 += 9;
+                    }
+                    emit!(word(TYPED, FLOAT_ARR));
+                    emit!(run as u32);
+                    emit!(f_start as u32);
+                    p = q;
+                    rest -= run;
+                }
+            }
             while rest > 0 && end - p >= 9 && *src.add(p) == 0xcb {
                 num!(f64::from_bits(be64(src, p + 1)));
                 p += 9;

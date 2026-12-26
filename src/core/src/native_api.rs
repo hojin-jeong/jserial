@@ -3,8 +3,9 @@ use crate::encode::EncodeMode;
 use crate::error::E_TAPE;
 use crate::shape::MAX_SHAPES;
 use crate::tape::{
-    word, Codec, ARR, BIG_ARR, BIN, BIN_ARR, BIN_LONG, BIN_REF, BIN_ROOMY, EXT, F64, LONG_STR, MAP,
-    OBJ, SCALAR_REC, SET, STR_BYTES, TYPED, WIDE_MAP, WIDE_REC, WIDE_REC_SLOT, WIDE_SHAPE,
+    word, Codec, ARR, BIG_ARR, BIN, BIN_ARR, BIN_LONG, BIN_REF, BIN_ROOMY, EXT, F64, FLOAT_ARR,
+    LONG_STR, MAP, OBJ, SCALAR_REC, SET, STR_BYTES, TYPED, WIDE_MAP, WIDE_REC, WIDE_REC_SLOT,
+    WIDE_SHAPE,
 };
 use crate::{Codec as NativeCodec, Error, Value};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -197,11 +198,11 @@ fn js_tape_node(
     match w & 15 {
         TYPED => {
             let code = (w >> 4) as usize;
-            if (0x200..=0x20a).contains(&code) {
+            if (0x200..=0x20b).contains(&code) {
                 tokens.typed.push(code);
             }
             match code {
-                BIN_REF | BIG_ARR | SCALAR_REC | LONG_STR => *idx += 2,
+                BIN_REF | BIG_ARR | SCALAR_REC | LONG_STR | FLOAT_ARR => *idx += 2,
                 STR_BYTES | BIN_ROOMY | BIN_LONG => *idx += 1,
                 BIN_ARR => {
                     let n = words[*idx] as usize;
@@ -245,8 +246,21 @@ fn js_tape_node(
         }
         ARR | SET => {
             let n = (w >> 4) as usize;
-            for _ in 0..n {
-                js_tape_node(words, shapes, idx, tokens);
+            let mut done = 0usize;
+            while done < n {
+                let next = words[*idx];
+                if (w & 15) == ARR
+                    && (next & 15) == TYPED
+                    && (next >> 4) as usize == FLOAT_ARR
+                {
+                    let cnt = words[*idx + 1] as usize;
+                    tokens.typed.push(FLOAT_ARR);
+                    *idx += 3;
+                    done += cnt;
+                } else {
+                    js_tape_node(words, shapes, idx, tokens);
+                    done += 1;
+                }
             }
         }
         MAP => {
@@ -320,9 +334,27 @@ fn js_only_tape_tokens_are_gated_when_bin_refs_is_disabled() {
                 0x92, 0xd3, 0, 0, 0, 0, 0, 0, 0, 1, 0xd3, 0, 0, 0, 0, 0, 0, 0, 2,
             ],
         ),
-        ("long_str", {
-            let mut m = vec![0xda, 0x01, 0x00];
-            m.extend_from_slice(&[b'a'; 256]);
+        (
+            "long_str", {
+                let mut m = vec![0xda, 0x01, 0x00];
+                m.extend_from_slice(&[b'a'; 256]);
+                m
+            }
+        ),
+        ("float_arr", {
+            let mut m = vec![0xdc, 0x00, 0x10];
+            for i in 0..16u8 {
+                m.push(0xcb);
+                m.extend_from_slice(&(i as f64).to_bits().to_be_bytes());
+            }
+            m
+        }),
+        ("float_arr_int_first", {
+            let mut m = vec![0xdc, 0x00, 0x11, 0x00];
+            for i in 0..16u8 {
+                m.push(0xcb);
+                m.extend_from_slice(&((i as f64) + 0.5).to_bits().to_be_bytes());
+            }
             m
         }),
         ("wide_map", {
@@ -381,6 +413,8 @@ fn js_only_tape_tokens_are_gated_when_bin_refs_is_disabled() {
                 ("bin_ref", _) => vec![BIN_REF],
                 ("bin_arr", _) => vec![BIN_ARR],
                 ("big_arr", _) => vec![BIG_ARR],
+                ("float_arr", _) => vec![FLOAT_ARR],
+                ("float_arr_int_first", _) => vec![FLOAT_ARR],
                 ("long_str", _) => vec![LONG_STR],
                 ("wide_map", true) => vec![],
                 ("wide_map", false) => vec![WIDE_MAP],
