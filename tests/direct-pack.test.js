@@ -3,10 +3,23 @@
 const assert = require('assert')
 const { execFileSync } = require('node:child_process')
 const crypto = require('node:crypto')
+const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { PassThrough } = require('node:stream')
 const MsgPackr = require('msgpackr')
 const JsonSerializer = require('../lib/jserial')
+
+const STORAGE_ROOTS = ['/dev/shm/jserial', '/run/shm/jserial', path.join(os.tmpdir(), 'jserial')]
+let namespaceCounter = 0
+const nextNamespace = (prefix) => `jsl-${prefix}-${process.pid}-${Date.now()}-${namespaceCounter++}`
+const cleanupNamespace = (namespace) => {
+    for (const root of STORAGE_ROOTS) {
+        try {
+            fs.rmSync(path.join(root, namespace), { recursive: true, force: true })
+        } catch {}
+    }
+}
 
 const withTimeout = (promise, ms, label) => {
     let timer
@@ -528,6 +541,224 @@ serializer.destroy()
     execFileSync(process.execPath, ['-e', script], { stdio: 'inherit' })
 }
 
+function testNoBufferFallback () {
+    const rootDir = path.resolve(__dirname, '..')
+    const script = `
+'use strict'
+const assert = require('node:assert/strict')
+delete globalThis.Buffer
+const JsonSerializer = require(${JSON.stringify(path.join(rootDir, 'lib/jserial'))})
+const optionsList = [
+    ['useRecords:false', { useRecords: false }],
+    ['useFloat32:3', { useFloat32: 3 }],
+    ['useRecords:true', { useRecords: true }]
+]
+const value = { id: 7, name: '한글', ratio: 0.5 }
+for (const [label, options] of optionsList) {
+    const serializer = new JsonSerializer({ options })
+    try {
+        const results = [
+            ['serialize', serializer.serialize(value)],
+            ['serializeTo(undefined)', serializer.serializeTo(undefined, value)]
+        ]
+        for (const [call, frame] of results) {
+            const where = label + ' ' + call
+            assert.ok(!(frame instanceof Error), where + ': returned error ' + frame)
+            assert.ok(frame instanceof Uint8Array, where + ': not a Uint8Array')
+            assert.strictEqual(frame.constructor, Uint8Array, where + ': not a plain Uint8Array')
+            assert.deepStrictEqual(serializer.deserialize(frame), value, where + ': decoded value differs')
+        }
+    } finally {
+        serializer.destroy()
+    }
+}
+`
+    execFileSync(process.execPath, ['-e', script], { stdio: 'inherit' })
+}
+
+function testOwnedResults () {
+    const value = { id: 7, name: '한글' }
+    const cases = [
+        ['defaults', undefined, false],
+        ['useRecords:false', { useRecords: false }, false],
+        ['useRecords:true', { useRecords: true }, false],
+        ['defaults after defaultPacker', undefined, true]
+    ]
+    for (const [label, options, exposePacker] of cases) {
+        const namespace = nextNamespace('direct-pack-owned')
+        const serializer = new JsonSerializer({ namespace, options })
+        try {
+            const packer = exposePacker ? serializer.defaultPacker : undefined
+            const checks = [
+                ['serialize', () => serializer.serialize(value), true],
+                ['serializeTo(undefined)', () => serializer.serializeTo(undefined, value), false],
+                ['serializeWithDictionary', () => serializer.serializeWithDictionary(value), true]
+            ]
+            if (exposePacker) checks.push(['serializeTo(defaultPacker)', () => serializer.serializeTo(packer, value), false])
+            for (const [call, run, expectBuffer] of checks) {
+                const where = label + ' ' + call
+                const result = run()
+                assert.ok(!(result instanceof Error), `${where}: returned error (${result})`)
+                assert.ok(result instanceof Uint8Array, `${where}: must be a Uint8Array`)
+                assert.strictEqual(result.byteOffset, 0, `${where}: result must own its ArrayBuffer`)
+                assert.strictEqual(result.buffer.byteLength, result.length, `${where}: buffer must be exactly result length`)
+                if (expectBuffer) {
+                    assert.ok(Buffer.isBuffer(result), `${where}: must be a Buffer`)
+                } else {
+                    assert.ok(!Buffer.isBuffer(result), `${where}: must not be a Buffer`)
+                    assert.strictEqual(result.constructor, Uint8Array, `${where}: must be a plain Uint8Array`)
+                }
+                const decoded = call === 'serializeWithDictionary'
+                    ? serializer.deserializeWithDictionary(result)
+                    : serializer.deserialize(result)
+                assert.deepStrictEqual(decoded, value, `${where}: decoded value differs`)
+            }
+        } finally {
+            serializer.destroy()
+            cleanupNamespace(namespace)
+        }
+    }
+}
+
+function testTimestampDecoder () {
+    const rootDir = path.resolve(__dirname, '..')
+    const script = `
+'use strict'
+const assert = require('node:assert/strict')
+const { PassThrough } = require('node:stream')
+const JsonSerializer = require(${JSON.stringify(path.join(rootDir, 'lib/jserial'))})
+const MsgPackr = require(require.resolve('msgpackr', { paths: [${JSON.stringify(path.join(rootDir, 'lib'))}] }))
+const withTimeout = (promise, ms, label) => {
+    let timer
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Timeout after ' + ms + 'ms: ' + label)), ms)
+        })
+    ]).finally(() => clearTimeout(timer))
+}
+MsgPackr.addExtension({ type: 255, unpack: (bytes) => bytes })
+const serializer = new JsonSerializer({ options: { useRecords: false, copyBuffers: true } })
+const frames = [new Date(1000), new Date(2000)].map((date) => Buffer.from(serializer.serialize(date)))
+const first = serializer.deserialize(frames[0])
+const second = serializer.deserialize(frames[1])
+assert.deepStrictEqual(Array.from(first), [0, 0, 0, 1], 'first date bytes changed after second decode')
+assert.deepStrictEqual(Array.from(second), [0, 0, 0, 2], 'second date bytes')
+;(async () => {
+    const pass = new PassThrough({ highWaterMark: 1024 * 1024 })
+    const stream = JsonSerializer.createFrameStream(serializer, pass)
+    try {
+        const readP = stream.readV(2)
+        pass.write(Buffer.concat(frames))
+        const got = await withTimeout(readP, 5000, 'timestamp FrameStream readV(2)')
+        assert.strictEqual(got.length, 2, 'stream frame count')
+        assert.deepStrictEqual(Array.from(got[0]), [0, 0, 0, 1], 'first stream date bytes')
+        assert.deepStrictEqual(Array.from(got[1]), [0, 0, 0, 2], 'second stream date bytes')
+    } finally {
+        pass.destroy()
+        serializer.destroy()
+    }
+})().catch((err) => {
+    console.error(err)
+    process.exitCode = 1
+})
+`
+    execFileSync(process.execPath, ['-e', script], { stdio: 'inherit' })
+}
+
+async function testUseRecordsMsgpackrExtensions () {
+    class MsgpackrOnlyRecordsPayload {
+        constructor (bytes) {
+            this.bytes = bytes
+        }
+    }
+    MsgPackr.addExtension({
+        Class: MsgpackrOnlyRecordsPayload,
+        type: 84,
+        pack: (value) => value.bytes,
+        unpack: (bytes) => new MsgpackrOnlyRecordsPayload(bytes)
+    })
+    const bytesFirst = deterministicBytes(24, 'msgpackr-only-records-1')
+    const bytesSecond = deterministicBytes(24, 'msgpackr-only-records-2')
+    await checkExtensionPayloadOwnership(
+        MsgpackrOnlyRecordsPayload,
+        'msgpackr-only useRecords:true',
+        [['useRecords:true', { useRecords: true }]],
+        bytesFirst,
+        bytesSecond
+    )
+
+    const records = new JsonSerializer({ options: { useRecords: true } })
+    const maps = new JsonSerializer({ options: { useRecords: false } })
+    try {
+        for (const [index, bytes] of [bytesFirst, bytesSecond].entries()) {
+            const value = new MsgpackrOnlyRecordsPayload(bytes)
+            const fromRecords = records.serialize(value)
+            assert.ok(!(fromRecords instanceof Error), `useRecords:true -> useRecords:false #${index}: serialize failed (${fromRecords})`)
+            const decodedByMaps = maps.deserialize(fromRecords)
+            assert.ok(decodedByMaps instanceof MsgpackrOnlyRecordsPayload, `useRecords:true -> useRecords:false #${index}: decoded wrong type`)
+            assertSameBytes(decodedByMaps.bytes, bytes, `useRecords:true -> useRecords:false #${index}: payload`)
+
+            const fromMaps = maps.serialize(value)
+            assert.ok(!(fromMaps instanceof Error), `useRecords:false -> useRecords:true #${index}: serialize failed (${fromMaps})`)
+            const decodedByRecords = records.deserialize(fromMaps)
+            assert.ok(decodedByRecords instanceof MsgpackrOnlyRecordsPayload, `useRecords:false -> useRecords:true #${index}: decoded wrong type`)
+            assertSameBytes(decodedByRecords.bytes, bytes, `useRecords:false -> useRecords:true #${index}: payload`)
+        }
+
+        const throughStream = async (reader, writer, label) => {
+            const frames = [bytesFirst, bytesSecond].map((bytes) => Buffer.from(writer.serialize(new MsgpackrOnlyRecordsPayload(bytes))))
+            const pass = new PassThrough({ highWaterMark: 1024 * 1024 })
+            const stream = JsonSerializer.createFrameStream(reader, pass)
+            try {
+                const readP = stream.readV(2)
+                pass.write(Buffer.concat(frames))
+                const got = await withTimeout(readP, 5000, `${label}: FrameStream readV(2)`)
+                assert.strictEqual(got.length, 2, `${label}: frame count`)
+                for (let i = 0; i < got.length; i++) {
+                    const bytes = i === 0 ? bytesFirst : bytesSecond
+                    assert.ok(got[i] instanceof MsgpackrOnlyRecordsPayload, `${label}: #${i} decoded wrong type`)
+                    assertSameBytes(got[i].bytes, bytes, `${label}: #${i} payload`)
+                }
+            } finally {
+                pass.destroy()
+            }
+        }
+        await throughStream(records, maps, 'useRecords:true reader')
+        await throughStream(maps, records, 'useRecords:false reader')
+    } finally {
+        records.destroy()
+        maps.destroy()
+    }
+
+    class ReadAtValue {
+        constructor (x, y) {
+            this.x = x
+            this.y = y
+        }
+    }
+    JsonSerializer.addExtension({
+        Class: ReadAtValue,
+        type: 85,
+        pack: (value) => MsgPackr.pack([value.x, value.y]),
+        unpack: (_bytes, readAt) => {
+            const [x, y] = readAt(3)
+            return new ReadAtValue(x, y)
+        }
+    })
+    const readAtSerializer = new JsonSerializer({ options: { useRecords: true } })
+    try {
+        const frame = readAtSerializer.serialize(new ReadAtValue(10, 20))
+        assert.ok(!(frame instanceof Error), `readAt extension serialize failed (${frame})`)
+        const decoded = readAtSerializer.deserialize(frame)
+        assert.ok(decoded instanceof ReadAtValue, `readAt extension decoded wrong type (${decoded})`)
+        assert.strictEqual(decoded.x, 10, 'readAt extension x')
+        assert.strictEqual(decoded.y, 20, 'readAt extension y')
+    } finally {
+        readAtSerializer.destroy()
+    }
+}
+
 function testDeserializeToAfterCoreMove () {
     const ser = new JsonSerializer()
     const producer = new JsonSerializer()
@@ -567,6 +798,10 @@ function testDeserializeToAfterCoreMove () {
     testNestedSerializerGetter()
     testClassExtensionPrivateType()
     testDeserializeToAfterCoreMove()
+    testNoBufferFallback()
+    testOwnedResults()
+    testTimestampDecoder()
+    await testUseRecordsMsgpackrExtensions()
     console.log('SUCCESS')
 })().catch((err) => {
     console.error(err)
