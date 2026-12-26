@@ -31,6 +31,7 @@ const withTimeout = (promise, ms, label) => {
 
 const deterministicBytes = (len, seed) =>
   crypto.createHash('shake256', { outputLength: len }).update(`${seed}-${len}`).digest()
+const field = (value, key) => value instanceof Map ? value.get(key) : value[key]
 
 async function testLz4Simd () {
   const a = LZ4.createInstance()
@@ -915,6 +916,44 @@ async function testTcpHeldWriteStallReuse () {
     p2.serverSock.destroy()
     await new Promise((r) => p2.srv.close(r))
     assert.deepStrictEqual(ser.deserialize(ser.serialize({ ok: true })), { ok: true })
+
+    // The same reuse while a write is pending with map fallback options.
+    const mapSer = new JsonSerializer({ options: { useRecords: false, mapsAsObjects: false }, namespace: `tcp-held-map-${process.pid}` })
+    try {
+      const p3 = await connectPair()
+      try {
+        const values = [
+          new Map([['id', 1], ['data', deterministicBytes(200000, 'held-map-1')]]),
+          new Map([['id', 2], ['data', deterministicBytes(300000, 'held-map-2')]])
+        ]
+        const clientFs = JsonSerializer.createFrameStream(mapSer, p3.clientSock)
+        const serverFs = JsonSerializer.createFrameStream(mapSer, p3.serverSock)
+        p3.serverSock.pause()
+        const writes = values.map((value) => clientFs.write(value))
+        for (let i = 0; i < 3; i++) {
+          const round = mapSer.deserialize(mapSer.serialize(new Map([['churn', i], ['data', deterministicBytes(4096, 'held-map-churn')]])))
+          assert.ok(round instanceof Map)
+          assert.strictEqual(round.get('churn'), i)
+          assert.ok(Buffer.from(round.get('data')).equals(deterministicBytes(4096, 'held-map-churn')))
+        }
+        const readP = serverFs.readV(values.length)
+        p3.serverSock.resume()
+        await withTimeout(Promise.all(writes), 10000, 'held map TCP writes settle')
+        const got = await withTimeout(readP, 10000, 'held map TCP reads')
+        assert.strictEqual(got.length, values.length)
+        for (let i = 0; i < values.length; i++) {
+          assert.ok(got[i] instanceof Map)
+          assert.strictEqual(got[i].get('id'), values[i].get('id'))
+          assert.ok(Buffer.from(got[i].get('data')).equals(values[i].get('data')), `held map TCP write ${i} bytes changed`)
+        }
+      } finally {
+        p3.clientSock.destroy()
+        p3.serverSock.destroy()
+        await new Promise((r) => p3.srv.close(r))
+      }
+    } finally {
+      mapSer.destroy()
+    }
   } finally {
     ser.destroy()
   }
@@ -1026,6 +1065,150 @@ async function testManyFramesPerChunk () {
   }
 }
 
+function testMapFallbackNestedCalls () {
+  const optionSets = [
+    { useRecords: false, mapsAsObjects: false },
+    { useRecords: false, mapsAsObjects: false, copyBuffers: false },
+    { useRecords: false, mapsAsObjects: false, copyBuffers: true }
+  ]
+  for (const options of optionSets) {
+    const ser = new JsonSerializer({ options, namespace: `map-fallback-${process.pid}` })
+    try {
+      // A getter decoding with the same serializer while encoding.
+      const innerFrame = ser.serialize(new Map([['a', 1], ['bin', Buffer.from([7, 8, 9])]]))
+      assert.ok(!(innerFrame instanceof Error), `map nested serialize: ${innerFrame && innerFrame.message}`)
+      const outer = {}
+      Object.defineProperty(outer, 'nested', {
+        enumerable: true,
+        get () {
+          const value = ser.deserialize(innerFrame)
+          assert.ok(!(value instanceof Error))
+          return value
+        }
+      })
+      const encoded = ser.serialize(outer)
+      assert.ok(!(encoded instanceof Error), `map nested decode serialize: ${encoded && encoded.message}`)
+      const decoded = ser.deserialize(encoded)
+      assert.ok(decoded instanceof Map)
+      const nested = decoded.get('nested')
+      assert.ok(nested instanceof Map)
+      assert.strictEqual(nested.get('a'), 1)
+      assert.ok(Buffer.from(nested.get('bin')).equals(Buffer.from([7, 8, 9])))
+
+      // A getter serializing with the same serializer while encoding.
+      const outer2 = {}
+      Object.defineProperty(outer2, 'wrapped', {
+        enumerable: true,
+        get () { return ser.serialize(new Map([['v', 9]])) }
+      })
+      const encoded2 = ser.serialize(outer2)
+      assert.ok(!(encoded2 instanceof Error), `map nested serialize key: ${encoded2 && encoded2.message}`)
+      const decoded2 = ser.deserialize(encoded2)
+      assert.ok(decoded2 instanceof Map)
+      const wrapped = ser.deserialize(decoded2.get('wrapped'))
+      assert.ok(wrapped instanceof Map)
+      assert.strictEqual(wrapped.get('v'), 9)
+
+      // A decoded binary survives a rewrite with a larger filler.
+      const writer = new JsonSerializer({ options: { ...options, copyBuffers: true }, namespace: `map-fallback-src-${process.pid}` })
+      try {
+        const bin = deterministicBytes(200000, 'map-fallback-bin')
+        const filler = deterministicBytes(500000, 'map-fallback-filler')
+        const source = writer.serialize(new Map([['bin', bin]]))
+        assert.ok(!(source instanceof Error))
+        const value = ser.deserialize(source)
+        assert.ok(value instanceof Map)
+        const kept = value.get('bin')
+        const original = Buffer.from(kept)
+        const rewritten = ser.serialize(new Map([['bin', kept], ['filler', filler]]))
+        assert.ok(!(rewritten instanceof Error), `map rewrite serialize: ${rewritten && rewritten.message}`)
+        if (options.copyBuffers === true) assert.ok(Buffer.from(kept).equals(original), 'copied map binary changed during rewrite')
+        const back = ser.deserialize(rewritten)
+        assert.ok(back instanceof Map)
+        assert.ok(Buffer.from(back.get('bin')).equals(bin), 'map rewrite binary bytes changed')
+        assert.ok(Buffer.from(back.get('filler')).equals(filler), 'map rewrite filler bytes changed')
+        if (options.copyBuffers === true) {
+          const churn = ser.deserialize(ser.serialize(new Map([['churn', deterministicBytes(300000, 'map-fallback-churn')]])))
+          assert.ok(churn instanceof Map)
+          assert.ok(Buffer.from(kept).equals(original), 'copied map binary changed after later decode')
+        }
+      } finally {
+        writer.destroy()
+      }
+    } finally {
+      ser.destroy()
+    }
+  }
+}
+
+function testCorruptStreamChunks () {
+  const makeCorrupt = (frame) => {
+    const bytes = Buffer.from(frame)
+    bytes.fill(0xff, 2 + bytes[0] + bytes[1])
+    return bytes
+  }
+  for (const options of [undefined, { useRecords: false, mapsAsObjects: false }]) {
+    const ser = new JsonSerializer({ options, namespace: `corrupt-chunks-${process.pid}` })
+    try {
+      const frameA = Buffer.from(ser.serialize({ id: 'A', data: deterministicBytes(80, 'corrupt-a') }))
+      const frameB = Buffer.from(ser.serialize({ id: 'B', data: deterministicBytes(80, 'corrupt-b') }))
+      const frameC = Buffer.from(ser.serialize({ id: 'C', data: deterministicBytes(80, 'corrupt-c') }))
+      const corrupt = makeCorrupt(frameB)
+      const cut = Math.floor(frameB.length / 2)
+      const idOf = (value) => field(value, 'id')
+      const runCase = (name, chunks, expected) => {
+        const proc = new BaseFrameProcessor(ser)
+        assert.throws(() => proc.processChunk(chunks[0]), /Decompression failed/, `${name}: first chunk must fail`)
+        const out = []
+        for (let i = 1; i < chunks.length; i++) out.push(...proc.processChunk(chunks[i]))
+        assert.deepStrictEqual(out.map(idOf), expected, `${name}: frames after the failed chunk`)
+      }
+      runCase('corrupt then a good chunk', [corrupt, frameB], ['B'])
+      runCase('corrupt and a good frame in one chunk', [Buffer.concat([corrupt, frameB]), frameC], ['C'])
+      runCase('a good frame, corrupt frame and another in one chunk', [Buffer.concat([frameA, corrupt, frameB]), frameC], ['C'])
+
+      // A trailing partial frame from the failed chunk does not yield a value.
+      const proc = new BaseFrameProcessor(ser)
+      assert.throws(
+        () => proc.processChunk(Buffer.concat([corrupt, frameB.subarray(0, cut)])),
+        /Decompression failed/
+      )
+      assert.deepStrictEqual(proc.processChunk(frameB.subarray(cut)).map(idOf), [])
+    } finally {
+      ser.destroy()
+    }
+  }
+}
+
+async function testStreamDecodedBinariesSurviveReuse () {
+  for (const options of [
+    { useRecords: true },
+    { useRecords: false, mapsAsObjects: false },
+    { useRecords: false, mapsAsObjects: false, copyBuffers: false }
+  ]) {
+    const ser = new JsonSerializer({ options, namespace: `stream-reuse-${process.pid}` })
+    try {
+      const pt = new PassThrough({ highWaterMark: 4 * 1024 * 1024 })
+      const fs = JsonSerializer.createFrameStream(ser, pt)
+      const b1 = deterministicBytes(300000, 'stream-reuse-1')
+      await fs.write({ data: b1 })
+      const r1 = await fs.read()
+      const first = field(r1, 'data')
+      assert.ok(Buffer.from(first).equals(b1), `${JSON.stringify(options)} read binary changed`)
+      const churn = ser.deserialize(ser.serialize({ data: deterministicBytes(300000, 'stream-reuse-churn') }))
+      assert.ok(!(churn instanceof Error))
+      assert.ok(Buffer.from(first).equals(b1), `${JSON.stringify(options)} read binary changed by a later call`)
+      const b2 = deterministicBytes(300000, 'stream-reuse-2')
+      await fs.write({ data: b2 })
+      const r2 = await fs.read()
+      assert.ok(Buffer.from(field(r2, 'data')).equals(b2), `${JSON.stringify(options)} second read binary changed`)
+      pt.destroy()
+    } finally {
+      ser.destroy()
+    }
+  }
+}
+
 function testCorruptThenGoodFallback () {
   const ser = new JsonSerializer({ options: { useRecords: true, mapsAsObjects: false }, namespace: `corrupt-fb-${process.pid}` })
   try {
@@ -1059,8 +1242,11 @@ async function main () {
   await testTcpLoopbackSockets()
   await testTcpHeldWriteStallReuse()
   testRecordsFallbackRewriteAndNested()
+  testMapFallbackNestedCalls()
   await testManyFramesPerChunk()
   testCorruptThenGoodFallback()
+  testCorruptStreamChunks()
+  await testStreamDecodedBinariesSurviveReuse()
   await testBrowserFrameStream()
   testBrowserNoBuffer()
   console.log('STREAM TESTS: ALL PASSED')

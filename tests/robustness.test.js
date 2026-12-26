@@ -622,6 +622,55 @@ function testWideKeyMemoryBound () {
   }
 }
 
+function testConstructorMemoryBound () {
+  const run = (label, scalar) => {
+    const writer = new Json({ options: { copyBuffers: true } })
+    const frames = []
+    try {
+      for (let i = 0; i < 1200; i++) {
+        const items = Array.from({ length: 32 }, (_, j) => {
+          const value = {}
+          for (let k = 0; k < 20; k++) {
+            value[`k_${i}_${k}`] = scalar ? j + k : `${k}${j % 3 ? 's' : 'x'}`
+          }
+          return value
+        })
+        const frame = writer.serialize(items)
+        if (frame instanceof Error) throw frame
+        frames.push(Buffer.from(frame))
+      }
+    } finally {
+      try { writer.destroy() } catch {}
+    }
+    const reader = new Json({ options: { copyBuffers: true } })
+    try {
+      forceGC()
+      forceGC()
+      const base = process.memoryUsage().heapUsed
+      for (let i = 0; i < frames.length; i++) {
+        const got = reader.deserialize(frames[i])
+        if (got instanceof Error) throw got
+        if (!Array.isArray(got) || got.length !== 32) throw new Error(`${label} frame ${i} wrong array`)
+        const first = got[0]
+        const expected = scalar ? 0 : '0x'
+        if (!first || Object.keys(first).length !== 20 || first[`k_${i}_0`] !== expected) {
+          throw new Error(`${label} frame ${i} wrong value`)
+        }
+      }
+      forceGC()
+      forceGC()
+      const after = process.memoryUsage().heapUsed
+      const growth = after - base
+      check(`${label} heap growth`, growth <= 16 * 1024 * 1024,
+        `heap grew ${growth} bytes retaining unique constructors (base ${base}, after ${after})`)
+    } finally {
+      try { reader.destroy() } catch {}
+    }
+  }
+  run('memory-bound scalar-record-ctors', true)
+  run('memory-bound short-record-ctors', false)
+}
+
 const MALFORMED_PAYLOADS = [
   ['bundle-offset-overflow', 'd662ffffffff'],
   ['bundle-offset-outside', 'd6627fffffff'],
@@ -2337,6 +2386,7 @@ async function main () {
       ['memory-bound', testMemoryBound],
       ['block-lane-caps', testBlockLaneCaps],
       ['wide-key-memory-bound', testWideKeyMemoryBound],
+      ['constructor-memory-bound', testConstructorMemoryBound],
       ['bigint-exactness-timing', testBigIntExactnessAndTiming],
       ['bigint-boundary-streams', testBigIntBoundaryStreams],
       ['corrupt-frames', testCorruptFrames],

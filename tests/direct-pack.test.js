@@ -98,6 +98,63 @@ for (const [value, frame] of dictionaryFrames.slice(1)) {
     assert.deepStrictEqual(dictionary.deserializeWithDictionary(frame), value, 'dictionary round-trip')
 }
 
+// A non-default packer with map values and nested calls during pack/unpack.
+{
+    const mapOptions = { useRecords: false, mapsAsObjects: false, copyBuffers: true, moreTypes: true }
+    let packCalls = 0
+    let unpackCalls = 0
+    const packer = new MsgPackr.Packr(mapOptions)
+    const unpacker = new MsgPackr.Unpackr(mapOptions)
+    const pack = packer.pack.bind(packer)
+    const unpack = unpacker.unpack.bind(unpacker)
+    packer.pack = (...args) => { packCalls++; return pack(...args) }
+    unpacker.unpack = (...args) => { unpackCalls++; return unpack(...args) }
+    const custom = new JsonSerializer({ options: mapOptions })
+    const value = new Map([['a', 1], ['bin', Buffer.from([1, 2, 3])]])
+    const frame = custom.serializeTo(packer, value)
+    assert.ok(!(frame instanceof Error), `custom packer serialize failed (${frame})`)
+    assert.ok(frame instanceof Uint8Array, 'custom packer frame must be a Uint8Array')
+    assert.ok(packCalls >= 1, 'custom packer was not used')
+    const frameCopy = Buffer.from(frame)
+    const decoded = custom.deserializeTo(unpacker, frame)
+    assert.strictEqual(unpackCalls, 1, 'custom unpacker was not used once')
+    assert.ok(decoded instanceof Map, 'custom unpacker value must be a Map')
+    assert.strictEqual(decoded.get('a'), 1)
+    assert.ok(Buffer.from(decoded.get('bin')).equals(Buffer.from([1, 2, 3])))
+    custom.serializeTo(packer, new Map([['big', Buffer.alloc(300000, 5)]]))
+    assert.ok(Buffer.from(frame).equals(frameCopy), 'serializeTo frame changed by a later call')
+
+    // A getter decoding through the same unpacker while packing.
+    const innerFrame = custom.serializeTo(packer, new Map([['inner', 7]]))
+    const outer = {}
+    Object.defineProperty(outer, 'nested', {
+        enumerable: true,
+        get () { return custom.deserializeTo(unpacker, innerFrame) }
+    })
+    const outerFrame = custom.serializeTo(packer, outer)
+    assert.ok(!(outerFrame instanceof Error), `nested decode serialize failed (${outerFrame})`)
+    const outerDecoded = custom.deserializeTo(unpacker, outerFrame)
+    assert.ok(outerDecoded instanceof Map && outerDecoded.get('nested') instanceof Map)
+    assert.strictEqual(outerDecoded.get('nested').get('inner'), 7)
+
+    // A getter serializing through the same packer while packing.
+    const outer2 = {}
+    Object.defineProperty(outer2, 'wrapped', {
+        enumerable: true,
+        get () { return custom.serializeTo(packer, new Map([['v', 9]])) }
+    })
+    const outer2Frame = custom.serializeTo(packer, outer2)
+    assert.ok(!(outer2Frame instanceof Error), `nested serialize failed (${outer2Frame})`)
+    const outer2Decoded = custom.deserializeTo(unpacker, outer2Frame)
+    assert.ok(outer2Decoded instanceof Map)
+    const wrapped = custom.deserializeTo(unpacker, outer2Decoded.get('wrapped'))
+    assert.ok(wrapped instanceof Map)
+    assert.strictEqual(wrapped.get('v'), 9)
+
+    assert.deepStrictEqual(custom.deserialize(custom.serialize({ x: 1 })), new Map([['x', 1]]))
+    custom.destroy()
+}
+
 if (process.env.JSERIAL_OLD) {
     const Old = require(process.env.JSERIAL_OLD)
     const old = new Old({ options: { copyBuffers: true } })

@@ -1827,6 +1827,157 @@ function testReadsKeepOwnMemory (Old, Candidate) {
   }
 }
 
+function testViewInputsAndDecodedBinaries (Old, Candidate) {
+  const field = (value, key) => value instanceof Map ? value.get(key) : value[key]
+  const run = (context, body) => {
+    checks++
+    try {
+      body()
+    } catch (err) {
+      fail(context, `${err && err.name}: ${err && err.message}`)
+    }
+  }
+  for (const options of [
+    { useRecords: true },
+    { useRecords: false, mapsAsObjects: false },
+    { useRecords: false, mapsAsObjects: false, copyBuffers: false }
+  ]) {
+    for (const size of [100, 70000, 300000, 3000000]) {
+      const bytes = Buffer.alloc(size, (size + (options.useRecords === true ? 0 : 17)) & 0xff)
+      const tag = `options=${JSON.stringify(options)} size=${size}`
+      run(`feature=viewInput surface=serializeView key=deserialize ${tag}`, () => {
+        const serializer = new Candidate({ options })
+        try {
+          const view = serializer.serializeView({ data: bytes, tail: 'view' })
+          if (view instanceof Error) throw view
+          const got = serializer.deserialize(view)
+          if (got instanceof Error) throw got
+          if (!Buffer.from(field(got, 'data')).equals(bytes)) throw new Error('wrong bytes')
+          if (field(got, 'tail') !== 'view') throw new Error('wrong tail')
+        } finally {
+          serializer.destroy()
+        }
+      })
+      const old = new Old({ options: { copyBuffers: true } })
+      let source
+      try {
+        source = Buffer.from(old.serialize({ data: bytes }))
+      } finally {
+        if (typeof old.destroy === 'function') old.destroy()
+      }
+      run(`feature=viewInput surface=oldFrame key=reserialize ${tag}`, () => {
+        const serializer = new Candidate({ options })
+        try {
+          const decoded = serializer.deserialize(source)
+          if (decoded instanceof Error) throw decoded
+          const frame = serializer.serialize({ data: field(decoded, 'data'), tail: 'again' })
+          if (frame instanceof Error) throw frame
+          const back = serializer.deserialize(frame)
+          if (back instanceof Error) throw back
+          if (!Buffer.from(field(back, 'data')).equals(bytes)) throw new Error('wrong bytes after reserialize')
+          if (field(back, 'tail') !== 'again') throw new Error('wrong tail after reserialize')
+        } finally {
+          serializer.destroy()
+        }
+      })
+    }
+  }
+  // With copied binaries, a value read now must survive later reads and writes.
+  for (const options of [
+    { useRecords: true, copyBuffers: true },
+    { useRecords: false, mapsAsObjects: false, copyBuffers: true }
+  ]) {
+    for (const size of [70000, 300000, 3000000]) {
+      const bytes = Buffer.alloc(size, (size + 31) & 0xff)
+      run(`feature=viewInput surface=retainedBinary options=${JSON.stringify(options)} size=${size}`, () => {
+        const serializer = new Candidate({ options })
+        try {
+          const frame = serializer.serialize({ data: bytes })
+          if (frame instanceof Error) throw frame
+          const decoded = serializer.deserialize(frame)
+          if (decoded instanceof Error) throw decoded
+          const kept = field(decoded, 'data')
+          const original = Buffer.from(kept)
+          const churn = serializer.deserialize(serializer.serialize({ data: Buffer.alloc(size + 4096, 0x99) }))
+          if (churn instanceof Error) throw churn
+          if (!Buffer.from(kept).equals(original)) throw new Error('decoded binary changed after later decode')
+          const filler = Buffer.alloc(300000, 0x88)
+          const rewritten = serializer.serialize({ data: kept, filler })
+          if (rewritten instanceof Error) throw rewritten
+          const back = serializer.deserialize(rewritten)
+          if (back instanceof Error) throw back
+          if (!Buffer.from(field(back, 'data')).equals(bytes)) throw new Error('wrong bytes after rewrite')
+          if (!Buffer.from(field(back, 'filler')).equals(filler)) throw new Error('wrong filler after rewrite')
+        } finally {
+          serializer.destroy()
+        }
+      })
+    }
+  }
+}
+
+function testRandomRecordsMatchOldBytes (Old, Candidate) {
+  const initialSeed = 123456789
+  for (const options of [{ useRecords: true }, {}]) {
+    let seed = initialSeed
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return seed / 0x100000000
+    }
+    const int = (n) => Math.floor(next() * n)
+    const make = (depth) => {
+      const kind = int(depth <= 0 ? 7 : 10)
+      switch (kind) {
+        case 0: return null
+        case 1: return next() < 0.5
+        case 2: return int(2000000) - 1000000
+        case 3: return (next() * 2 - 1) * 100000
+        case 4: return ['', 'a', '한글', 'x'.repeat(int(50)), 'emoji🧪'][int(5)]
+        case 5: {
+          const bytes = Buffer.alloc(int(20))
+          for (let i = 0; i < bytes.length; i++) bytes[i] = int(256)
+          return bytes
+        }
+        case 6: return next()
+        case 7: {
+          const items = []
+          for (let i = 0, n = int(8); i < n; i++) items.push(make(depth - 1))
+          return items
+        }
+        case 8: return { ['f' + int(5)]: make(depth - 1), ['g' + int(5)]: make(depth - 1) }
+        default: {
+          const value = {}
+          for (let i = 0, n = int(5); i < n; i++) value['k' + int(20) + i] = make(depth - 1)
+          return value
+        }
+      }
+    }
+    const old = new Old({ options })
+    const candidate = new Candidate({ options })
+    try {
+      for (let i = 0; i < 300; i++) {
+        const value = make(3)
+        const context = `feature=randomRecords options=${JSON.stringify(options)} case=${i}`
+        checks++
+        try {
+          const oldFrame = Buffer.from(old.serialize(value))
+          const newFrame = Buffer.from(candidate.serialize(value))
+          if (!oldFrame.equals(newFrame)) throw new Error(`frames differ (${oldFrame.length} vs ${newFrame.length})`)
+          const got = candidate.deserialize(newFrame)
+          if (got instanceof Error) throw got
+          const issue = compareValues(got, value)
+          if (issue) throw new Error(issue)
+        } catch (err) {
+          fail(context, `${err && err.name}: ${err && err.message}`)
+        }
+      }
+    } finally {
+      if (typeof old.destroy === 'function') old.destroy()
+      candidate.destroy()
+    }
+  }
+}
+
 // Decoded binaries are views of the serializer's memory by default. Writing such
 // a value back with the same serializer must keep its bytes, also when the
 // write needs more memory.
@@ -8460,6 +8611,8 @@ async function main () {
   await testRefilledBuffers(Old, Candidate)
   testWriteBackOwnViews(Old, Candidate)
   testReadsKeepOwnMemory(Old, Candidate)
+  testViewInputsAndDecodedBinaries(Old, Candidate)
+  testRandomRecordsMatchOldBytes(Old, Candidate)
   testDamagedExtensionData()
   await testConstructorTiers(Old, Candidate)
   await testWideRawFrames(Old, Candidate)
