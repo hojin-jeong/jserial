@@ -727,6 +727,15 @@ function testBrowserNoBuffer () {
       assert.deepStrictEqual(ser.deserializeWithDictionary(d2), big)
       assert.ok(d1 instanceof Uint8Array)
 
+      // A decoded list of binaries survives being written back after a field
+      // that grows the memory
+      const views = new JsonSerializer()
+      const list = [1, 2, 3].map((n) => new Uint8Array(100).fill(n))
+      const field = new Uint8Array(3000000).fill(9)
+      const decoded = views.deserialize(views.serialize(list))
+      assert.deepStrictEqual(views.deserialize(views.serialize([field, decoded])), [field, list])
+      views.destroy()
+
       // Exercise Browser FrameStream with TransformStream without Buffer
       const { readable, writable } = new TransformStream()
       const bfs = new BrowserPlatform.FrameStream(ser, readable, writable)
