@@ -367,6 +367,7 @@ Exchange plain frames using JavaScript `serialize()` and `deserialize()`, Go `En
 - **JSON text:** On decode, valid dates become ISO strings, BigInt becomes an integer literal, Set becomes an array, and binary becomes a base64 string. Invalid dates and non-finite numbers become `null`. `undefined` is omitted from objects and becomes `null` in arrays or at the root. Re-encoding the text does not restore these types; for example, an ISO string is encoded as a string, not a Date. Use the value APIs if your JSON parser would round a large integer.
 - **JS-only types:** When decoding a frame, Go and Rust report an error naming the type for `RegExp`, `Error`, typed arrays other than `Uint8Array`, `ArrayBuffer`, `DataView`, and custom class extensions. Go `Decode` rejects invalid dates with an error, while Rust keeps them as `Date(NaN)`. Use valid dates for interoperability.
 - **Object keys:** Go `Encode` returns an error if replacing invalid UTF-8 makes two map keys equal. `__proto__` is outside the cross-language guarantee. Go and Rust keep it in both the value and JSON APIs. JavaScript decodes it as `__proto_`, as 0.2.8 does. If both keys are in one object, JavaScript keeps the entry written last, without an error.
+- **Large values:** Go and Rust return an error when encoding or decoding a single string of `2^28` UTF-16 code units or more. The limit counts UTF-16 code units, not UTF-8 bytes. They also reject a byte slice of 256 MiB (`2^28` bytes) or more on encode and a JavaScript `Buffer` of that size on decode. The JavaScript package can handle values at these sizes. Go and Rust can still decode a `Uint8Array` of 256 MiB written by Node.js or Bun. In a browser without a `Buffer` polyfill, jserial writes a `Uint8Array` the same way as a `Buffer`, so the limit applies there too.
 
 ## Benchmark
 
@@ -393,22 +394,22 @@ Ratio is the encoded size as a share of the `JSON.stringify` size.
 
 | Library              |      Size |   Ratio |  Serialize | Deserialize |
 | :------------------- | --------: | ------: | ---------: | ----------: |
-| JSON.stringify       |  441,753 B | 100.00% |    0.59 ms |     1.51 ms |
-| Msgpackr             |  179,234 B |  40.57% |    0.91 ms |     0.46 ms |
-| JSON + Gzip          |   40,986 B |   9.28% |    2.78 ms |     1.85 ms |
-| JSON + Brotli        |   15,154 B |   3.43% |  715.98 ms |     1.87 ms |
-| JSON + Zstd (Native) |   19,170 B |   4.34% |    0.95 ms |     1.77 ms |
-| JSON + Inflate       |   40,974 B |   9.28% |    2.66 ms |     1.78 ms |
-| **jserial**          |   64,422 B |  14.58% |    0.93 ms |     0.46 ms |
-| **jserial (view)**   |   64,422 B |  14.58% |    0.89 ms |     0.49 ms |
+| JSON.stringify       |  441,753 B | 100.00% |    0.60 ms |     1.58 ms |
+| Msgpackr             |  179,234 B |  40.57% |    0.91 ms |     0.45 ms |
+| JSON + Gzip          |   40,986 B |   9.28% |    2.75 ms |     1.86 ms |
+| JSON + Brotli        |   15,154 B |   3.43% |  720.13 ms |     2.05 ms |
+| JSON + Zstd (Native) |   19,170 B |   4.34% |    1.01 ms |     1.80 ms |
+| JSON + Inflate       |   40,974 B |   9.28% |    2.67 ms |     1.83 ms |
+| **jserial**          |   64,422 B |  14.58% |    0.90 ms |     0.42 ms |
+| **jserial (view)**   |   64,422 B |  14.58% |    0.90 ms |     0.45 ms |
 
 ### Node.js (`msgpackr-extract` disabled, `isNativeAccelerationEnabled: false`)
 
 | Library              |      Size |   Ratio |  Serialize | Deserialize |
 | :------------------- | --------: | ------: | ---------: | ----------: |
-| Msgpackr             |  179,234 B |  40.57% |    0.88 ms |     0.75 ms |
-| **jserial**          |   64,422 B |  14.58% |    0.90 ms |     0.46 ms |
-| **jserial (view)**   |   64,422 B |  14.58% |    0.89 ms |     0.50 ms |
+| Msgpackr             |  179,234 B |  40.57% |    0.93 ms |     0.79 ms |
+| **jserial**          |   64,422 B |  14.58% |    0.91 ms |     0.42 ms |
+| **jserial (view)**   |   64,422 B |  14.58% |    0.95 ms |     0.46 ms |
 
 ### BlockFrameStream vs FrameStream (1000 msgs)
 
@@ -416,30 +417,31 @@ Measured on Node v26.15.0 (`native=true`):
 
 | Metric | FrameStream | BlockFrameStream |
 | :--- | ---: | ---: |
-| Write (1000 msgs) | 1.05 ms | **0.37 ms** (2.84x faster) |
-| `readV(1000)` | 0.67 ms | **0.23 ms** (2.85x faster) |
-| `read()` × 1000 | 0.70 ms | **0.27 ms** (2.57x faster) |
+| Write (1000 msgs) | 1.11 ms | **0.37 ms** (2.96x faster) |
+| `readV(1000)` | 0.71 ms | **0.23 ms** (3.15x faster) |
+| `read()` × 1000 | 0.77 ms | **0.28 ms** (2.80x faster) |
 | Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
 
 Measured on Node v26.15.0 (`native=false`):
 
 | Metric | FrameStream | BlockFrameStream |
 | :--- | ---: | ---: |
-| Write (1000 msgs) | 1.07 ms | **0.38 ms** (2.82x faster) |
-| `readV(1000)` | 0.64 ms | **0.29 ms** (2.19x faster) |
-| `read()` × 1000 | 0.69 ms | **0.29 ms** (2.37x faster) |
+| Write (1000 msgs) | 1.14 ms | **0.37 ms** (3.06x faster) |
+| `readV(1000)` | 0.67 ms | **0.23 ms** (2.92x faster) |
+| `read()` × 1000 | 0.71 ms | **0.28 ms** (2.54x faster) |
 | Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
 
 ### Data that is slower than 0.2.8
 
-Compared with 0.2.8 on Node.js 26, these cases took longer in our measurements. Each figure is jserial's time divided by 0.2.8's time.
+These cases took longer than in 0.2.8 in at least some of our measurements. We measured both versions on Node.js 26 on one machine shared with other projects. The ratios compare the new version's time with 0.2.8's time.
 
-- Reading one small object written with a dictionary, such as `{ id: 7, name: "kim", ok: true, score: 1.5, tags: ["a", "b"] }`: 2.1 to 2.3 times as long. 0.2.8 takes about 0.2 microseconds per call, so this adds about 0.2 microseconds.
-- Writing an array of 300 records with a dictionary when each record has a key that no other record uses, such as `{ only0: 0, b: 1 }`: 1.21 to 1.23 times as long.
-- Reading frames whose key names differ from one frame to the next, when more than 256 different key sets keep coming back in turn. Measured with 300 to 1,000 key sets, read by one long-lived serializer: with 2 records per frame, reading takes 1.35 to 1.77 times as long, about 0.3 to 0.8 microseconds more per frame. With 20 records per frame, 1,000 key sets take 1.27 to 1.31 times as long, while 300 and 400 key sets take 0.82 to 1.05 times as long.
-- Reading an array of 100,000 floats: 1.14 to 1.20 times as long, about 0.2 ms more per read.
+- Reading one small object written with a dictionary, such as `{ id: 7, name: "kim", ok: true, score: 1.5, tags: ["a", "b"] }`: about 2 to 2.5 times as long, or 0.2 to 0.3 microseconds more per call.
+- Writing an array of 300 records with a dictionary when each record has a key that no other record uses, such as `{ only0: 0, b: 1 }`: about 1.15 to 1.3 times as long.
+- Writing an array of 20 strings of about 4,000 characters each, made from repeated text: from about the same time to about 1.3 times as long. We measured plain serialization, dictionary serialization, and batched writes with `FrameStream` and `BlockFrameStream`. The results varied more across write methods and runs than for the other cases listed here.
+- Reading frames whose key names differ from one frame to the next, when more than 256 different key sets keep coming back in turn. Measured with 300 to 1,000 key sets, read by one long-lived serializer: with 2 records per frame, reading takes about 1.3 to 1.9 times as long, or 0.3 to 0.9 microseconds more per frame. With 20 records per frame, 1,000 key sets take about 1.15 to 1.4 times as long, while 300 and 400 key sets take about the same time or less.
+- Reading an array of 100,000 floats: about 1.15 to 1.2 times as long, or about 0.2 milliseconds more per read.
 
-Among the 55 kinds of data measured, several others also took longer, up to 1.14 times as long as 0.2.8. Data that was not measured can be slower too. To measure your own data, load both versions in separate processes, alternate between them, and compare the median times, as these measurements did.
+Among the 55 kinds of data measured, repeat measurements found that several cases not listed above also took longer, up to about 1.2 times as long as 0.2.8. Data that was not measured can be slower too. To measure your own data, load both versions in separate processes, alternate between them, and compare the median times.
 
 ## Optional Zstd API
 
