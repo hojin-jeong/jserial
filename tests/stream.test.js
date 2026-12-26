@@ -33,6 +33,90 @@ const deterministicBytes = (len, seed) =>
   crypto.createHash('shake256', { outputLength: len }).update(`${seed}-${len}`).digest()
 const field = (value, key) => value instanceof Map ? value.get(key) : value[key]
 
+const asBuffer = (value) => Buffer.isBuffer(value)
+  ? value
+  : ArrayBuffer.isView(value)
+    ? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+    : Buffer.from(value)
+
+const assertSameBytes = (actual, expected, label) => {
+  const a = asBuffer(actual)
+  const b = asBuffer(expected)
+  assert.strictEqual(a.length, b.length, `${label}: length ${a.length} does not match expected ${b.length}`)
+  if (!a.equals(b)) {
+    let offset = 0
+    while (offset < a.length && a[offset] === b[offset]) offset++
+    assert.fail(`${label}: byte ${offset} differs (0x${a[offset].toString(16)} != 0x${b[offset].toString(16)})`)
+  }
+}
+
+async function openTcpPair () {
+  const srv = net.createServer()
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', resolve)
+  })
+  const accepted = new Promise((resolve) => srv.once('connection', resolve))
+  const client = net.connect({ port: srv.address().port, host: '127.0.0.1' })
+  client.setNoDelay(true)
+  client.on('error', () => {})
+  const connected = new Promise((resolve, reject) => {
+    client.once('connect', resolve)
+    client.once('error', reject)
+  })
+  try {
+    const server = await accepted
+    server.on('error', () => {})
+    await connected
+    return { srv, client, server }
+  } catch (err) {
+    client.destroy()
+    await new Promise((resolve) => srv.close(resolve))
+    throw err
+  }
+}
+
+async function closeTcpPair (pair) {
+  pair.client.destroy()
+  pair.server.destroy()
+  await withTimeout(new Promise((resolve) => pair.srv.close(resolve)), 5000, 'TCP server close')
+}
+
+function collectSocketBytes (socket) {
+  const chunks = []
+  let length = 0
+  socket.on('data', (chunk) => {
+    chunks.push(Buffer.from(chunk))
+    length += chunk.length
+  })
+  socket.pause()
+  return {
+    get length () { return length },
+    bytes () { return Buffer.concat(chunks, length) }
+  }
+}
+
+function waitForSocketEnd (socket, label, ms = 10000) {
+  if (socket.readableEnded) return Promise.resolve()
+  return withTimeout(new Promise((resolve, reject) => {
+    const cleanup = () => {
+      socket.off('end', onEnd)
+      socket.off('error', onError)
+      socket.off('close', onClose)
+    }
+    const onEnd = () => { cleanup(); resolve() }
+    const onError = (err) => { cleanup(); reject(err) }
+    const onClose = () => { cleanup(); reject(new Error(`${label}: socket closed before end`)) }
+    socket.once('end', onEnd)
+    socket.once('error', onError)
+    socket.once('close', onClose)
+  }), ms, label)
+}
+
+const assertWritePending = (socket, label) => {
+  assert.ok(socket.writableLength > 0, `${label}: write is not pending (writableLength=${socket.writableLength})`)
+}
+
 async function testLz4Simd () {
   const a = LZ4.createInstance()
   const b = LZ4.createInstance()
@@ -850,86 +934,78 @@ function testBrowserNoBuffer () {
 }
 
 async function testTcpHeldWriteStallReuse () {
-  const ser = new JsonSerializer({ namespace: `tcp-held-${process.pid}` })
-  const connectPair = async () => {
-    const srv = net.createServer()
-    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-    const serverSockP = new Promise((resolve) => srv.once('connection', resolve))
-    const clientSock = net.connect({ port: srv.address().port, host: '127.0.0.1' })
-    clientSock.setNoDelay(true)
-    const serverSock = await serverSockP
-    await new Promise((resolve) => clientSock.once('connect', resolve))
-    return { srv, clientSock, serverSock }
+  const heldSize = 24 << 20
+  for (const options of [undefined, { useRecords: false }]) {
+    const label = options ? JSON.stringify(options) : 'defaults'
+    const ser = new JsonSerializer({ options, namespace: `tcp-held-${process.pid}` })
+    const reference = new JsonSerializer({ options })
+    const pair = await openTcpPair()
+    try {
+      // Receiver stalls (paused) while a held direct write is pending and the
+      // same serializer is reused for another value of the same size. Once
+      // the receiver resumes, every byte must still be the original frame.
+      const received = collectSocketBytes(pair.server)
+      const value = { id: 1, data: deterministicBytes(heldSize, `held-pending-${label}`) }
+      const reuseValue = { id: 2, data: deterministicBytes(heldSize, `held-pending-reuse-${label}`) }
+      const expected = asBuffer(reference.serialize(value))
+      const writeP = JsonSerializer.createFrameStream(ser, pair.client).write(value)
+      writeP.catch(() => {})
+      assertWritePending(pair.client, `${label}: held write`)
+      const reused = ser.serialize(reuseValue)
+      assert.ok(!(reused instanceof Error), `${label}: serializer reuse failed (${reused})`)
+      assertWritePending(pair.client, `${label}: held write after reuse`)
+      pair.server.resume()
+      await withTimeout(writeP, 15000, `${label}: held TCP write settles`)
+      pair.client.end()
+      await waitForSocketEnd(pair.server, `${label}: held TCP receiver end`)
+      assertSameBytes(received.bytes(), expected, `${label}: held TCP frame bytes`)
+    } finally {
+      await closeTcpPair(pair)
+      ser.destroy()
+      reference.destroy()
+    }
   }
-  try {
-    // Receiver stalls (paused) while writes are started without awaiting and
-    // the same serializer is reused for other values. Once the receiver
-    // resumes, every frame must still carry its original bytes.
-    const { srv, clientSock, serverSock } = await connectPair()
-    const values = [
-      { id: 1, data: deterministicBytes(70000, 'held-1') },
-      { id: 2, data: deterministicBytes(200000, 'held-2') },
-      { id: 3, data: deterministicBytes(1048576, 'held-3') },
-      { id: 4, data: deterministicBytes(1048576, 'held-4') }
-    ]
-    const clientFs = JsonSerializer.createFrameStream(ser, clientSock)
-    const serverFs = JsonSerializer.createFrameStream(ser, serverSock)
-    serverSock.pause()
-    const writes = []
-    for (const v of values) {
-      writes.push(clientFs.write(v))
-      for (let i = 0; i < 3; i++) {
-        const round = ser.deserialize(ser.serialize({ churn: i, data: deterministicBytes(4096, 'held-churn') }))
-        assert.strictEqual(round.churn, i)
-      }
-    }
-    const readP = serverFs.readV(values.length)
-    serverSock.resume()
-    await withTimeout(Promise.all(writes), 10000, 'held TCP writes settle')
-    const got = await withTimeout(readP, 10000, 'held TCP reads')
-    assert.strictEqual(got.length, values.length)
-    for (let i = 0; i < values.length; i++) {
-      assert.strictEqual(got[i].id, values[i].id)
-      assert.ok(Buffer.from(got[i].data).equals(values[i].data), `held TCP write ${i} bytes changed`)
-    }
-    clientSock.destroy()
-    serverSock.destroy()
-    await new Promise((r) => srv.close(r))
 
+  const ser = new JsonSerializer({ namespace: `tcp-held-${process.pid}` })
+  try {
     // Destroying the socket while a write is pending settles it (see below)
     // and leaves the serializer usable.
-    const p2 = await connectPair()
-    const fs2 = JsonSerializer.createFrameStream(ser, p2.clientSock)
-    JsonSerializer.createFrameStream(ser, p2.serverSock)
-    p2.serverSock.pause()
-    const doomed = fs2.write({ data: deterministicBytes(33554432, 'held-doomed') })
-    p2.clientSock.destroy()
-    // The write must settle promptly: Node 26 reports the cancellation as an
-    // error, while Node 20 completes the pending callback successfully when
-    // the socket is destroyed. Either way the held lease is released.
-    const settled = await withTimeout(
-      doomed.then(() => 'resolved', (err) => err),
-      10000,
-      'destroyed-socket write settles'
-    )
-    assert.ok(settled === 'resolved' || settled instanceof Error, `unexpected write outcome: ${settled}`)
-    p2.serverSock.destroy()
-    await new Promise((r) => p2.srv.close(r))
+    const p2 = await openTcpPair()
+    try {
+      const fs2 = JsonSerializer.createFrameStream(ser, p2.client)
+      JsonSerializer.createFrameStream(ser, p2.server)
+      p2.server.pause()
+      const doomed = fs2.write({ data: deterministicBytes(33554432, 'held-doomed') })
+      assertWritePending(p2.client, 'destroyed-socket write')
+      p2.client.destroy()
+      // The write must settle promptly: Node 26 reports the cancellation as an
+      // error, while Node 20 completes the pending callback successfully when
+      // the socket is destroyed. Either way the held lease is released.
+      const settled = await withTimeout(
+        doomed.then(() => 'resolved', (err) => err),
+        10000,
+        'destroyed-socket write settles'
+      )
+      assert.ok(settled === 'resolved' || settled instanceof Error, `unexpected write outcome: ${settled}`)
+    } finally {
+      await closeTcpPair(p2)
+    }
     assert.deepStrictEqual(ser.deserialize(ser.serialize({ ok: true })), { ok: true })
 
     // The same reuse while a write is pending with map fallback options.
     const mapSer = new JsonSerializer({ options: { useRecords: false, mapsAsObjects: false }, namespace: `tcp-held-map-${process.pid}` })
     try {
-      const p3 = await connectPair()
+      const p3 = await openTcpPair()
       try {
         const values = [
-          new Map([['id', 1], ['data', deterministicBytes(200000, 'held-map-1')]]),
+          new Map([['id', 1], ['data', deterministicBytes(heldSize, 'held-map-1')]]),
           new Map([['id', 2], ['data', deterministicBytes(300000, 'held-map-2')]])
         ]
-        const clientFs = JsonSerializer.createFrameStream(mapSer, p3.clientSock)
-        const serverFs = JsonSerializer.createFrameStream(mapSer, p3.serverSock)
-        p3.serverSock.pause()
+        const clientFs = JsonSerializer.createFrameStream(mapSer, p3.client)
+        const serverFs = JsonSerializer.createFrameStream(mapSer, p3.server)
+        p3.server.pause()
         const writes = values.map((value) => clientFs.write(value))
+        assertWritePending(p3.client, 'held map write')
         for (let i = 0; i < 3; i++) {
           const round = mapSer.deserialize(mapSer.serialize(new Map([['churn', i], ['data', deterministicBytes(4096, 'held-map-churn')]])))
           assert.ok(round instanceof Map)
@@ -937,9 +1013,9 @@ async function testTcpHeldWriteStallReuse () {
           assert.ok(Buffer.from(round.get('data')).equals(deterministicBytes(4096, 'held-map-churn')))
         }
         const readP = serverFs.readV(values.length)
-        p3.serverSock.resume()
-        await withTimeout(Promise.all(writes), 10000, 'held map TCP writes settle')
-        const got = await withTimeout(readP, 10000, 'held map TCP reads')
+        p3.server.resume()
+        await withTimeout(Promise.all(writes), 15000, 'held map TCP writes settle')
+        const got = await withTimeout(readP, 15000, 'held map TCP reads')
         assert.strictEqual(got.length, values.length)
         for (let i = 0; i < values.length; i++) {
           assert.ok(got[i] instanceof Map)
@@ -947,15 +1023,65 @@ async function testTcpHeldWriteStallReuse () {
           assert.ok(Buffer.from(got[i].get('data')).equals(values[i].get('data')), `held map TCP write ${i} bytes changed`)
         }
       } finally {
-        p3.clientSock.destroy()
-        p3.serverSock.destroy()
-        await new Promise((r) => p3.srv.close(r))
+        await closeTcpPair(p3)
       }
     } finally {
       mapSer.destroy()
     }
   } finally {
     ser.destroy()
+  }
+}
+
+async function testTcpDestroyBetweenPendingWrites () {
+  const size = 24 << 20
+  for (const options of [undefined, { useRecords: false }]) {
+    const label = options ? JSON.stringify(options) : 'defaults'
+    const ser = new JsonSerializer({ options, namespace: `tcp-destroy-${process.pid}` })
+    const reference = new JsonSerializer({ options })
+    const pairA = await openTcpPair()
+    let pairB = null
+    try {
+      const receivedA = collectSocketBytes(pairA.server)
+      const valueA = { id: 1, data: deterministicBytes(size, `destroy-a-${label}`) }
+      const valueB = { id: 2, data: deterministicBytes(size, `destroy-b-${label}`) }
+      const valueC = { id: 3, data: deterministicBytes(size, `destroy-c-${label}`) }
+      const expectedA = asBuffer(reference.serialize(valueA))
+      const expectedB = asBuffer(reference.serialize(valueB))
+
+      const writeA = JsonSerializer.createFrameStream(ser, pairA.client).write(valueA)
+      writeA.catch(() => {})
+      assertWritePending(pairA.client, `${label}: first destroy write`)
+      ser.destroy()
+
+      pairB = await openTcpPair()
+      const receivedB = collectSocketBytes(pairB.server)
+      const writeB = JsonSerializer.createFrameStream(ser, pairB.client).write(valueB)
+      writeB.catch(() => {})
+      assertWritePending(pairB.client, `${label}: second destroy write`)
+
+      pairA.server.resume()
+      await withTimeout(writeA, 15000, `${label}: first destroy write settles`)
+      pairA.client.end()
+      await waitForSocketEnd(pairA.server, `${label}: first destroy receiver end`)
+      assertSameBytes(receivedA.bytes(), expectedA, `${label}: first destroy frame bytes`)
+      assertWritePending(pairB.client, `${label}: second destroy write after first completed`)
+
+      const third = ser.serialize(valueC)
+      assert.ok(!(third instanceof Error), `${label}: third serialize failed (${third})`)
+      assertWritePending(pairB.client, `${label}: second destroy write after third serialize`)
+
+      pairB.server.resume()
+      await withTimeout(writeB, 15000, `${label}: second destroy write settles`)
+      pairB.client.end()
+      await waitForSocketEnd(pairB.server, `${label}: second destroy receiver end`)
+      assertSameBytes(receivedB.bytes(), expectedB, `${label}: second destroy frame bytes`)
+    } finally {
+      await closeTcpPair(pairA)
+      if (pairB) await closeTcpPair(pairB)
+      ser.destroy()
+      reference.destroy()
+    }
   }
 }
 
@@ -1252,21 +1378,15 @@ function testForeignSerializerOwnsFrameBytes () {
 }
 
 async function testChunkInExtraCoreWhileWriting () {
-  const srv = net.createServer((sock) => {
-    sock.on('error', () => {})
-    sock.pause()
-  })
-  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-  const client = net.connect({ port: srv.address().port, host: '127.0.0.1' })
-  client.on('error', () => {})
-  await new Promise((resolve) => client.once('connect', resolve))
   const ser = new JsonSerializer({ options: { useRecords: false, mapsAsObjects: true }, namespace: `extra-core-${process.pid}-${Date.now()}` })
   const plain = new JsonSerializer({ options: { useRecords: false } })
+  const pair = await openTcpPair()
   let pending
   try {
-    const fs = JsonSerializer.createFrameStream(ser, client)
+    pair.server.pause()
+    const fs = JsonSerializer.createFrameStream(ser, pair.client)
     pending = fs.write({ d: deterministicBytes(30 << 20, 'extra-core-write') }).catch(() => {})
-    await new Promise((resolve) => setImmediate(resolve))
+    assertWritePending(pair.client, 'extra-core write')
     const frames = Array.from({ length: 12 }, (_, i) =>
       Buffer.from(plain.serialize({ i: i + 1, d: Buffer.alloc(3000, i + 1) })))
     const bundle = Buffer.concat(frames)
@@ -1278,8 +1398,7 @@ async function testChunkInExtraCoreWhileWriting () {
       assert.ok(Buffer.from(got[i].d).every((b) => b === i + 1), `bundle frame ${i} changed`)
     }
   } finally {
-    client.destroy()
-    srv.close()
+    await closeTcpPair(pair)
     if (pending) await withTimeout(pending, 10000, 'extra-core write settles')
     ser.destroy()
     plain.destroy()
@@ -1348,6 +1467,7 @@ async function main () {
   await testNodeBlockFrameStream()
   await testTcpLoopbackSockets()
   await testTcpHeldWriteStallReuse()
+  await testTcpDestroyBetweenPendingWrites()
   testRecordsFallbackRewriteAndNested()
   testMapFallbackNestedCalls()
   await testManyFramesPerChunk()
