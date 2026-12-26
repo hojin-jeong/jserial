@@ -215,8 +215,8 @@ impl<'a> Enc<'a> {
 
     /// Reserve `extra` output bytes plus the most that the tape from word `i` on
     /// can add: 5 bytes per word, 4 more per float, and the string and binary
-    /// bytes. Tokens that can exceed this call it again, so the output never
-    /// has to double a large buffer.
+    /// bytes. Tokens that can exceed this call it again once the output holds
+    /// `LARGE_BUFFER`, so a large buffer never has to double.
     #[inline]
     fn room(&mut self, i: usize, extra: usize) -> R<()> {
         let rest = ((self.w.len() - i) * 5)
