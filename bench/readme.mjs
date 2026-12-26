@@ -634,10 +634,10 @@ async function keptStreamPair(ctx, kind, action) {
     }
 }
 
-function recordsPair(ctx, operation, value) {
+function recordsPair(ctx, operation, value, options = { useRecords: true }) {
     return jserialPair(ctx, operation, value, (Cls) => new Cls({
         namespace: `bench-records-${process.pid}`,
-        options: { useRecords: true }
+        options: { ...options }
     }))
 }
 
@@ -709,16 +709,16 @@ function floatsPair(ctx, intFirst) {
     return jserialPair(ctx, 'deserialize', value)
 }
 
-async function recordsFrameReadPair(ctx) {
+async function recordsFrameReadPair(ctx, options = { useRecords: true }) {
     const msgs = ctx.data.en.slice(0, 8)
     const makeSide = async (Cls) => {
-        const writer = new Cls({ options: { useRecords: true } })
+        const writer = new Cls({ options: { ...options } })
         const captureStream = new MemoryStream(true)
         const writeFrame = Cls.createFrameStream(writer, captureStream)
         await writeFrame.writeV(msgs)
         const chunk = Buffer.concat(captureStream.chunks)
         writer.destroy()
-        const serializer = new Cls({ options: { useRecords: true } })
+        const serializer = new Cls({ options: { ...options } })
         const stream = new MemoryStream(false)
         const frame = Cls.createFrameStream(serializer, stream)
         return { serializer, stream, frame, chunk }
@@ -799,17 +799,21 @@ async function tcpWritePair(ctx, size, writesPerRound) {
         assert.deepStrictEqual(await read, [value])
         readerSerializer.destroy()
     }
-    const makeTimerFor = (side) => makeTimer(() => ({
-        run: async () => {
-            const { socket, frame } = await side.connect()
-            try {
-                for (let i = 0; i < writesPerRound; i++) await frame.write(value)
-            } finally {
-                socket.destroy()
-            }
-        },
-        done: () => { side.chunks.length = 0 }
-    }), true)
+    // Connecting and destroying the socket happen outside the measured span:
+    // only the writes themselves are timed, on a freshly connected socket.
+    const makeTimerFor = (side) => async () => {
+        const { socket, frame } = await side.connect()
+        const start = performance.now()
+        let ms
+        try {
+            for (let i = 0; i < writesPerRound; i++) await frame.write(value)
+        } finally {
+            ms = performance.now() - start
+            socket.destroy()
+            side.chunks.length = 0
+        }
+        return ms
+    }
     return {
         base: makeTimerFor(sides[0]),
         cand: makeTimerFor(sides[1]),
@@ -859,6 +863,13 @@ const CHECK_CASES = [
     { id: 'records-serialize-binary', trials: 5, setup: (ctx) => recordsPair(ctx, 'serialize', { d: randomBytes(65536) }) },
     { id: 'records-deserialize-binary', trials: 5, setup: (ctx) => recordsPair(ctx, 'deserialize', { d: randomBytes(65536) }) },
     { id: 'records-frame-read', async: true, trials: 5, setup: (ctx) => recordsFrameReadPair(ctx) },
+    { id: 'msgpackr-serialize-small', trials: 5, setup: (ctx) => recordsPair(ctx, 'serialize', ctx.data.small, { useRecords: false }) },
+    { id: 'msgpackr-deserialize-small', trials: 5, setup: (ctx) => recordsPair(ctx, 'deserialize', ctx.data.small, { useRecords: false }) },
+    { id: 'msgpackr-serialize-50', trials: 5, setup: (ctx) => recordsPair(ctx, 'serialize', ctx.data.en.slice(0, 50), { useRecords: false }) },
+    { id: 'msgpackr-deserialize-50', trials: 5, setup: (ctx) => recordsPair(ctx, 'deserialize', ctx.data.en.slice(0, 50), { useRecords: false }) },
+    { id: 'msgpackr-serialize-binary', trials: 5, setup: (ctx) => recordsPair(ctx, 'serialize', { d: randomBytes(65536) }, { useRecords: false }) },
+    { id: 'msgpackr-deserialize-binary', trials: 5, setup: (ctx) => recordsPair(ctx, 'deserialize', { d: randomBytes(65536) }, { useRecords: false }) },
+    { id: 'msgpackr-frame-read', async: true, trials: 5, setup: (ctx) => recordsFrameReadPair(ctx, { useRecords: false }) },
     { id: 'keysets-read-300x2', setup: (ctx) => keysetsReadPair(ctx, 300, 2) },
     { id: 'keysets-read-1000x2', setup: (ctx) => keysetsReadPair(ctx, 1000, 2) },
     { id: 'keysets-read-1000x20', setup: (ctx) => keysetsReadPair(ctx, 1000, 20) },
