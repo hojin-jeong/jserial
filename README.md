@@ -440,17 +440,17 @@ Measured on Node v26.15.0 (`native=false`):
 These cases took longer than in 0.2.8 in at least some measurements on Node.js v26.15.0 on one machine shared with other projects. The ratios compare median times with 0.2.8.
 
 - **Single small values:** Reading one `null`, number, short string, empty array, or small binary took about 1.4 to 2.4 times as long, or 0.04 to 0.26 microseconds more in separate processes. Reading one small object written with a dictionary took about 2.2 to 2.4 times as long, or about 0.2 microseconds more per call.
-- **Many short arrays:** For arrays of `[x, y]` pairs (including rows of pairs) or rows of eight floats, measured writes took 1.06 to 1.23 times as long and reads took 1.09 to 1.32 times as long.
-- **Long arrays with mixed values:** Reading an array with a string followed by 100,000 floats took 1.04 to 1.22 times as long. Alternating floats and integers took 1.08 times as long to read. Writing arrays of repeated strings or mixed types took 1.18 times as long in separate processes.
-- **Long strings:** Writing 20 strings of about 4,000 characters each, made from repeated text, took 1.09 to 1.11 times as long with plain serialization, 1.02 with dictionary serialization, and 1.04 to 1.05 with `FrameStream.writeV()`. `BlockFrameStream.writeV()` took 0.95 times as long for the same input.
+- **Many short arrays:** For arrays of `[x, y]` pairs (including rows of pairs) or rows of eight floats, measured writes took 1.06 to 1.24 times as long and reads took 1.09 to 1.33 times as long.
+- **Long arrays with mixed values:** Reading an array with a string followed by 100,000 floats took 1.04 to 1.24 times as long. Alternating floats and integers took 1.07 to 1.08 times as long to read. Writing arrays of repeated strings or mixed types took 1.15 to 1.18 times as long in separate processes.
+- **Long strings:** Writing 20 strings of about 4,000 characters each, made from repeated text, took 1.09 to 1.11 times as long with plain serialization, 1.02 to 1.03 with dictionary serialization, and 1.04 to 1.09 with `FrameStream.writeV()`. `BlockFrameStream.writeV()` took 0.95 to 0.96 times as long for the same input.
 
 Awaiting a single `FrameStream.write()` at a time with a binary that does not compress gave these results:
 
 | Binary | Loopback TCP | In-memory stream |
 | :--- | :--- | :--- |
 | 8 KB | 0.95 to 1.03 times | 1.35 to 1.37 times |
-| 64 KB | 1.00 to 1.14 times (about 1.1 in the speed check) | 2.7 to 2.9 times |
-| 1 MB | About the same to about 1.1 times | About 2.1 times |
+| 64 KB | 1.00 to 1.14 times (about 1.1 in the speed check) | 2.5 to 2.9 times |
+| 1 MB | About the same to about 1.1 times | 2.0 to 2.1 times |
 
 For 64 KB over loopback TCP, roughly half the extra time in the speed check comes from protecting the frame from later calls on the same serializer until the socket has taken it. 0.2.8 does not protect the frame this way. We did not identify the cause of the remaining extra time. `FrameStream.write()` can avoid copying the frame on a plain, connected Node.js TCP socket with nothing queued. It copies if four writes on the same serializer still need their frames, or when writing to other streams, including TLS sockets and streams on Bun. No change to your code is needed.
 
