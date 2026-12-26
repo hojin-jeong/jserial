@@ -369,8 +369,8 @@ impl<'a> Enc<'a> {
                         .iter()
                         .position(|s| {
                             s.as_ref().is_some_and(|s| match s.cached {
-                                Some(id) => id == n as u32,
-                                None => s.enc == *enc,
+                                Some(id) if id == n as u32 => true,
+                                _ => s.enc == *enc,
                             })
                         });
                     if let Some(slot) = existing_slot {
