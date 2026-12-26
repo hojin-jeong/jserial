@@ -123,12 +123,14 @@ pub(crate) fn define_seq_slot(
     }
     let keys = copy_strings(&sh.keys)?;
     let enc = copy(sh.enc.as_slice())?;
+    let enc_hash = crate::encode::enc_hash(&enc);
     seq_dec.set_slot(
         idx,
         SlotKeys {
             keys,
             enc,
             cached: Some(shape_id),
+            enc_hash,
         },
     )?;
     Ok(())

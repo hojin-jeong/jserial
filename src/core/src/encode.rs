@@ -89,11 +89,22 @@ fn fill_slot(slot: Option<SlotKeys>, enc: &[u8], n: u32) -> R<SlotKeys> {
                 keys: Vec::new(),
                 enc: e,
                 cached: None,
+                enc_hash: 0,
             }
         }
     };
     slot_keys.cached = Some(n);
+    slot_keys.enc_hash = enc_hash(enc);
     Ok(slot_keys)
+}
+
+pub(crate) fn enc_hash(enc: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in enc {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 fn set_slot(slots: &mut [Option<SlotKeys>], slot: usize, enc: &[u8], n: u32) -> R<()> {
@@ -352,10 +363,12 @@ impl<'a> Enc<'a> {
                         (copy(sh.enc.as_slice())?, copy_strings(&sh.keys)?)
                     };
                     let idx = self.dict.shared.len();
+                    let shared_hash = enc_hash(&enc);
                     self.dict.shared.push(SlotKeys {
                         keys,
                         enc: copy(enc.as_slice())?,
                         cached: Some(n as u32),
+                        enc_hash: shared_hash,
                     });
                     self.dict.by_enc.insert(enc, idx);
                     self.shapes.shapes[n].dict_slot = idx as u8;
@@ -363,14 +376,17 @@ impl<'a> Enc<'a> {
                     self.mp.push(0x40 | idx as u8);
                 } else {
                     let enc = &self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc;
+                    let query_hash = enc_hash(enc);
                     let existing_slot = self
                         .dict_enc
                         .slots
                         .iter()
                         .position(|s| {
-                            s.as_ref().is_some_and(|s| match s.cached {
-                                Some(id) if id == n as u32 => true,
-                                _ => s.enc == *enc,
+                            s.as_ref().is_some_and(|s| {
+                                match s.cached {
+                                    Some(id) if id == n as u32 => true,
+                                    _ => s.enc_hash == query_hash && s.enc == *enc,
+                                }
                             })
                         });
                     if let Some(slot) = existing_slot {

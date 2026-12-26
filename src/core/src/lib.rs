@@ -224,10 +224,12 @@ impl InnerCodec {
                 keys.push(copy(key)?);
                 si = end;
             }
+            let enc_hash = crate::encode::enc_hash(&enc);
             slots.push(SlotKeys {
                 keys,
                 enc,
                 cached: None,
+                enc_hash,
             });
         }
         if wi != w.len() || si != s.len() || !self.f.is_empty() || !self.b.is_empty() {

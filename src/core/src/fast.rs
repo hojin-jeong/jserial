@@ -1872,12 +1872,14 @@ unsafe fn fast_loop<const LIMITED: bool>(
                             let idx = (id_byte & 0x3f) as usize;
                             let (w_def, s_def) = (wi, si);
                             let enc = copy(&mp[header_start..q_end])?;
+                            let enc_hash = crate::encode::enc_hash(&enc);
                             let gen = seq_dec.set_slot(
                                 idx,
                                 SlotKeys {
                                     keys: Vec::new(),
                                     enc,
                                     cached: None,
+                                    enc_hash,
                                 },
                             )?;
                             let wide_id = wide_slot_id(true, idx, gen);

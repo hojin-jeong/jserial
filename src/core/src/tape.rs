@@ -165,6 +165,7 @@ pub struct SlotKeys {
     pub keys: Vec<String>,
     pub enc: Vec<u8>,
     pub cached: Option<u32>,
+    pub enc_hash: u64,
 }
 
 #[derive(Clone)]
