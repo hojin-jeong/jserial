@@ -523,6 +523,32 @@ async function testNodeFrameStream () {
     both.destroy()
   }
 
+  // A chunk of several frames can be a binary that the same serializer decoded, so
+  // decoding its first frame can overwrite or detach the others.
+  for (const [options, usePacker] of [[{}, false], [{}, true], [{ copyBuffers: false }, false], [{ copyBuffers: false }, true]]) {
+    for (const size of [300, 70000]) {
+      for (const cut of [0, 3]) {
+        const own = new JsonSerializer({ options })
+        // Reading defaultPacker moves the serializer to msgpackr.
+        const packer = usePacker ? own.defaultPacker : undefined
+        const values = [{ data: Buffer.alloc(size, 1) }, { tag: 'x'.repeat(100) }, { data: Buffer.alloc(size, 2) }]
+        const all = Buffer.concat(values.map((value) => ser.serialize(value)))
+        const outer = ser.serialize(all.subarray(0, all.length - cut))
+        for (const decode of [() => own.deserialize(outer), () => own.deserializeTo(packer, outer)]) {
+          const pt = new PassThrough({ highWaterMark: 4 * 1024 * 1024 })
+          const fs = JsonSerializer.createFrameStream(own, pt)
+          const reads = fs.readV(values.length)
+          pt.write(decode())
+          if (cut) pt.write(all.subarray(all.length - cut))
+          const got = await withTimeout(reads, 5000, 'FrameStream own chunk')
+          assert.ok(isDeepStrictEqual(got, values), `${JSON.stringify(options)} packer ${usePacker}: own chunk with ${size} bytes, cut ${cut}`)
+          pt.destroy()
+        }
+        own.destroy()
+      }
+    }
+  }
+
   // Values of one chunk reach the caller together, so none may be lost to the next.
   for (const options of [{ copyBuffers: false }, { copyBuffers: true }, { copyBuffers: false, useRecords: true }]) {
     const writer = new JsonSerializer({ options })
