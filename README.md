@@ -394,22 +394,22 @@ Ratio is the encoded size as a share of the `JSON.stringify` size.
 
 | Library              |      Size |   Ratio |  Serialize | Deserialize |
 | :------------------- | --------: | ------: | ---------: | ----------: |
-| JSON.stringify       |  441,753 B | 100.00% |    0.60 ms |     1.58 ms |
-| Msgpackr             |  179,234 B |  40.57% |    0.91 ms |     0.45 ms |
-| JSON + Gzip          |   40,986 B |   9.28% |    2.75 ms |     1.86 ms |
-| JSON + Brotli        |   15,154 B |   3.43% |  720.13 ms |     2.05 ms |
-| JSON + Zstd (Native) |   19,170 B |   4.34% |    1.01 ms |     1.80 ms |
-| JSON + Inflate       |   40,974 B |   9.28% |    2.67 ms |     1.83 ms |
+| JSON.stringify       |  441,753 B | 100.00% |    0.57 ms |     1.57 ms |
+| Msgpackr             |  179,234 B |  40.57% |    0.92 ms |     0.47 ms |
+| JSON + Gzip          |   40,986 B |   9.28% |    2.77 ms |     1.96 ms |
+| JSON + Brotli        |   15,154 B |   3.43% |  706.76 ms |     1.89 ms |
+| JSON + Zstd (Native) |   19,170 B |   4.34% |    0.94 ms |     1.72 ms |
+| JSON + Inflate       |   40,974 B |   9.28% |    2.82 ms |     1.78 ms |
 | **jserial**          |   64,422 B |  14.58% |    0.90 ms |     0.42 ms |
-| **jserial (view)**   |   64,422 B |  14.58% |    0.90 ms |     0.45 ms |
+| **jserial (view)**   |   64,422 B |  14.58% |    0.92 ms |     0.45 ms |
 
 ### Node.js (`msgpackr-extract` disabled, `isNativeAccelerationEnabled: false`)
 
 | Library              |      Size |   Ratio |  Serialize | Deserialize |
 | :------------------- | --------: | ------: | ---------: | ----------: |
-| Msgpackr             |  179,234 B |  40.57% |    0.93 ms |     0.79 ms |
-| **jserial**          |   64,422 B |  14.58% |    0.91 ms |     0.42 ms |
-| **jserial (view)**   |   64,422 B |  14.58% |    0.95 ms |     0.46 ms |
+| Msgpackr             |  179,234 B |  40.57% |    0.92 ms |     0.77 ms |
+| **jserial**          |   64,422 B |  14.58% |    0.92 ms |     0.42 ms |
+| **jserial (view)**   |   64,422 B |  14.58% |    0.91 ms |     0.44 ms |
 
 ### BlockFrameStream vs FrameStream (1000 msgs)
 
@@ -417,18 +417,18 @@ Measured on Node v26.15.0 (`native=true`):
 
 | Metric | FrameStream | BlockFrameStream |
 | :--- | ---: | ---: |
-| Write (1000 msgs) | 1.11 ms | **0.37 ms** (2.96x faster) |
-| `readV(1000)` | 0.71 ms | **0.23 ms** (3.15x faster) |
-| `read()` × 1000 | 0.77 ms | **0.28 ms** (2.80x faster) |
+| Write (1000 msgs) | 1.15 ms | **0.38 ms** (3.01x faster) |
+| `readV(1000)` | 0.69 ms | **0.23 ms** (2.99x faster) |
+| `read()` × 1000 | 0.73 ms | **0.28 ms** (2.63x faster) |
 | Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
 
 Measured on Node v26.15.0 (`native=false`):
 
 | Metric | FrameStream | BlockFrameStream |
 | :--- | ---: | ---: |
-| Write (1000 msgs) | 1.14 ms | **0.37 ms** (3.06x faster) |
-| `readV(1000)` | 0.67 ms | **0.23 ms** (2.92x faster) |
-| `read()` × 1000 | 0.71 ms | **0.28 ms** (2.54x faster) |
+| Write (1000 msgs) | 1.17 ms | **0.38 ms** (3.06x faster) |
+| `readV(1000)` | 0.67 ms | **0.29 ms** (2.34x faster) |
+| `read()` × 1000 | 0.72 ms | **0.29 ms** (2.51x faster) |
 | Wire size per message | 141.6 B | **26.3 B** (81.4% smaller) |
 
 ### Data that is slower than 0.2.8
