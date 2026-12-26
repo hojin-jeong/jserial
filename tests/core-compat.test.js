@@ -951,27 +951,24 @@ async function testWideRecordSlotWrapAndHostHoles (Old, Candidate) {
     const context = 'feature=hostBinaryHoles mode=normal'
     const serializer = new Candidate({ options: { copyBuffers: true } })
     try {
-      const ab = new ArrayBuffer(8000, { maxByteLength: 16000 })
+      const ab = new ArrayBuffer(20000, { maxByteLength: 40000 })
       const u = Buffer.from(ab)
       u.fill(5)
-      let failure = null
-      try {
-        const frame = serializer.serialize({
-          bin: u,
-          get x () {
-            ab.resize(4100)
-            return 1
-          },
-        })
-        if (frame instanceof Error) failure = frame
-      } catch (err) {
-        failure = err
+      const shrunk = serializer.serialize({
+        bin: u,
+        get x () {
+          ab.resize(4100)
+          return 1
+        },
+      })
+      if (shrunk instanceof Error) throw shrunk
+      const wanted = { bin: Buffer.alloc(20000, 5), x: 1 }
+      for (const [label, Lib] of [['candidate', Candidate], ['old', Old]]) {
+        checks++
+        const issue = compareValues(new Lib().deserialize(Buffer.from(shrunk)), wanted)
+        if (issue) fail(`${context} shrunk-source ${label}-reader`, issue)
       }
-      checks++
-      if (!failure || !(failure instanceof Error) || !/binary source changed/.test(failure.message)) {
-        fail(context, `expected explicit binary failure, got ${failure ? valueText(failure) : 'success'}`)
-      }
-      const follow = { after: 1, bin: Buffer.alloc(5000, 0x3c), s: 'ok' }
+      const follow = { after: 1, bin: Buffer.alloc(20000, 0x3c), s: 'ok' }
       const frame = serializer.serialize(follow)
       if (frame instanceof Error) {
         fail(`${context} follow-up`, `serialize returned ${frame.name}: ${frame.message}`)
@@ -1340,12 +1337,12 @@ async function readFrameValue (ReaderLib, wire, context) {
 }
 
 async function testHostBinaryWriteSources (Candidate, Old) {
-  const backing = Buffer.alloc(18000, 0)
+  const backing = Buffer.alloc(40000, 0)
   for (let i = 0; i < backing.length; i++) backing[i] = (i * 53 + 11) & 0xff
   const snapshot = Buffer.from(backing)
-  const below = backing.subarray(13, 13 + 4095)
-  const first = backing.subarray(101, 101 + 4096)
-  const second = backing.subarray(5003, 5003 + 4097)
+  const below = backing.subarray(13, 13 + 16383)
+  const first = backing.subarray(101, 101 + 16384)
+  const second = backing.subarray(5003, 5003 + 16385)
   const value = {
     short: below,
     first,
@@ -1516,9 +1513,9 @@ function rawBytes (value) {
 
 async function testHostBinaryDeferredCopies (Old, Candidate) {
   const makeCases = () => [
-    ['buffer-below', () => Buffer.alloc(4095, 1)],
-    ['buffer-at', () => Buffer.alloc(4096, 1)],
-    ['buffer-above', () => Buffer.alloc(8192, 1)],
+    ['buffer-small', () => Buffer.alloc(4096, 1)],
+    ['buffer-below', () => Buffer.alloc(16383, 1)],
+    ['buffer-at', () => Buffer.alloc(16384, 1)],
     ['u8-above', () => new Uint8Array(8192).fill(1)],
     ['u16-above', () => new Uint16Array(2048).fill(1)],
   ]
@@ -1631,6 +1628,105 @@ async function testHostBinaryDeferredCopies (Old, Candidate) {
       } catch (err) {
         checks++
         fail(context, `${err && err.name}: ${err && err.message}`)
+      }
+    }
+  }
+}
+
+// Getters may refill one buffer: every binary keeps the bytes it had when it
+// was read, also when it ends up in the middle of the output.
+async function testRefilledBuffers (Old, Candidate) {
+  const libs = [['candidate', Candidate], ['old', Old]]
+  for (const size of [1024, 4096, 16383, 16384, 65536]) {
+    const scratch = Buffer.alloc(size)
+    const filled = (i) => Buffer.alloc(size, i)
+    const text = 'x'.repeat(3000)
+    const values = [
+      ['rows', () => [1, 2, 3].map((i) => ({ get p () { return scratch.fill(i) } })),
+        [1, 2, 3].map((i) => ({ p: filled(i) }))],
+      ['fields', () => ({
+        get a () { return scratch.fill(1) },
+        get b () { return scratch.fill(2) },
+        get c () { return scratch.fill(3) },
+      }), { a: filled(1), b: filled(2), c: filled(3) }],
+      ['last', () => ({
+        id: 7,
+        get p () { return scratch.fill(4) },
+        get after () { scratch.fill(9); return 'z' },
+      }), { id: 7, p: filled(4), after: 'z' }],
+      ['longPrefix', () => ({
+        text,
+        small: Buffer.alloc(100, 5),
+        get p () { return scratch.fill(6) },
+        get end () { scratch.fill(9); return [1, 'z'] },
+      }), { text, small: Buffer.alloc(100, 5), p: filled(6), end: [1, 'z'] }],
+    ]
+    for (const [name, make, expected] of values) {
+      const context = `feature=refilledBuffer size=${size} value=${name}`
+      const verify = (surface, label, got) => {
+        checks++
+        const issue = got instanceof Error ? got.message : compareValues(got, expected)
+        if (issue) fail(`${context} surface=${surface} reader=${label}`, issue)
+      }
+      const namespace = nextNamespace('refilled')
+      const created = []
+      const open = (Lib, options) => {
+        const instance = new Lib({ ...options, options: { copyBuffers: true } })
+        created.push(instance)
+        return instance
+      }
+      try {
+        const plain = Buffer.from(open(Candidate).serialize(make()))
+        for (const [label, Lib] of libs) verify('serialize', label, open(Lib).deserialize(plain))
+        // The first write also saves new structures.
+        const writer = open(Candidate, { namespace })
+        const frames = [1, 2].map(() => Buffer.from(writer.serializeWithDictionary(make())))
+        for (const [label, Lib] of libs) {
+          const reader = open(Lib, { namespace })
+          // 0.2.8 returns a Uint8Array for a Buffer on the read that loads structures.
+          if (Lib === Old) reader.deserializeWithDictionary(frames[0])
+          for (const frame of frames) verify('dictionary', label, reader.deserializeWithDictionary(frame))
+        }
+        const single = await writeFrameValue(Candidate, make(), `${context} FrameStream`)
+        for (const [label, Lib] of libs) {
+          verify('FrameStream', label, await readFrameValue(Lib, single, `${context} FrameStream`))
+        }
+        {
+          const { sink, chunks } = makeChunkSink()
+          const frameStream = Candidate.createFrameStream(open(Candidate), sink)
+          created.push(frameStream)
+          await withTimeout(frameStream.writeV([make(), make()]), 5000, `${context} FrameStream.writeV`)
+          const batchWire = Buffer.concat(chunks)
+          for (const [label, Lib] of libs) {
+            const receive = new PassThrough({ highWaterMark: 1 << 20 })
+            const frameReadStream = Lib.createFrameStream(open(Lib), receive)
+            created.push(frameReadStream, receive)
+            receive.write(batchWire)
+            for (let i = 0; i < 2; i++) {
+              verify('FrameStream.writeV', label, await withTimeout(frameReadStream.read(), 5000, `${context} FrameStream.writeV read`))
+            }
+          }
+        }
+        for (const batch of [false, true]) {
+          const { sink, chunks } = makeChunkSink()
+          const block = Candidate.createBlockFrameStream(sink, { blockSize: 1 << 20, flushInterval: 0 })
+          created.push(block)
+          if (batch) await withTimeout(block.writeV([make(), make()]), 5000, `${context} writeV`)
+          else for (let i = 0; i < 2; i++) await withTimeout(block.write(make()), 5000, `${context} write`)
+          await withTimeout(block.flush(), 5000, `${context} flush`)
+          for (const [label, Lib] of libs) {
+            await readBlockWire(Lib, Buffer.concat(chunks), [expected, expected],
+              `${context} surface=BlockFrameStream batch=${batch} reader=${label}`)
+          }
+        }
+      } catch (err) {
+        checks++
+        fail(context, `${err && err.name}: ${err && err.message}`)
+      } finally {
+        for (const instance of created) {
+          try { if (typeof instance.destroy === 'function') instance.destroy() } catch {}
+        }
+        cleanupNamespace(namespace)
       }
     }
   }
@@ -6129,34 +6225,57 @@ function testDictionarySameInstance (Old, Candidate) {
   compareDictionaryScenarios('feature=dictionarySameInstance', expected, actual)
 }
 
+// `failNext()` leaves the core no free memory for the next dictionary write.
+// Callers first warm up with a plain string so `mp` already has capacity: the
+// write then adds its structures and fails only when allocating the
+// compressed frame's output buffer. Keeping that full core in use is
+// essential: its full memory would otherwise make the serializer drop the
+// core and hide a missing rollback.
+function withFailingDictionaryWrite (run) {
+  const savedCreate = Core.createInstance
+  const savedIsSpent = Core.isSpent
+  Core.isSpent = Core.isTrapped
+  let armed = false
+  Core.createInstance = function (...args) {
+    const core = savedCreate.apply(this, args)
+    const original = core.exp
+    core.exp = {
+      ...original,
+      js_encode_with_dict (...callArgs) {
+        if (armed) {
+          armed = false
+          let pages = 65536 - original.memory.buffer.byteLength / 65536
+          while (pages >= 1) {
+            try {
+              original.memory.grow(pages)
+              pages = 65536 - original.memory.buffer.byteLength / 65536
+            } catch {
+              pages = pages >>> 1
+            }
+          }
+        }
+        return original.js_encode_with_dict(...callArgs)
+      },
+    }
+    return core
+  }
+  try {
+    return run(() => { armed = true })
+  } finally {
+    Core.createInstance = savedCreate
+    Core.isSpent = savedIsSpent
+  }
+}
+
 function testDictionaryFailedWriteFreshReaders (Old, Candidate) {
+  withFailingDictionaryWrite((failNext) => runDictionaryFailedWrite(Old, Candidate, failNext))
+}
+
+function runDictionaryFailedWrite (Old, Candidate, failNext) {
   const context = 'feature=dictionaryFailedWrite'
   const namespace = nextNamespace('dict-failed-write')
   const created = []
-  const savedCreate = Core.createInstance
-  const savedRelease = Core.releaseInstance
-  let failCompress = false
   try {
-    Core.createInstance = function (...args) {
-      const core = savedCreate.apply(this, args)
-      const original = core.exp
-      const wrapped = {}
-      for (const key of Object.keys(original)) {
-        if (key === 'js_encode_finish') {
-          wrapped[key] = function (...callArgs) {
-            if (failCompress) {
-              failCompress = false
-              return 12
-            }
-            return original[key](...callArgs)
-          }
-        } else {
-          wrapped[key] = original[key]
-        }
-      }
-      core.exp = wrapped
-      return core
-    }
     const make = (Lib) => {
       const instance = new Lib({ namespace, options: { copyBuffers: true } })
       created.push(instance)
@@ -6169,16 +6288,26 @@ function testDictionaryFailedWriteFreshReaders (Old, Candidate) {
       fail(`${context} seed`, seed.message)
       return
     }
-    failCompress = true
+    const warm = writer.serializeWithDictionary('x'.repeat(4096))
+    checks++
+    if (warm instanceof Error) {
+      fail(`${context} warmup`, warm.message)
+      return
+    }
+    failNext()
     let failed
     try {
-      failed = writer.serializeWithDictionary({ title: 't', blob: Buffer.alloc(5000) })
+      failed = writer.serializeWithDictionary({ title: 't', blob: Buffer.alloc(1 << 20) })
     } catch (err) {
       failed = err
     }
     checks++
     if (!(failed instanceof Error)) {
       fail(`${context} failed-write`, `expected an Error, got ${valueText(failed)}`)
+      return
+    }
+    if (failed.message !== 'Serialization failed') {
+      fail(`${context} failed-write-clean`, `expected clean Serialization failed, got ${failed.name}: ${failed.message}`)
       return
     }
     const next = writer.serializeWithDictionary({ title: 'small', blob: 7 })
@@ -6204,8 +6333,6 @@ function testDictionaryFailedWriteFreshReaders (Old, Candidate) {
       }
     }
   } finally {
-    Core.createInstance = savedCreate
-    if (savedRelease !== undefined) Core.releaseInstance = savedRelease
     for (const instance of created) {
       try { if (typeof instance.destroy === 'function') instance.destroy() } catch {}
     }
@@ -6214,6 +6341,10 @@ function testDictionaryFailedWriteFreshReaders (Old, Candidate) {
 }
 
 function testDictionaryFullStructures (Old, Candidate) {
+  withFailingDictionaryWrite((failNext) => runDictionaryFullStructures(Old, Candidate, failNext))
+}
+
+function runDictionaryFullStructures (Old, Candidate, failNext) {
   const mk = (i) => {
     const o = {}
     o['k' + i] = i
@@ -6305,8 +6436,8 @@ function testDictionaryFullStructures (Old, Candidate) {
     readFresh(Candidate, mixedNamespace, knownFrame, knownValue, 'feature=dictionaryFull known-after-mixed candidate-reader')
     readFresh(Old, mixedNamespace, knownFrame, knownValue, 'feature=dictionaryFull known-after-mixed old-reader')
 
-    // A value that adds new structures and then fails while filling host
-    // binary holes must not poison the next value for fresh readers.
+    // A value that adds new structures and then fails must not poison the next
+    // value for fresh readers.
     const failedNamespace = nextNamespace('dict-full-failed')
     namespaces.push(failedNamespace)
     const failedSeed = make(Candidate, failedNamespace)
@@ -6315,27 +6446,22 @@ function testDictionaryFullStructures (Old, Candidate) {
       if (frame === null) return
     }
     const failedWriter = make(Candidate, failedNamespace)
-    const ab = new ArrayBuffer(8000, { maxByteLength: 16000 })
-    const bytes = Buffer.from(ab)
-    bytes.fill(5)
-    let didFail = false
+    const warmFrame = serializeExpected(failedWriter, 'x'.repeat(4096), 'feature=dictionaryFull warmup')
+    if (warmFrame === null) return
+    failNext()
+    let failMessage = ''
     try {
-      const result = failedWriter.serializeWithDictionary({
-        fresh1: 1,
-        fresh2: 2,
-        bin: bytes,
-        get x () {
-          ab.resize(4100)
-          return 1
-        },
-      })
-      didFail = result instanceof Error
+      const result = failedWriter.serializeWithDictionary({ fresh1: 1, fresh2: 2, bin: Buffer.alloc(1 << 20, 5) })
+      if (result instanceof Error) failMessage = result.message
     } catch (err) {
-      didFail = err instanceof Error
+      if (err instanceof Error) failMessage = err.message
     }
     checks++
-    if (!didFail) fail('feature=dictionaryFull failed-value', 'expected serializeWithDictionary to fail')
-    const recovered = { fresh1: 7, fresh2: 8 }
+    if (failMessage !== 'Serialization failed') {
+      fail('feature=dictionaryFull failed-value', failMessage ? `expected clean Serialization failed, got ${failMessage}` : 'expected serializeWithDictionary to fail')
+      return
+    }
+    const recovered = { fresh1: 7, fresh2: 8, bin: 7 }
     const recoveredFrame = serializeExpected(failedWriter, recovered, 'feature=dictionaryFull recovered-value')
     if (recoveredFrame === null) return
     readFresh(Candidate, failedNamespace, recoveredFrame, recovered, 'feature=dictionaryFull recovered-value candidate-reader')
@@ -8124,6 +8250,7 @@ async function main () {
   await testWideReadWriteIntegration(Old, Candidate)
   await testHostBinaryWriteSources(Candidate, Old)
   await testHostBinaryDeferredCopies(Old, Candidate)
+  await testRefilledBuffers(Old, Candidate)
   testDamagedExtensionData()
   await testConstructorTiers(Old, Candidate)
   await testWideRawFrames(Old, Candidate)

@@ -61,7 +61,8 @@ impl InnerCodec {
 
     /// Compress `self.mp` into a jserial frame in `self.out` (`out_start`, `out_len`).
     pub fn compress_mp_frame(&mut self) -> R<()> {
-        let src_len = self.mp.len();
+        let around = self.around.take();
+        let src_len = around.map_or(self.mp.len(), |from| self.b.len() - from);
         if src_len == 0 {
             return Err(E_LZ4);
         }
@@ -73,27 +74,29 @@ impl InnerCodec {
             self.w = Vec::new();
             self.f = Vec::new();
             self.s = Vec::new();
-            self.b = Vec::new();
+            if around.is_none() {
+                self.b = Vec::new();
+            } else {
+                self.mp = Vec::new();
+            }
         }
         self.ensure_out_len(bound)?;
-        let (start, total) = lz4::compress_frame_into(&self.mp, &mut self.out)?;
+        let src = match around {
+            Some(from) => &self.b[from..],
+            None => &self.mp[..],
+        };
+        let (start, total) = lz4::compress_frame_into(src, &mut self.out)?;
         self.out_start = start;
         self.out_len = total;
         Ok(())
     }
 
     /// Encode the current tape lanes into a jserial frame in `self.out`.
-    /// Returns whether dictionary encoding added shared structures. When the
-    /// tape has host-filled binary holes, `aux` lists them and the frame is
-    /// left uncompressed until `finish_encode_frame`.
+    /// Returns whether dictionary encoding added shared structures.
     pub fn encode_frame(&mut self, mode: EncodeMode) -> R<bool> {
         let shared_before = self.dict.shared.len();
         let res = (|| {
             let changed = encode_tape(self, mode)?;
-            if !self.aux.is_empty() {
-                self.out_len = 0;
-                return Ok(changed);
-            }
             match self.compress_mp_frame() {
                 Ok(()) => Ok(changed),
                 Err(e) => {
@@ -106,19 +109,6 @@ impl InnerCodec {
             self.dict.truncate_shared(shared_before);
         }
         res
-    }
-
-    /// Compress a frame left pending by `encode_frame` after the host filled
-    /// its binary holes.
-    pub fn finish_encode_frame(&mut self) -> R<()> {
-        self.aux.clear();
-        match self.compress_mp_frame() {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.out_len = 0;
-                Err(e)
-            }
-        }
     }
 
     /// Decode a jserial frame into the tape lanes.
@@ -262,9 +252,6 @@ impl InnerCodec {
         };
         let res = (|| {
             encode_tape(self, mode)?;
-            if !self.aux.is_empty() {
-                return Err(E_TAPE);
-            }
             reserve(&mut self.block, self.mp.len())?;
             self.block.extend_from_slice(&self.mp);
             Ok(self.block.len())

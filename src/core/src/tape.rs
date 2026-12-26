@@ -45,10 +45,10 @@ pub const BIN_REF: usize = 0x200;
 /// following raw u32 word is its byte length; it consumes that many bytes from
 /// `s` instead of `b`.
 pub const STR_BYTES: usize = 0x204;
-/// JS-host writer only: a binary payload written directly into the encoder
-/// output. The following raw u32 word is its byte length; it consumes no lane
-/// bytes. The encoder records a hole descriptor in `aux` for the host to fill.
-pub const BIN_HOST: usize = 0x205;
+/// JS-host writer only: a large binary with `BIN_ROOM` unused bytes before it
+/// in the bytes lane. The following raw u32 word is its byte length.
+pub const BIN_ROOMY: usize = 0x205;
+pub const BIN_ROOM: usize = 1024;
 /// `TYPED` payload from the JS writer for a binary longer than `MAX_PAYLOAD`:
 /// the raw word is the byte length and the bytes come from the bytes lane.
 pub const BIN_LONG: usize = 0x20a;
@@ -384,6 +384,11 @@ pub struct Codec {
 
     // Scratch buffers
     pub mp: Vec<u8>,
+    /// Set when the encoder output is not `mp` but `b` from this offset on.
+    pub around: Option<usize>,
+    /// Length of a `BIN_ROOMY` binary at the end of `b`, set by the host. The
+    /// encoder may build its output around it instead of copying it.
+    pub tail: usize,
     /// Binary result buffer (jserial frames, raw blocks, structures files).
     pub out: Vec<u8>,
     /// Frame result slice inside `out`.
@@ -439,6 +444,8 @@ impl Default for Codec {
             bin_refs: false,
             shapes: ShapeCache::default(),
             mp: Vec::new(),
+            around: None,
+            tail: 0,
             out: Vec::new(),
             out_start: 0,
             out_len: 0,
@@ -496,6 +503,8 @@ impl Codec {
         }
         self.out_start = 0;
         self.out_len = 0;
+        self.around = None;
+        self.tail = 0;
         reset_vec(&mut self.json, KEEP);
         reset_vec(&mut self.aux, KEEP);
         self.seq_enc = SeqEnc::default();

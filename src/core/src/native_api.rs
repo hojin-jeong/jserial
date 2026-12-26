@@ -3,7 +3,7 @@ use crate::encode::EncodeMode;
 use crate::error::E_TAPE;
 use crate::shape::MAX_SHAPES;
 use crate::tape::{
-    word, Codec, ARR, BIG_ARR, BIN, BIN_ARR, BIN_HOST, BIN_LONG, BIN_REF, EXT, F64, LONG_STR, MAP,
+    word, Codec, ARR, BIG_ARR, BIN, BIN_ARR, BIN_LONG, BIN_REF, BIN_ROOMY, EXT, F64, LONG_STR, MAP,
     OBJ, SCALAR_REC, SET, STR_BYTES, TYPED, WIDE_MAP, WIDE_REC, WIDE_REC_SLOT, WIDE_SHAPE,
 };
 use crate::{Codec as NativeCodec, Error, Value};
@@ -202,7 +202,7 @@ fn js_tape_node(
             }
             match code {
                 BIN_REF | BIG_ARR | SCALAR_REC | LONG_STR => *idx += 2,
-                STR_BYTES | BIN_HOST | BIN_LONG => *idx += 1,
+                STR_BYTES | BIN_ROOMY | BIN_LONG => *idx += 1,
                 BIN_ARR => {
                     let n = words[*idx] as usize;
                     *idx += 1 + 2 * n;
@@ -419,7 +419,7 @@ fn js_only_tape_tokens_are_gated_when_bin_refs_is_disabled() {
                 off_tokens.typed,
                 off_tokens.wide_obj
             );
-            for writer_only in [STR_BYTES, BIN_HOST, BIN_LONG] {
+            for writer_only in [STR_BYTES, BIN_ROOMY, BIN_LONG] {
                 assert!(
                     !on_tokens.typed.contains(&writer_only)
                         && !off_tokens.typed.contains(&writer_only),

@@ -55,11 +55,10 @@
 //!   - 0x204 STR_BYTES (JS-host writer only): the raw word is the UTF-8 byte
 //!     length; it consumes that many bytes from `s` instead of `b` and
 //!     encodes a msgpack str without scanning the string for its end.
-//!   - 0x205 BIN_HOST (JS-host writer only): the raw word is the binary byte
-//!     length; it consumes no lane bytes, leaves an uninitialized payload hole
-//!     in the encoder output, and records the hole in `aux` as
-//!     `[target u32 LE][count u32 LE][offset u32 LE, len u32 LE]...`. The host
-//!     fills every hole before any output read/compression.
+//!   - 0x205 BIN_ROOMY (JS-host writer only): the raw word is the binary byte
+//!     length; it consumes `BIN_ROOM` unused bytes and then that many bytes
+//!     from `bytes`. When one ends the lane and the host announces it with
+//!     `js_tape_tail(len)`, the encoder can build its output around it.
 //!   - 0x20a BIN_LONG (JS-host writer only): the raw word is the binary byte
 //!     length; it consumes that many bytes from `bytes` and encodes a msgpack
 //!     bin, allowing lengths above `0x0fffffff`.
@@ -125,10 +124,8 @@
 //!   types (undefined, BigInt, Date, Set, typed arrays, RegExp, Error) ignore
 //!   the table. Hosts without extension callbacks set every kind to 3.
 //! * `js_encode() -> status`: tape -> jserial frame in `out` (normal records).
-//!   A successful call with BIN_HOST holes adds `FLAG_HOST_BINS` (0x40000000)
-//!   and leaves the frame uncompressed; the host fills `aux` holes, then calls
-//!   `js_encode_finish() -> status` to compress it. `js_encode_with_dict()`
-//!   follows the same protocol.
+//!   It can grow the bytes lane or free large lanes, so the host reads the lane
+//!   pointers again afterwards.
 //! * `js_decode(ptr, len) -> status`: jserial frame -> tape; a custom extension
 //!   with kind 3 returns E_UNSUPPORTED and `js_subtype()` = `0x100 | type`.
 //! * `js_encode_json(ptr, len) -> status`: JSON text -> jserial frame in `out`.
@@ -180,7 +177,6 @@ use crate::frame;
 use crate::tape::Codec;
 use crate::util::reserve;
 
-const FLAG_HOST_BINS: u32 = 0x4000_0000;
 const FLAG_DICT_CHANGED: u32 = 0x2000_0000;
 const FLAG_ERROR_MASK: u32 = 0x0000_ffff;
 
@@ -319,6 +315,13 @@ pub extern "C" fn js_tape_commit(
     }
     c.ascii = ascii != 0;
     0
+}
+
+/// The tape ends in a `BIN_ROOMY` binary of `len` bytes; call between
+/// `js_tape_commit` and the encode call.
+#[no_mangle]
+pub extern "C" fn js_tape_tail(len: usize) {
+    codec().tail = len;
 }
 
 static mut SYNC_OUT: [u32; 18] = [0; 18];
@@ -486,18 +489,6 @@ pub extern "C" fn js_encode() -> u32 {
     c.out_len = 0;
     c.json.clear();
     let res = c.encode_frame(EncodeMode::Normal).map(|_| ());
-    let status = finish_sync(c, res);
-    if status & FLAG_ERROR_MASK == 0 && !c.aux.is_empty() {
-        status | FLAG_HOST_BINS
-    } else {
-        status
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn js_encode_finish() -> u32 {
-    let c = codec();
-    let res = c.finish_encode_frame();
     finish_sync(c, res)
 }
 
@@ -513,11 +504,7 @@ pub extern "C" fn js_encode_with_dict() -> u32 {
     if status & FLAG_ERROR_MASK == 0 && c.dict_changed {
         status |= FLAG_DICT_CHANGED;
     }
-    if status & FLAG_ERROR_MASK == 0 && !c.aux.is_empty() {
-        status | FLAG_HOST_BINS
-    } else {
-        status
-    }
+    status
 }
 
 #[no_mangle]
