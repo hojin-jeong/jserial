@@ -220,6 +220,34 @@ pub extern "C" fn wfree(ptr: *mut u8, size: usize) {
     }
 }
 
+/// While `on` is not 0, allocations that need more memory fail.
+#[no_mangle]
+pub extern "C" fn js_hold_memory(on: u32) {
+    crate::memory::HOLD.store(on != 0, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Address (`what` 0) or size (`what` 1) of the buffer of the last decoded
+/// value (`which` 0) or of the last output (`which` 1).
+#[no_mangle]
+pub extern "C" fn js_unused(which: u32, what: u32) -> usize {
+    let c = codec();
+    let v = if which == 0 { &c.mp } else { &c.out };
+    if what == 0 {
+        v.as_ptr() as usize
+    } else {
+        v.capacity()
+    }
+}
+
+/// Free the two buffers of `js_unused`.
+#[no_mangle]
+pub extern "C" fn js_free_unused() {
+    let c = codec();
+    c.mp = Vec::new();
+    c.out = Vec::new();
+    c.out_len = 0;
+}
+
 #[no_mangle]
 pub extern "C" fn js_alloc(size: usize) -> *mut u8 {
     walloc(size)

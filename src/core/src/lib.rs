@@ -17,6 +17,8 @@ mod fast;
 mod frame;
 mod json;
 mod lz4;
+#[cfg(target_arch = "wasm32")]
+mod memory;
 mod shape;
 mod tape;
 mod util;
@@ -39,7 +41,8 @@ use crate::util::{copy, hdr, put_str, reserve, str_end};
 
 #[cfg(target_arch = "wasm32")]
 #[global_allocator]
-static ALLOC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
+static ALLOC: talc::cell::TalcSyncCell<memory::Memory, talc::wasm::WasmBinning> =
+    memory::allocator();
 
 /// Result of `block_next`: no complete value yet, one value decoded, or an error.
 pub(crate) const BLOCK_NEED_MORE: u32 = 0;

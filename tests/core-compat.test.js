@@ -1732,6 +1732,118 @@ async function testRefilledBuffers (Old, Candidate) {
   }
 }
 
+// Decoded binaries are views of the serializer's memory by default. Writing such
+// a value back with the same serializer must keep its bytes, also when the
+// write needs more memory.
+function testWriteBackOwnViews (Old, Candidate) {
+  const { isDeepStrictEqual } = require('node:util')
+  const unwrap = (frame) => {
+    if (frame instanceof Error) throw frame
+    return Buffer.from(frame)
+  }
+  const asBuffer = (v) => Buffer.from(v.buffer, v.byteOffset, v.byteLength)
+  const manyRecords = unwrap(new Old().serialize(Array(9000).fill({ a: 1, b: 2 })))
+  for (const copyBuffers of [undefined, false]) {
+    for (const size of [0, 100, 5000, 20000, 70000, 300000, 2000000]) {
+      const a = Buffer.alloc(size, 4)
+      const b = Buffer.alloc(size, 5)
+      const source = unwrap(new Old().serialize({ a, b }))
+      const run = (name, body) => {
+        const namespace = nextNamespace('writeback')
+        const context = `feature=writeBackOwnViews case=${name} copyBuffers=${copyBuffers} size=${size}`
+        checks++
+        try {
+          const options = copyBuffers === undefined ? {} : { copyBuffers }
+          const serializer = new Candidate({ namespace, options })
+          const [gotA, gotB] = body(serializer, namespace)
+          if (!asBuffer(gotA).equals(a) || !asBuffer(gotB).equals(b)) fail(context, 'wrong bytes')
+        } catch (err) {
+          fail(context, `${err && err.name}: ${err && err.message}`)
+        } finally {
+          cleanupNamespace(namespace)
+        }
+      }
+      const readOld = (frame) => new Old().deserialize(unwrap(frame))
+      // 0.2.8 can return wrong binaries on the read that loads structures.
+      const readOldDictionary = (frame, namespace) => {
+        const copy = unwrap(frame)
+        const reader = new Old({ namespace })
+        reader.deserializeWithDictionary(copy)
+        return reader.deserializeWithDictionary(copy)
+      }
+      for (const method of ['serialize', 'serializeView']) {
+        run(method, (s) => {
+          const got = readOld(s[method](s.deserialize(source)))
+          return [got.a, got.b]
+        })
+        run(`${method} with a large value first`, (s) => {
+          const got = readOld(s[method]({ large: Buffer.alloc(3000000, 9), ...s.deserialize(source) }))
+          return [got.a, got.b]
+        })
+        run(`${method} read by a getter`, (s) => {
+          const got = readOld(s[method]({ get v () { return s.deserialize(source) }, c: a }))
+          return [got.v.a, got.v.b]
+        })
+      }
+      // Records and lists of binaries have decode paths of their own. Records
+      // take theirs once the serializer has read some 8,200 with the same keys.
+      for (const [name, item] of [['records', { a, b }], ['list', a]]) {
+        if (size > 5000) break
+        const items = Array(40).fill(item)
+        const frame = unwrap(new Old().serialize(items))
+        run(`${name} after a large value`, (s) => {
+          s.deserialize(manyRecords)
+          const got = readOld(s.serialize([Buffer.alloc(500000, 9), s.deserialize(frame)]))[1]
+          if (!isDeepStrictEqual(got, items)) throw new Error('wrong items')
+          return [a, b]
+        })
+      }
+      run('own output', (s) => {
+        const got = readOld(s.serialize({ frame: s.serializeView({ a }), b }))
+        return [readOld(got.frame).a, got.b]
+      })
+      run('new key sets', (s) => {
+        const value = s.deserialize(source)
+        const rows = Array.from({ length: 300 }, (_, i) => ({ ['k'.repeat(300) + i]: i }))
+        const got = readOld(s.serialize({ a: value.a, rows, b: value.b }))
+        return [got.a, got.b]
+      })
+      run('dictionary', (s, namespace) => {
+        const got = readOldDictionary(s.serializeWithDictionary(s.deserialize(source)), namespace)
+        return [got.a, got.b]
+      })
+      run('dictionary loaded by the write', (s, namespace) => {
+        const writer = new Old({ namespace })
+        writer.serializeWithDictionary({ k1: 1, k2: 2 })
+        const value = s.deserialize(source)
+        const got = readOldDictionary(s.serializeWithDictionary({ k1: value.a, k2: value.b }), namespace)
+        return [got.k1, got.k2]
+      })
+      run('frame inside a value, dictionary loaded by the read', (s, namespace) => {
+        const writer = new Old({ namespace })
+        writer.serializeWithDictionary({ a, b })
+        const inner = unwrap(writer.serializeWithDictionary({ a, b }))
+        const outer = s.deserialize(unwrap(new Old().serialize([inner])))
+        const got = s.deserializeWithDictionary(outer[0])
+        return [got.a, got.b]
+      })
+    }
+  }
+  // A detached source is an error, not an empty binary.
+  for (const size of [100, 20000]) {
+    const bytes = new Uint8Array(size)
+    structuredClone(bytes.buffer, { transfer: [bytes.buffer] })
+    checks++
+    let failed = false
+    try {
+      failed = new Candidate().serialize({ bytes }) instanceof Error
+    } catch {
+      failed = true
+    }
+    if (!failed) fail(`feature=writeBackOwnViews case=detached size=${size}`, 'expected an error')
+  }
+}
+
 async function testCopyBuffersExactMemory (Old, Candidate) {
   const sizes = [4, 100, 20000, 100000]
   const directions = [
@@ -8251,6 +8363,7 @@ async function main () {
   await testHostBinaryWriteSources(Candidate, Old)
   await testHostBinaryDeferredCopies(Old, Candidate)
   await testRefilledBuffers(Old, Candidate)
+  testWriteBackOwnViews(Old, Candidate)
   testDamagedExtensionData()
   await testConstructorTiers(Old, Candidate)
   await testWideRawFrames(Old, Candidate)
