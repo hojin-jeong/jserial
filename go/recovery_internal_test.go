@@ -51,23 +51,23 @@ func newLimitedCodec(t *testing.T, pages uint32) *Codec {
 	return c
 }
 
-func forceLowMemoryTrap(t *testing.T, c *Codec) {
+func forceTrap(t *testing.T, c *Codec) {
 	t.Helper()
-	_, err := c.Encode(make([]int, 10000))
+	_, err := c.call("js_sync", uint64(0xffff_fff0))
 	if err == nil {
-		t.Fatal("Encode under 18-page limit unexpectedly succeeded")
+		t.Fatal("out-of-bounds call unexpectedly succeeded")
 	}
 	if !strings.Contains(err.Error(), "trap") {
-		t.Fatalf("Encode under 18-page limit error = %v, want trap", err)
+		t.Fatalf("out-of-bounds call error = %v, want trap", err)
 	}
 	if c.module != nil {
 		t.Fatal("trapped module was not dropped")
 	}
 }
 
-func TestLowMemoryTrapRecovery(t *testing.T) {
+func TestTrapRecovery(t *testing.T) {
 	c := newLimitedCodec(t, 18)
-	forceLowMemoryTrap(t, c)
+	forceTrap(t, c)
 	want := []any{"after", float64(1), []byte{1, 2}}
 	out, err := c.Encode(want)
 	if err != nil {
@@ -88,9 +88,9 @@ func TestLowMemoryTrapRecovery(t *testing.T) {
 	}
 }
 
-func TestLowMemoryTrapClose(t *testing.T) {
+func TestTrapClose(t *testing.T) {
 	c := newLimitedCodec(t, 18)
-	forceLowMemoryTrap(t, c)
+	forceTrap(t, c)
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close after trap: %v", err)
 	}
@@ -102,6 +102,28 @@ func TestLowMemoryTrapClose(t *testing.T) {
 	}
 	if _, err := c.Decode(nil); !errors.Is(err, errClosed) {
 		t.Fatalf("Decode after Close error = %v, want %v", err, errClosed)
+	}
+}
+
+func TestLowMemoryEncodeKeepsCodec(t *testing.T) {
+	c := newLimitedCodec(t, 18)
+	if _, err := c.Encode(make([]int, 10000)); err == nil || err.Error() != "jserial: encode: out of memory" {
+		t.Fatalf("Encode under 18-page limit error = %v, want out of memory", err)
+	}
+	want := []any{"after", float64(1), []byte{1, 2}}
+	out, err := c.Encode(want)
+	if err != nil {
+		t.Fatalf("Encode after out of memory: %v", err)
+	}
+	got, err := c.Decode(out)
+	if err != nil {
+		t.Fatalf("Decode after out of memory: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Decode after out of memory = %#v, want %#v", got, want)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close after out of memory: %v", err)
 	}
 }
 

@@ -224,15 +224,23 @@ pub fn decode_root(codec: &mut Codec, mp: &[u8], start: usize, mode: DecodeMode)
     let need_w = end + 1;
     let need_f = end / 5 + 2;
     let need_s = end + 33;
-    if (w.capacity() - w.len() < need_w
-        || f.capacity() - f.len() < need_f
-        || s.capacity() - s.len() < need_s)
-        && (reserve(w, need_w).is_err()
-            || reserve(f, need_f).is_err()
-            || reserve(s, need_s).is_err())
+    // Worst-case lanes for a large frame can take most of the address space, so
+    // its binary data must have room too before the fast path may start.
+    let large = end > MAX_PAYLOAD;
+    if reserve(w, need_w).is_err()
+        || reserve(f, need_f).is_err()
+        || reserve(s, need_s).is_err()
+        || (large && reserve(b, end).is_err())
     {
         // Lower-memory path for large frames: the general decoder grows the
-        // lanes incrementally. No lane was modified yet.
+        // lanes incrementally. No lane was modified yet, but the ones reserved
+        // above must not keep the space it needs.
+        if w.is_empty() && f.is_empty() && s.is_empty() && b.is_empty() {
+            *w = Vec::new();
+            *f = Vec::new();
+            *s = Vec::new();
+            *b = Vec::new();
+        }
         return Ok(FastOutcome::Fallback {
             p: start,
             left: 1,

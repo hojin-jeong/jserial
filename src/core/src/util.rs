@@ -9,13 +9,40 @@ pub trait FallibleReserve {
     ) -> Result<(), std::collections::TryReserveError>;
 }
 
+/// Buffers of this many bytes stop doubling: in a 4 GiB address space a doubled
+/// buffer can fail to fit although the data does.
+pub const LARGE_BUFFER: usize = 64 * 1024 * 1024;
+
+#[cold]
+#[inline(never)]
+fn grow_vec<T>(v: &mut Vec<T>, additional: usize) -> Result<(), std::collections::TryReserveError> {
+    let cap = v.capacity();
+    if cap.saturating_mul(std::mem::size_of::<T>()) < LARGE_BUFFER {
+        return v.try_reserve(additional);
+    }
+    if v.is_empty() {
+        // Nothing to copy, so give the old buffer back first.
+        *v = Vec::new();
+        return v.try_reserve_exact(additional);
+    }
+    // Grow the capacity itself by a quarter: `additional` also counts the room
+    // that is still free, so comparing it alone would allow tiny steps.
+    // Near the end of the address space a small step is better than an error.
+    let spare = cap - v.len();
+    v.try_reserve_exact(additional.max(spare + cap / 4))
+        .or_else(|_| v.try_reserve_exact(additional.max(spare + cap / 64)))
+}
+
 impl<T> FallibleReserve for Vec<T> {
     #[inline]
     fn try_reserve_more(
         &mut self,
         additional: usize,
     ) -> Result<(), std::collections::TryReserveError> {
-        self.try_reserve(additional)
+        if additional <= self.capacity() - self.len() {
+            return Ok(());
+        }
+        grow_vec(self, additional)
     }
 }
 

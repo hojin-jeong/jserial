@@ -262,7 +262,8 @@ pub extern "C" fn js_lane(kind: u32, used: usize, cap: usize) -> u32 {
         }
         unsafe { v.set_len(used) };
         let target = cap.max(used);
-        if target > v.capacity() && reserve(v, target - used).is_err() {
+        // The host decides how much to grow.
+        if target > v.capacity() && v.try_reserve_exact(target - used).is_err() {
             return 0;
         }
         v.as_ptr() as u32

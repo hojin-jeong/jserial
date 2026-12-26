@@ -153,6 +153,9 @@ struct Decoder<'a> {
     bundle: Option<Bundle>,
 }
 
+/// Longest string V8 accepts (2^29 - 24 units).
+const MAX_HOST_STRING: usize = 0x1fff_ffe8;
+
 impl<'a> Decoder<'a> {
     #[inline]
     fn u8(&mut self) -> R<u8> {
@@ -233,8 +236,14 @@ impl<'a> Decoder<'a> {
 
     /// Append one string value from raw UTF-8 bytes (sanitizing invalid UTF-8).
     fn push_string_bytes(&mut self, raw: &[u8]) -> R<()> {
-        if raw.len() > MAX_PAYLOAD && self.bin_refs {
-            // The unit count may not fit a STR word; the host decodes the bytes.
+        // The host joins the short strings into one, which must stay below its
+        // length limit; a frame that could exceed it refers to every string.
+        let min = if self.b.len() > MAX_HOST_STRING {
+            1
+        } else {
+            256
+        };
+        if raw.len() >= min && self.bin_refs {
             self.push_word(word(TYPED, LONG_STR))?;
             self.push_word(raw.len() as u32)?;
             return self.push_word(raw.as_ptr() as usize as u32);
@@ -1397,6 +1406,9 @@ fn decode_frame_inner(
     // Keep the initialized high-water length: LZ4 overwrites every byte of
     // `mp[..s0]`, so only bytes beyond the previous length need zeroing.
     if mp.len() < s0 {
+        if s0 > mp.capacity() {
+            mp.clear();
+        }
         reserve(mp, s0 - mp.len())?;
         mp.resize(s0, 0);
     }

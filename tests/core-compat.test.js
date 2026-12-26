@@ -7829,6 +7829,14 @@ const LARGE_PAIRS = [
   ['old->new', 'old', 'new'], ['new->old', 'new', 'old'],
   ['new->new', 'new', 'new'], ['old->old', 'old', 'old'],
 ]
+const MIB = 1024 * 1024
+const LARGE_PARTS = {
+  a: [['f64', 490 * MIB]],
+  b1: [['f64', 250 * MIB], ['f64', 250 * MIB], ['f64', 250 * MIB], ['bin', 8192]],
+  b2: [['f64', 200 * MIB], ['f64', 200 * MIB], ['f64', 200 * MIB], ['nums', 20000000]],
+  c: [['ascii', 200 * MIB], ['ascii', 200 * MIB], ['ascii', 200 * MIB]],
+  d: [['small', 600 * MIB]],
+}
 
 class LargeToJSON {
   constructor (bytes) { this.bytes = bytes }
@@ -7849,12 +7857,23 @@ function makeLargeValue (kind, size) {
   }
   if (kind === 'ascii') return 'a'.repeat(size - 1) + 'z'
   if (kind === 'korean') return '가'.repeat(size - 1) + '나'
+  if (kind === 'nums') return Array.from({ length: size }, (_, i) => i + 0.5)
+  if (kind === 'small') return Array.from({ length: Math.floor(size / 102) }, (_, i) => String(i).padStart(100, 'x'))
   throw new Error(`unknown large kind ${kind}`)
 }
 
 function checkLargeValue (kind, got, size = LARGE_BYTES) {
   if (!got || typeof got !== 'object' || got.after !== 'tail') throw new Error('bad object')
   const v = got.v
+  if (kind === 'nums' || kind === 'small') {
+    const count = kind === 'nums' ? size : Math.floor(size / 102)
+    const make = kind === 'nums' ? (i) => i + 0.5 : (i) => String(i).padStart(100, 'x')
+    const step = Math.max(1, Math.floor(count / 4096))
+    if (!Array.isArray(v) || v.length !== count || v[0] !== make(0) ||
+      v[count >> 1] !== make(count >> 1) || v[count - 1] !== make(count - 1)) throw new Error(`bad ${kind}`)
+    for (let i = 0; i < count; i += step) if (v[i] !== make(i)) throw new Error(`bad ${kind} at ${i}`)
+    return
+  }
   if (kind === 'ascii' || kind === 'korean') {
     const first = kind === 'ascii' ? 0x61 : 0xac00
     const last = kind === 'ascii' ? 0x7a : 0xb098
@@ -7890,16 +7909,21 @@ async function largeChildPlain (payload) {
   const dictionary = payload.mode === 'dict'
   const namespace = dictionary ? nextNamespace('lv-dict') : null
   const options = { ...(namespace && { namespace }), options: { copyBuffers: true } }
-  const writer = new Writer(options)
+  let writer = new Writer(options)
   const write = (v) => dictionary ? writer.serializeWithDictionary(v) : writer.serialize(v)
-  const size = payload.kind === 'korean' ? LARGE_KOREAN_UNITS : LARGE_BYTES
-  let value = { v: makeLargeValue(payload.kind, size), after: 'tail' }
+  const parts = payload.parts || [[payload.kind, payload.kind === 'korean' ? LARGE_KOREAN_UNITS : LARGE_BYTES]]
+  let value = { after: 'tail' }
+  for (let i = 0; i < parts.length; i++) value['v' + i] = makeLargeValue(parts[i][0], parts[i][1])
   const frame = largeResult('write large', write(value))
   const smallFrame = largeResult('write small', write(LARGE_SMALL_VALUE))
   value = null
+  writer = null
+  if (global.gc) global.gc()
   const reader = new Reader(options)
   const read = (f) => dictionary ? reader.deserializeWithDictionary(f) : reader.deserialize(f)
-  checkLargeValue(payload.kind, largeResult('read large', read(frame)), size)
+  const got = largeResult('read large', read(frame))
+  if (!got || typeof got !== 'object' || got.after !== 'tail') throw new Error('bad object')
+  for (let i = 0; i < parts.length; i++) checkLargeValue(parts[i][0], { v: got['v' + i], after: 'tail' }, parts[i][1])
   checkLargeSmall(largeResult('read small', read(smallFrame)))
   if (namespace) cleanupNamespace(namespace)
 }
@@ -7924,6 +7948,60 @@ async function largeChildFrameStream (payload) {
   checkLargeSmall(await withTimeout(readStream.read(), 180000, 'small read'))
 }
 
+function largeChildStringFlush () {
+  const isDeepStrictEqual = require('node:util').isDeepStrictEqual
+  const Old = largeChildLoad('old')
+  const New = largeChildLoad('new')
+  const O = new Old({ options: { copyBuffers: true } })
+  const N = new New({ options: { copyBuffers: true } })
+  const many = (n) => Array.from({ length: n }, (_, i) => 'abcdefgh'.repeat(25) + i)
+  const big = many(90000)
+  const cases = {
+    arr: () => many(200000),
+    rec: () => ({ a: 'x', b: big, c: '\ud83d', d: '\ude00', e: big, ['k\ud83d']: 'z', f: '한글' }),
+    nest: () => Array.from({ length: 300 }, (_, i) => ({
+      ['u' + i]: 'v' + i, list: big.slice(0, 900), ['w' + i]: '가' + i,
+    })),
+    map: () => new Map([['a', big], ['b\ud83d', '\ude00x'], [1, big.slice(5)]]),
+    deep: () => ({ q: { w: { e: big, r: '1' }, t: big }, y: '2' }),
+    sur: () => many(90000).map((s, i) => i % 7 ? s : s + '\ud83d').concat('\ude00'),
+  }
+  for (const name of Object.keys(cases)) {
+    let value = cases[name]()
+    const expected = O.deserialize(O.serialize(value))
+    for (const [Writer, Reader, label] of [[N, N, 'new>new'], [N, O, 'new>old'], [O, N, 'old>new']]) {
+      const got = Reader.deserialize(Writer.serialize(value))
+      if (!isDeepStrictEqual(got, expected)) throw new Error(`${name} ${label}: mismatch`)
+    }
+    value = null
+    if (global.gc) global.gc()
+  }
+}
+
+function largeChildFailcompress (payload) {
+  const dictionary = payload.dictionary === true
+  const namespace = dictionary ? nextNamespace('lv-fail') : null
+  const options = { ...(namespace && { namespace }), options: { copyBuffers: true } }
+  const serializer = new Candidate(options)
+  try {
+    const write = (v) => dictionary ? serializer.serializeWithDictionary(v) : serializer.serialize(v)
+    const read = (f) => dictionary ? serializer.deserializeWithDictionary(f) : serializer.deserialize(f)
+    let a = Buffer.alloc(975 * MIB)
+    let b = Buffer.alloc(975 * MIB)
+    if (!(write({ a, b }) instanceof Error)) throw new Error('1950 MB write did not fail')
+    a = null
+    b = null
+    if (global.gc) global.gc()
+    const frame = largeResult('write small after failure', write(LARGE_SMALL_VALUE))
+    const got = largeResult('read small after failure', read(frame))
+    const issue = compareValues(got, LARGE_SMALL_VALUE)
+    if (issue) throw new Error(`small after failure: ${issue}`)
+  } finally {
+    serializer.destroy()
+    if (namespace) cleanupNamespace(namespace)
+  }
+}
+
 function largeChildRepeated () {
   const serializer = new Candidate()
   for (let round = 0; round < 2; round++) {
@@ -7943,11 +8021,17 @@ async function largeChildMain () {
   const payload = JSON.parse(process.argv[3])
   if (payload.mode === 'repeated') return largeChildRepeated()
   if (payload.mode === 'frame') return largeChildFrameStream(payload)
+  if (payload.mode === 'flush') return largeChildStringFlush()
+  if (payload.mode === 'failcompress') return largeChildFailcompress(payload)
   return largeChildPlain(payload)
 }
 
 function checkLargeChild (context, payload) {
-  const result = spawnSync(process.execPath, [__filename, '--large-child', JSON.stringify(payload)], {
+  const args = []
+  if (payload.maxOldSpace) args.push(`--max-old-space-size=${payload.maxOldSpace}`)
+  if (payload.exposeGC) args.push('--expose-gc')
+  args.push(__filename, '--large-child', JSON.stringify(payload))
+  const result = spawnSync(process.execPath, args, {
     encoding: 'utf8', env: process.env, maxBuffer: 1 << 20, timeout: 300000,
   })
   if (result.error) return check(context, false, result.error.message)
@@ -7965,6 +8049,24 @@ function testLargeCases () {
     checkLargeChild(`feature=largeFrameStream pair=${pair} kind=bin`, { mode: 'frame', kind: 'bin', writer, reader })
   }
   checkLargeChild('feature=repeatedLargeValues', { mode: 'repeated' })
+  for (const [label, feature, writer, reader] of [
+    ['feature=largeA pair=old->new', 'a', 'old', 'new'],
+    ['feature=largeB f64x3+bin pair=new->old', 'b1', 'new', 'old'],
+    ['feature=largeB f64x3+nums pair=new->new', 'b2', 'new', 'new'],
+    ['feature=largeC strings pair=old->new', 'c', 'old', 'new'],
+    ['feature=largeD shortStrings pair=old->new', 'd', 'old', 'new'],
+    ['feature=largeD shortStrings pair=new->old', 'd', 'new', 'old'],
+    ['feature=largeD shortStrings pair=new->new', 'd', 'new', 'new'],
+  ]) {
+    checkLargeChild(label, {
+      mode: 'normal', parts: LARGE_PARTS[feature], writer, reader, exposeGC: true,
+      // Node 20's default heap cannot build the 6M-string value.
+      ...(feature === 'd' && { maxOldSpace: 4096 }),
+    })
+  }
+  checkLargeChild('feature=largeStringFlush', { mode: 'flush', exposeGC: true })
+  checkLargeChild('feature=largeFailedCompression mode=normal', { mode: 'failcompress', dictionary: false, exposeGC: true })
+  checkLargeChild('feature=largeFailedCompression mode=dict', { mode: 'failcompress', dictionary: true, exposeGC: true })
 }
 
 async function main () {

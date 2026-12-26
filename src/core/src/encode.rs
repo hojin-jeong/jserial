@@ -3,7 +3,7 @@
 
 use crate::bigint;
 use crate::date;
-use crate::error::{E_ALLOC, E_TAPE, E_UTF8, R};
+use crate::error::{E_TAPE, E_UTF8, R};
 use crate::shape::ShapeCache;
 use crate::tape::*;
 use crate::util::{copy, copy_strings, hdr, put_int, put_num, put_str, reserve, str_end};
@@ -213,6 +213,20 @@ impl<'a> Enc<'a> {
         }
     }
 
+    /// Reserve `extra` output bytes plus the most that the tape from word `i` on
+    /// can add: 5 bytes per word, 4 more per float, and the string and binary
+    /// bytes. Tokens that can exceed this call it again, so the output never
+    /// has to double a large buffer.
+    #[inline]
+    fn room(&mut self, i: usize, extra: usize) -> R<()> {
+        let rest = ((self.w.len() - i) * 5)
+            .saturating_add((self.f.len() - self.fi) * 4)
+            .saturating_add(self.s.len() - self.si)
+            .saturating_add(self.b.len() - self.bi)
+            .saturating_add(64);
+        reserve(self.mp, rest.saturating_add(extra))
+    }
+
     fn record_hole(&mut self, offset: usize, len: usize) -> R<()> {
         if offset > u32::MAX as usize || len > u32::MAX as usize {
             return Err(E_TAPE);
@@ -228,7 +242,7 @@ impl<'a> Enc<'a> {
     }
 
     #[inline(always)]
-    fn encode_record(&mut self, n: usize) -> R<()> {
+    fn encode_record(&mut self, n: usize, i: usize) -> R<()> {
         match self.mode {
             EncodeMode::Normal => {
                 let (epoch, slot) = {
@@ -238,6 +252,8 @@ impl<'a> Enc<'a> {
                 if epoch == self.ep && self.owner[slot as usize] == n as u32 {
                     self.mp.push(0x40 | slot);
                 } else {
+                    let def = self.shapes.shapes[n].enc.len();
+                    self.room(i, def)?;
                     let k = self.nrec & 63;
                     self.nrec += 1;
                     self.owner[k] = n as u32;
@@ -290,6 +306,7 @@ impl<'a> Enc<'a> {
                     self.mp.push(0x40 | slot as u8);
                 } else {
                     let enc = copy(self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc.as_slice())?;
+                    self.room(i, enc.len())?;
                     let slot = self.seq_enc.next;
                     self.seq_enc.next = (slot + 1) & 31;
                     install_slot(
@@ -354,6 +371,7 @@ impl<'a> Enc<'a> {
                     if let Some(slot) = existing_slot {
                         self.mp.push(0x60 | slot as u8);
                     } else {
+                        self.room(i, enc.len())?;
                         let slot = self.dict_enc.next & 31;
                         self.dict_enc.next += 1;
                         set_slot(&mut self.dict_enc.slots, slot, &enc, n as u32)?;
@@ -426,7 +444,7 @@ impl<'a> Enc<'a> {
                 OBJ => {
                     let key_count = self.shapes.shapes.get(n).ok_or(E_TAPE)?.keys.len();
                     pending = pending.checked_add(key_count).ok_or(E_TAPE)?;
-                    self.encode_record(n)?;
+                    self.encode_record(n, i)?;
                 }
                 BIN => {
                     if n > MAX_PAYLOAD {
@@ -441,6 +459,7 @@ impl<'a> Enc<'a> {
                 DATE => {
                     let ms = *self.f.get(self.fi).ok_or(E_TAPE)?;
                     self.fi += 1;
+                    self.room(i, 16)?;
                     date::encode_date(ms, self.mp);
                 }
                 BIGINT => {
@@ -449,6 +468,7 @@ impl<'a> Enc<'a> {
                     }
                     let end = self.bi.checked_add(n).ok_or(E_TAPE)?;
                     let raw = self.b.get(self.bi..end).ok_or(E_TAPE)?;
+                    self.room(i, 16)?;
                     self.bi = end;
                     if n == 8 {
                         // Already the big-endian i64 payload.
@@ -477,6 +497,7 @@ impl<'a> Enc<'a> {
                     if n > MAX_PAYLOAD {
                         return Err(E_TAPE);
                     }
+                    self.room(i, 8)?;
                     if self.mode != EncodeMode::Sequential {
                         self.mp.extend_from_slice(&[0xd4, 0x73, 0x00]);
                     }
@@ -496,9 +517,9 @@ impl<'a> Enc<'a> {
                     }
                     if n == BIN_HOST {
                         let len = raw_len as usize;
+                        self.room(i, len.saturating_add(5))?;
                         hdr(self.mp, len, 0, 0, 0xc4, 0xc5);
                         let offset = self.mp.len();
-                        reserve(self.mp, len)?;
                         self.record_hole(offset, len)?;
                         // Safety: the hole bytes are written by the host before
                         // the encoder output is read or compressed.
@@ -512,7 +533,6 @@ impl<'a> Enc<'a> {
                         let end = self.bi.checked_add(len).ok_or(E_TAPE)?;
                         let bytes = self.b.get(self.bi..end).ok_or(E_TAPE)?;
                         hdr(self.mp, len, 0, 0, 0xc4, 0xc5);
-                        reserve(self.mp, len)?;
                         self.mp.extend_from_slice(bytes);
                         self.bi = end;
                         continue;
@@ -600,7 +620,7 @@ impl<'a> Enc<'a> {
                         }
                         let id = self.shapes.intern_keys(keys)? as usize;
                         pending = pending.checked_add(key_count).ok_or(E_TAPE)?;
-                        self.encode_record(id)?;
+                        self.encode_record(id, i)?;
                         continue;
                     }
                     let len = raw_len as usize;
@@ -696,16 +716,10 @@ pub fn encode_tape(codec: &mut Codec, mode: EncodeMode) -> R<bool> {
     let f: &[f64] = f;
     let s: &[u8] = s;
     let b: &[u8] = b;
-    let copied = s.len().saturating_add(b.len());
-    if copied > MAX_PAYLOAD {
-        // Letting Vec double a buffer of this size can exhaust the address space.
-        let headers = w.len().saturating_mul(5).saturating_add(1024);
-        mp.try_reserve_exact(copied.saturating_add(headers))
-            .map_err(|_| E_ALLOC)?;
-    }
     let mut enc = Enc::new(
         w, f, s, b, ascii, mode, shapes, seq_enc, dict, dict_enc, mp, aux,
     );
+    enc.room(0, 0)?;
     let end = enc.encode_subtree(0, 1)?;
     if end != w.len() || enc.fi != f.len() || enc.si != s.len() || enc.bi != b.len() {
         return Err(E_TAPE);
@@ -771,6 +785,7 @@ pub fn encode_tape_many(codec: &mut Codec) -> R<u32> {
         block,
         aux,
     );
+    enc.room(1, 0)?;
     let mut i = 1usize;
     let mut failure = None;
     for _ in 0..count {

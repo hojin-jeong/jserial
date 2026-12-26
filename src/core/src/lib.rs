@@ -48,6 +48,10 @@ pub(crate) const BLOCK_VALUE: u32 = 1;
 impl InnerCodec {
     fn ensure_out_len(&mut self, need: usize) -> R<()> {
         if self.out.len() < need {
+            if need > self.out.capacity() {
+                // The old output is not needed any more.
+                self.out.clear();
+            }
             let add = need - self.out.len();
             reserve(&mut self.out, add)?;
             self.out.resize(need, 0);
@@ -64,6 +68,13 @@ impl InnerCodec {
         let bound = 10usize
             .checked_add(lz4_flex::block::get_maximum_output_size(src_len))
             .ok_or(E_LZ4)?;
+        if src_len > crate::util::LARGE_BUFFER {
+            // The lanes are encoded; free them to make room for the output.
+            self.w = Vec::new();
+            self.f = Vec::new();
+            self.s = Vec::new();
+            self.b = Vec::new();
+        }
         self.ensure_out_len(bound)?;
         let (start, total) = lz4::compress_frame_into(&self.mp, &mut self.out)?;
         self.out_start = start;
