@@ -145,9 +145,9 @@ console.log(deserialized); // { hello: 'world' }
 
 ## Stream Framing
 
-For TCP sockets, WebSockets, or other stream-based communication, use `FrameStream` to handle message framing automatically. `FrameStream` copies decoded binary fields by default, and always copies them when the serializer uses msgpackr, even if `options.copyBuffers` is `false`.
+For TCP sockets, WebSockets, or other stream-based communication, use `FrameStream` to handle message framing automatically. `FrameStream` copies decoded binary fields by default. If the serializer already uses msgpackr when the stream is created, the stream always copies decoded binary fields, even with `options.copyBuffers: false`.
 
-With `options.copyBuffers: false` on the default serializer path, `FrameStream` can return a view when a chunk contains exactly one complete frame and no partial frame is buffered. A later decode can overwrite or detach the view. Copy fields you need before more data is decoded. Don't rely on these views in a `readV()` batch, which can span several chunks. Leave copying enabled if you need binary fields to remain valid across chunks.
+If the serializer uses the default path when the stream is created and `options.copyBuffers` is `false`, `FrameStream` can return a view when a chunk contains exactly one complete frame and no partial frame is buffered. This remains possible if you access `defaultPacker` later. A later decode can overwrite or detach the view. Copy fields you need before more data is decoded. Don't rely on these views in a `readV()` batch, which can span several chunks. Leave copying enabled if you need binary fields to remain valid across chunks.
 
 ### Node.js (Native Streams)
 
@@ -440,7 +440,7 @@ Measured on Node v26.15.0 (`native=false`):
 These cases took longer than in 0.2.8 in at least some measurements on Node.js v26.15.0 on one machine shared with other projects. The ratios compare median times with 0.2.8.
 
 - **Single small values:** Reading one `null`, number, short string, empty array, or small binary took about 1.4 to 2.4 times as long, or 0.04 to 0.26 microseconds more in separate processes. Reading one small object written with a dictionary took about 2.2 to 2.4 times as long, or about 0.2 microseconds more per call.
-- **Many short arrays:** For arrays of `[x, y]` pairs or rows of eight floats, measured writes took 1.06 to 1.16 times as long and reads took 1.09 to 1.32 times as long.
+- **Many short arrays:** For arrays of `[x, y]` pairs (including rows of pairs) or rows of eight floats, measured writes took 1.06 to 1.23 times as long and reads took 1.09 to 1.32 times as long.
 - **Long arrays with mixed values:** Reading an array with a string followed by 100,000 floats took 1.04 to 1.22 times as long. Alternating floats and integers took 1.08 times as long to read. Writing arrays of repeated strings or mixed types took 1.18 times as long in separate processes.
 - **Long strings:** Writing 20 strings of about 4,000 characters each, made from repeated text, took 1.09 to 1.11 times as long with plain serialization, 1.02 with dictionary serialization, and 1.04 to 1.05 with `FrameStream.writeV()`. `BlockFrameStream.writeV()` took 0.95 times as long for the same input.
 
@@ -448,13 +448,13 @@ Awaiting a single `FrameStream.write()` at a time with a binary that does not co
 
 | Binary | Loopback TCP | In-memory stream |
 | :--- | :--- | :--- |
-| 8 KB | 0.97 to 0.98 times | 1.35 to 1.37 times |
+| 8 KB | 0.97 to 1.03 times | 1.35 to 1.37 times |
 | 64 KB | 1.05 to 1.10 times | 2.7 to 2.9 times |
 | 1 MB | About the same to about 1.1 times | About 2.1 times |
 
 For 64 KB over loopback TCP, the extra time was about one microsecond, spent mostly waiting for the socket rather than serializing. `FrameStream.write()` can avoid copying the frame on a plain, connected Node.js TCP socket with nothing queued. It copies if four writes on the same serializer still need their frames, or when writing to other streams, including TLS sockets and streams on Bun. No change to your code is needed.
 
-We measured reads and writes for 56 kinds of data with default options. With each operation and version in a separate process, 23 of the 112 operations took at least 1.03 times as long as in 0.2.8. With all 56 kinds measured in turn in one process per version, 20 more operations reached that threshold, mostly record writes. Record writes took up to about 1.6 times as long for records of floats. Those record-writing cases took 0.70 to 0.99 times as long in separate processes. A process that serializes many different kinds of data can see these slowdowns. We did not investigate the cause.
+We measured reads and writes for 56 kinds of data with default options. With each operation and version in a separate process, 23 of the 112 operations took at least 1.03 times as long as in 0.2.8. With all 56 kinds measured in turn in one process per version, 20 more operations reached that threshold: 15 writes (10 of them writing arrays of records) and 5 reads. Record writes took up to about 1.6 times as long for records of floats. Those record-writing cases took 0.70 to 0.99 times as long in separate processes. A process that serializes many different kinds of data can see these slowdowns. We did not investigate the cause.
 
 Other data can be slower too. To measure your own data, load the versions in separate processes, run your workload in each, alternate between versions, and compare the median times.
 
