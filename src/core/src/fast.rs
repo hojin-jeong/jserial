@@ -926,6 +926,58 @@ unsafe fn scan_scalar_record(
     Ok(Some(q))
 }
 
+/// Recognize an array whose leading `k` elements are small integers
+/// (`k <= 8`) and whose remaining elements are at least 16 consecutive f64
+/// tokens running to the end of the array. Returns `(k, q, r)` where `q` is
+/// the offset of the first f64 token and `r` the offset just past the last.
+/// Arrays that do not match return `None` after inspecting at most 8 tokens.
+unsafe fn int_prefix_float_tail(
+    src: *const u8,
+    end: usize,
+    p: usize,
+    n: usize,
+) -> Option<(usize, usize, usize)> {
+    if n <= 16 || p >= end {
+        return None;
+    }
+    let mut q = p;
+    let mut k = 0usize;
+    let max_k = if n - 16 < 8 { n - 16 } else { 8 };
+    loop {
+        if k >= max_k || q >= end {
+            return None;
+        }
+        let ty = *src.add(q);
+        let sz = match ty {
+            0x00..=0x3f | 0xe0..=0xff => 1,
+            0xcc | 0xd0 => 2,
+            0xcd | 0xd1 => 3,
+            0xce | 0xd2 => 5,
+            _ => return None,
+        };
+        if end - q < sz {
+            return None;
+        }
+        q += sz;
+        k += 1;
+        if q < end && *src.add(q) == 0xcb {
+            break;
+        }
+    }
+    let remain = n - k;
+    if remain < 16 {
+        return None;
+    }
+    let mut r = q;
+    for _ in 0..remain {
+        if end - r < 9 || *src.add(r) != 0xcb {
+            return None;
+        }
+        r += 9;
+    }
+    Some((k, q, r))
+}
+
 /// Safety: lane pointers are writable for the reservations made in
 /// `decode_root`; every `from_raw_parts` slice below is bounded by `end`
 /// (`need!` checks the length before taking it), and `mp` does not overlap
@@ -1154,144 +1206,35 @@ unsafe fn fast_loop<const LIMITED: bool>(
         ($n:expr) => {{
             let n: usize = $n;
             let mut ok = false;
-            if bin_refs && n > 0 && p < end {
-                let first = *src.add(p);
-                if first == 0xd3 {
-                    let mut q = p;
-                    let mut scan_ok = true;
-                    for _ in 0..n {
-                        if q >= end || *src.add(q) != 0xd3 || end - q < 9 {
-                            scan_ok = false;
-                            break;
-                        }
-                        q += 9;
+            if bin_refs && n > 0 && p < end && *src.add(p) == 0xd3 {
+                let mut q = p;
+                let mut scan_ok = true;
+                for _ in 0..n {
+                    if q >= end || *src.add(q) != 0xd3 || end - q < 9 {
+                        scan_ok = false;
+                        break;
                     }
-                    if scan_ok {
-                        emit!(word(TYPED, BIG_ARR));
-                        emit!(n as u32);
-                        // Safety: wasm32 offset of the first payload inside `mp`,
-                        // which outlives the tape for the JS reader.
-                        emit!(src.add(p + 1) as usize as u32);
-                        p = q;
-                        ok = true;
-                    }
-                } else if first == 0xcb || first < 0x80 || first >= 0xe0 || matches!(first, 0xcc..=0xce | 0xd0..=0xd2) {
-                    // Leading non-64-bit integers, then a run of f64 tokens to
-                    // the end of the array. The 64-bit integer tags stay on
-                    // the general path so their exact values are preserved.
-                    let mut q = p;
-                    let mut ints = 0usize;
-                    let mut scan_ok = true;
-                    while ints < n {
-                        if q >= end {
-                            scan_ok = false;
-                            break;
-                        }
-                        let t = *src.add(q);
-                        let sz = match t {
-                            0x00..=0x7f | 0xe0..=0xff => 1,
-                            0xcc | 0xd0 => 2,
-                            0xcd | 0xd1 => 3,
-                            0xce => 5,
-                            0xd2 => {
-                                if end - q < 5 {
-                                    scan_ok = false;
-                                    break;
-                                }
-                                let v = be32(src, q + 1) as i32;
-                                if v < -(1 << 27) || v >= (1 << 27) {
-                                    scan_ok = false;
-                                    break;
-                                }
-                                5
-                            }
-                            _ => break,
-                        };
-                        if end - q < sz {
-                            scan_ok = false;
-                            break;
-                        }
-                        q += sz;
-                        ints += 1;
-                    }
-                    if scan_ok && n - ints >= 16 {
-                        let mut r = q;
-                        let mut floats_ok = true;
-                        for _ in ints..n {
-                            if end - r < 9 || *src.add(r) != 0xcb {
-                                floats_ok = false;
-                                break;
-                            }
-                            r += 9;
-                        }
-                        if floats_ok {
-                            emit!(word(ARR, n));
-                            let mut s2 = p;
-                            for _ in 0..ints {
-                                let t = *src.add(s2);
-                                s2 += 1;
-                                match t {
-                                    0x00..=0x7f => emit!(((t as u32) << 4) | INT),
-                                    0xe0..=0xff => {
-                                        emit!((((t as i8 as i32) as u32) << 4) | INT)
-                                    }
-                                    0xcc => {
-                                        emit!(((*src.add(s2) as u32) << 4) | INT);
-                                        s2 += 1;
-                                    }
-                                    0xcd => {
-                                        emit!(((be16(src, s2) as u32) << 4) | INT);
-                                        s2 += 2;
-                                    }
-                                    0xce => {
-                                        let v = be32(src, s2);
-                                        if v < (1 << 27) {
-                                            emit!((v << 4) | INT);
-                                        } else {
-                                            emit!(F64);
-                                            push_f!(v as f64);
-                                        }
-                                        s2 += 4;
-                                    }
-                                    0xd0 => {
-                                        emit!(((((*src.add(s2)) as i8 as i32) as u32) << 4) | INT);
-                                        s2 += 1;
-                                    }
-                                    0xd1 => {
-                                        emit!(((((be16(src, s2)) as i16 as i32) as u32) << 4) | INT);
-                                        s2 += 2;
-                                    }
-                                    _ => {
-                                        emit!(((be32(src, s2)) << 4) | INT);
-                                        s2 += 4;
-                                    }
-                                }
-                            }
-                            let f_start = fi;
-                            let mut s3 = q;
-                            for _ in ints..n {
-                                push_f!(f64::from_bits(be64(src, s3 + 1)));
-                                s3 += 9;
-                            }
-                            emit!(word(TYPED, FLOAT_ARR));
-                            emit!((n - ints) as u32);
-                            emit!(f_start as u32);
-                            p = r;
-                            ok = true;
-                        }
-                    }
+                    q += 9;
+                }
+                if scan_ok {
+                    emit!(word(TYPED, BIG_ARR));
+                    emit!(n as u32);
+                    // Safety: wasm32 offset of the first payload inside `mp`,
+                    // which outlives the tape for the JS reader.
+                    emit!(src.add(p + 1) as usize as u32);
+                    p = q;
+                    ok = true;
                 }
             }
             ok
         }};
     }
-    macro_rules! array_items {
-        ($n:expr) => {{
-            let mut rest: usize = $n;
-            if bin_refs && rest >= 16 {
+    macro_rules! array_float_run {
+        ($rest:ident) => {{
+            if bin_refs && $rest >= 16 && p < end && *src.add(p) == 0xcb {
                 let mut q = p;
                 let mut run = 0usize;
-                while run < rest && end - q >= 9 && *src.add(q) == 0xcb {
+                while run < $rest && end - q >= 9 && *src.add(q) == 0xcb {
                     q += 9;
                     run += 1;
                 }
@@ -1306,9 +1249,69 @@ unsafe fn fast_loop<const LIMITED: bool>(
                     emit!(run as u32);
                     emit!(f_start as u32);
                     p = q;
-                    rest -= run;
+                    $rest -= run;
                 }
             }
+        }};
+    }
+    macro_rules! array_items {
+        ($n:expr) => {{
+            let mut rest: usize = $n;
+            if bin_refs && rest > 16 && p < end && *src.add(p) != 0xcb {
+                if let Some((k, q, r)) = int_prefix_float_tail(src, end, p, rest) {
+                    let mut s2 = p;
+                    for _ in 0..k {
+                        let ty = *src.add(s2);
+                        match ty {
+                            0x00..=0x3f => {
+                                emit!(((ty as u32) << 4) | INT);
+                                s2 += 1;
+                            }
+                            0xe0..=0xff => {
+                                emit!((((ty as i8 as i32) as u32) << 4) | INT);
+                                s2 += 1;
+                            }
+                            0xcc => {
+                                emit!(((*src.add(s2 + 1) as u32) << 4) | INT);
+                                s2 += 2;
+                            }
+                            0xcd => {
+                                emit!(((be16(src, s2 + 1) as u32) << 4) | INT);
+                                s2 += 3;
+                            }
+                            0xce => {
+                                num!(be32(src, s2 + 1) as f64);
+                                s2 += 5;
+                            }
+                            0xd0 => {
+                                num!(*src.add(s2 + 1) as i8 as f64);
+                                s2 += 2;
+                            }
+                            0xd1 => {
+                                num!(be16(src, s2 + 1) as i16 as f64);
+                                s2 += 3;
+                            }
+                            _ => {
+                                num!(be32(src, s2 + 1) as i32 as f64);
+                                s2 += 5;
+                            }
+                        }
+                    }
+                    let remain = (rest - k) as u32;
+                    let f_start = fi;
+                    let mut s3 = q + 1;
+                    for _ in 0..remain {
+                        push_f!(f64::from_bits(be64(src, s3)));
+                        s3 += 9;
+                    }
+                    emit!(word(TYPED, FLOAT_ARR));
+                    emit!(remain);
+                    emit!(f_start as u32);
+                    p = r;
+                    rest = 0;
+                }
+            }
+            array_float_run!(rest);
             while rest > 0 && end - p >= 9 && *src.add(p) == 0xcb {
                 num!(f64::from_bits(be64(src, p + 1)));
                 p += 9;
@@ -1632,8 +1635,22 @@ unsafe fn fast_loop<const LIMITED: bool>(
             } else if scalar!(t) {
             } else {
                 match t {
-                    0x90..=0x9f => {
-                        let n = (t & 15) as usize;
+                    0x90..=0x9f | 0xdc | 0xdd => {
+                        let n = match t {
+                            0xdc => {
+                                need!(2);
+                                let v = be16(src, p) as usize;
+                                p += 2;
+                                v
+                            }
+                            0xdd => {
+                                need!(4);
+                                let v = be32(src, p) as usize;
+                                p += 4;
+                                v
+                            }
+                            _ => (t & 15) as usize,
+                        };
                         if n > MAX_PAYLOAD || n > end - p {
                             return Err(E_EOF);
                         }
@@ -1805,30 +1822,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
                         let l = be32(src, p) as usize;
                         p += 4;
                         long_string_token!(token_start, l);
-                    }
-                    0xdc => {
-                        need!(2);
-                        let n = be16(src, p) as usize;
-                        p += 2;
-                        if n > MAX_PAYLOAD || n > end - p {
-                            return Err(E_EOF);
-                        }
-                        if !try_bin_array!(n) && !try_big_array!(n) {
-                            emit!(word(ARR, n));
-                            add = array_items!(n);
-                        }
-                    }
-                    0xdd => {
-                        need!(4);
-                        let n = be32(src, p) as usize;
-                        p += 4;
-                        if n > MAX_PAYLOAD || n > end - p {
-                            return Err(E_EOF);
-                        }
-                        if !try_bin_array!(n) && !try_big_array!(n) {
-                            emit!(word(ARR, n));
-                            add = array_items!(n);
-                        }
                     }
                     0xd4 if p < end && *src.add(p) == 0x72 => {
                         need!(2);
