@@ -1732,6 +1732,71 @@ async function testRefilledBuffers (Old, Candidate) {
   }
 }
 
+// Reading must neither lose a frame that lies in the core's own memory nor detach
+// binaries of the value being read when the memory grows.
+function testReadsKeepOwnMemory (Old, Candidate) {
+  const { isDeepStrictEqual } = require('node:util')
+  const unwrap = (frame) => {
+    if (frame instanceof Error) throw frame
+    return Buffer.from(frame)
+  }
+  const run = (name, expected, body) => {
+    checks++
+    const context = `feature=readsKeepOwnMemory case=${name}`
+    try {
+      const got = body()
+      if (got instanceof Error) throw got
+      if (!isDeepStrictEqual(got, expected)) fail(context, 'wrong value')
+    } catch (err) {
+      fail(context, `${err && err.name}: ${err && err.message}`)
+    }
+  }
+  for (const size of [100, 65536, 300000]) {
+    // Not compressible, so the frame is as large as the data.
+    const data = Buffer.alloc(size)
+    for (let i = 0; i < size; i += 4) data.writeUInt32LE(i, i)
+    const reads = {
+      deserializeView: (s, frame) => s.deserializeView(frame),
+      deserialize: (s, frame) => s.deserialize(frame),
+      deserializeTo: (s, frame) => s.deserializeTo(undefined, frame)
+    }
+    for (const [name, read] of Object.entries(reads)) {
+      run(`${name} of serializeView size=${size}`, { data }, () => {
+        const s = new Candidate()
+        return read(s, s.serializeView({ data }))
+      })
+      run(`${name} of a decoded frame size=${size}`, { data }, () => {
+        const s = new Candidate()
+        const outer = unwrap(new Old().serialize({ frame: unwrap(new Old().serialize({ data })) }))
+        return read(s, s.deserialize(outer).frame)
+      })
+    }
+  }
+  // The core keeps dictionary key sets this large out of its shape cache, and
+  // JS asks for the keys after it has read the binary before them.
+  const wide = Object.fromEntries(Array.from({ length: 4500 }, (_, i) => [`productName:AA/inventory/warehouse/${i}`, i]))
+  for (const [writerName, Writer] of [['old', Old], ['new', Candidate]]) {
+    for (const size of [0, 10, 4000, 70000]) {
+      const value = [Buffer.alloc(size, 3), wide, Buffer.alloc(size, 4), wide]
+      const namespace = nextNamespace('widekeys')
+      try {
+        const writer = new Writer({ namespace })
+        const seed = unwrap(writer.serializeWithDictionary({ ok: true }))
+        const frame = unwrap(writer.serializeWithDictionary(value))
+        for (const copyBuffers of [undefined, true]) {
+          run(`dictionary writer=${writerName} size=${size} copyBuffers=${copyBuffers}`, value, () => {
+            const reader = new Candidate({ namespace, options: copyBuffers === undefined ? {} : { copyBuffers } })
+            reader.deserializeWithDictionary(seed)
+            return reader.deserializeWithDictionary(frame)
+          })
+        }
+      } finally {
+        cleanupNamespace(namespace)
+      }
+    }
+  }
+}
+
 // Decoded binaries are views of the serializer's memory by default. Writing such
 // a value back with the same serializer must keep its bytes, also when the
 // write needs more memory.
@@ -8364,6 +8429,7 @@ async function main () {
   await testHostBinaryDeferredCopies(Old, Candidate)
   await testRefilledBuffers(Old, Candidate)
   testWriteBackOwnViews(Old, Candidate)
+  testReadsKeepOwnMemory(Old, Candidate)
   testDamagedExtensionData()
   await testConstructorTiers(Old, Candidate)
   await testWideRawFrames(Old, Candidate)
