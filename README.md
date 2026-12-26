@@ -450,10 +450,12 @@ Awaiting a single `FrameStream.write()` at a time with a binary that does not co
 | Binary | Loopback TCP | In-memory stream |
 | :--- | :--- | :--- |
 | 8 KB | 0.95 to 1.03 times | 1.35 to 1.37 times |
-| 64 KB | 1.00 to 1.14 times (about 1.1 in the speed check) | 2.5 to 2.9 times |
+| 64 KB | 0.98 to 1.01 times (separate processes); 1.06 to 1.15 times (speed check) | 2.5 to 2.9 times |
 | 1 MB | About the same to about 1.1 times | 2.0 to 2.1 times |
 
-For 64 KB over loopback TCP, roughly half the extra time in the speed check comes from protecting the frame from later calls on the same serializer until the socket has taken it. 0.2.8 does not protect the frame this way. We did not identify the cause of the remaining extra time. `FrameStream.write()` can avoid copying the frame on a plain, connected Node.js TCP socket with nothing queued. It copies if four writes on the same serializer still need their frames, or when writing to other streams, including TLS sockets and streams on Bun. No change to your code is needed.
+For 64 KB over loopback TCP, writes took about the same time as in 0.2.8 when each version ran in its own process, as it would in an application loading one version. Writes took longer in the speed check, which alternates the two versions in one process. Protecting the frame from later calls on the same serializer until the socket has taken it accounts for part of the extra time. 0.2.8 does not protect the frame this way. The rest of the extra time in the shared process is unexplained.
+
+`FrameStream.write()` can avoid copying the frame on a plain, connected Node.js TCP socket with nothing queued. It copies if four writes on the same serializer still need their frames, or when writing to other streams, including TLS sockets and streams on Bun. No change to your code is needed.
 
 We measured reads and writes for 56 kinds of data with default options. With each operation and version in a separate process, 23 of the 112 operations took at least 1.03 times as long as in 0.2.8. With all 56 kinds measured in turn in one process per version, 20 more operations reached that threshold: 15 writes (10 of them writing arrays of records) and 5 reads. Record writes took up to about 1.6 times as long for records of floats. Those record-writing cases took 0.70 to 0.99 times as long in separate processes. A process that serializes many different kinds of data can see these slowdowns. We did not investigate the cause.
 
