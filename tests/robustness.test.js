@@ -2176,6 +2176,160 @@ async function runSections (sections) {
   }
 }
 
+async function testFloatArrays () {
+  const label = 'float-arrays'
+  const serializer = new Json({ namespace: `${label}-${process.pid}` })
+  const roundtrip = (value, what) => {
+    let got
+    try {
+      const frame = serializer.serialize(value)
+      if (frame instanceof Error) throw frame
+      got = serializer.deserialize(frame)
+    } catch (err) {
+      if (!noteTrap(`${label} ${what}`, err)) fail(`${label} ${what}`, `${err.name}: ${err.message}`)
+      return
+    }
+    check(`${label} ${what}`, isDeepStrictEqual(got, value), `mismatch (${what})`)
+  }
+  try {
+    const floats = Array.from({ length: 100000 }, (_, i) => Math.sin(i) * 1000)
+    roundtrip(floats, 'all-float 100k')
+    const intFirst = floats.slice()
+    intFirst[0] = 0
+    roundtrip(intFirst, 'int-first 100k')
+    // -0 reads back as 0 (it encodes as the integer 0), so scalars are
+    // compared with === plus Object.is for NaN.
+    {
+      const mixed = [1.5, 'a', 2.5, null, 3.5, -0, NaN, Infinity, -Infinity]
+      let got
+      try {
+        const frame = serializer.serialize(mixed)
+        if (frame instanceof Error) throw frame
+        got = serializer.deserialize(frame)
+      } catch (err) {
+        if (!noteTrap(`${label} mixed scalars`, err)) fail(`${label} mixed scalars`, `${err.name}: ${err.message}`)
+        got = undefined
+      }
+      check(`${label} mixed scalars`,
+        Array.isArray(got) && got.length === mixed.length &&
+          got.every((g, i) => Object.is(g, mixed[i]) || g === mixed[i]),
+        `mismatch (${got && got.map(String).join(',')})`)
+    }
+    roundtrip(Array.from({ length: 1000 }, (_, i) => ({ x: i * 0.5 + 0.25, y: `v${i}` })), 'records with floats')
+    roundtrip({ samples: floats.slice(0, 5000) }, 'float array field')
+
+    const dict = new Json({ dictionary: true, namespace: `${label}-dict-${process.pid}` })
+    try {
+      const frame = dict.serialize(intFirst.slice(0, 20000))
+      check(`${label} dictionary frame`, !(frame instanceof Error), frame && frame.message)
+      const got = dict.deserialize(frame)
+      check(`${label} dictionary roundtrip`, isDeepStrictEqual(got, intFirst.slice(0, 20000)))
+    } catch (err) {
+      if (!noteTrap(`${label} dictionary roundtrip`, err)) fail(`${label} dictionary roundtrip`, `${err.name}: ${err.message}`)
+    } finally {
+      try { dict.destroy() } catch {}
+    }
+
+    {
+      const makeTransport = () => {
+        const transport = new EventEmitter()
+        const chunks = []
+        transport.write = (chunk, cb) => { chunks.push(Buffer.from(chunk)); if (cb) queueMicrotask(cb); return true }
+        transport.end = () => {}
+        transport.destroy = () => {}
+        transport.on('error', () => {})
+        return { transport, chunks }
+      }
+      const out = makeTransport()
+      const writer = Json.createBlockFrameStream(out.transport, { blockSize: 64 << 20, flushInterval: 0 })
+      const values = [floats.slice(0, 5000), intFirst.slice(0, 5000)]
+      try {
+        await writer.writeV(values)
+        await writer.flush()
+        const input = makeTransport()
+        const reader = Json.createBlockFrameStream(input.transport, { blockSize: 64 << 20, flushInterval: 0 })
+        try {
+          const pending = reader.readV(values.length)
+          for (const chunk of out.chunks) input.transport.emit('data', chunk)
+          const got = await withTimeout(pending, READ_TIMEOUT_MS, `${label} block read`)
+          check(`${label} block stream`, isDeepStrictEqual(got, values), 'block stream mismatch')
+        } catch (err) {
+          if (!noteTrap(`${label} block stream`, err)) fail(`${label} block stream`, `${err.name}: ${err.message}`)
+        } finally {
+          try { reader.destroy() } catch {}
+        }
+      } finally {
+        try { writer.destroy() } catch {}
+      }
+    }
+
+    const frame = serializer.serialize(floats.slice(0, 1000))
+    if (frame instanceof Error) {
+      fail(`${label} truncated frame`, `serialize failed: ${frame.message}`)
+    } else {
+      let truncatedResult
+      try {
+        truncatedResult = serializer.deserialize(frame.subarray(0, frame.length - 10))
+      } catch (err) {
+        truncatedResult = err
+      }
+      check(`${label} truncated frame`, truncatedResult instanceof Error && !isWasmTrap(truncatedResult),
+        `got ${valueText(truncatedResult)}`)
+    }
+  } finally {
+    try { serializer.destroy() } catch {}
+  }
+}
+
+function testShapeCacheLimits () {
+  const label = 'shape-cache-limits'
+  const producer = new Json({ namespace: `${label}-producer-${process.pid}` })
+  const target = new Json({ namespace: `${label}-target-${process.pid}` })
+  try {
+    const frames = []
+    for (let k = 0; k < 5000; k++) {
+      frames.push(producer.serialize({ [`a${k}`]: 1, [`b${k}`]: 2, [`c${k}`]: 3, [`d${k}`]: 4 }))
+    }
+    check(`${label} producer frames`, frames.every((f) => !(f instanceof Error)))
+    let failures = 0
+    for (let pass = 0; pass < 2; pass++) {
+      for (let k = 0; k < frames.length; k++) {
+        let got
+        try {
+          got = target.deserialize(frames[k])
+        } catch (err) {
+          if (!noteTrap(`${label} decode`, err)) failures++
+          continue
+        }
+        if (got instanceof Error || isWasmTrap(got)) { failures++; continue }
+        if ((k === 0 || k === 2499 || k === 4999) &&
+          !isDeepStrictEqual(got, { [`a${k}`]: 1, [`b${k}`]: 2, [`c${k}`]: 3, [`d${k}`]: 4 })) failures++
+      }
+    }
+    check(`${label} 5000 alternating key sets x2`, failures === 0, `${failures} failures`)
+
+    const dict = new Json({ dictionary: true, namespace: `${label}-dict-${process.pid}` })
+    try {
+      const records = Array.from({ length: 300 }, (_, k) => ({ [`only${k}a`]: k, [`only${k}b`]: `${k}` }))
+      let dictFailures = 0
+      for (const rec of records) {
+        const frame = dict.serialize(rec)
+        if (frame instanceof Error) { dictFailures++; continue }
+        const got = dict.deserialize(frame)
+        if (!isDeepStrictEqual(got, rec)) dictFailures++
+      }
+      check(`${label} dictionary unique keys 300`, dictFailures === 0, `${dictFailures} failures`)
+    } catch (err) {
+      if (!noteTrap(`${label} dictionary unique keys`, err)) fail(`${label} dictionary unique keys`, `${err.name}: ${err.message}`)
+    } finally {
+      try { dict.destroy() } catch {}
+    }
+  } finally {
+    try { producer.destroy() } catch {}
+    try { target.destroy() } catch {}
+  }
+}
+
 async function main () {
   if (process.argv[2] === '--worker') {
     const namespace = process.argv[3]
@@ -2197,6 +2351,8 @@ async function main () {
       ['frame-stream-cost', testFrameStreamCost],
       ['block-decode-errors', testBlockDecodeErrors],
       ['block-shape-rollback', testBlockShapeRollback],
+      ['float-arrays', testFloatArrays],
+      ['shape-cache-limits', testShapeCacheLimits],
     ])
     process.stdout.write(JSON.stringify({ checks, failures }) + '\n')
     return
