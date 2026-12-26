@@ -959,9 +959,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
     let mut map_active = false;
     let mut map_snap: Option<MapSnap> = None;
     let mut frames: Vec<FastFrame> = Vec::new();
-    // Pending-value count outside each open container, and whether that
-    // container is a normal array. Stale frames are popped lazily.
-    let mut contexts: Vec<u64> = Vec::new();
     let mut keybuf: Vec<u8> = Vec::new();
     let mut enc: Vec<u8> = Vec::new();
     // Start of the key array of every `WIDE_REC`, by ordinal, and its
@@ -1180,41 +1177,48 @@ unsafe fn fast_loop<const LIMITED: bool>(
             ok
         }};
     }
-    // Short leading runs of floats are cheaper as scalar tape entries than
-    // as a typed run; leave runs of 16 or more for the FLOAT_ARR path.
+    // Read the numbers at the front of an array here instead of one by one in
+    // the main dispatch. A run of 16 or more floats becomes one `FLOAT_ARR`.
     macro_rules! array_items {
         ($n:expr) => {{
             let mut rest: usize = $n;
-            let mut q = p;
-            let mut count = 0usize;
-            while count < rest && count < 16 && end - q >= 9 && *src.add(q) == 0xcb {
-                count += 1;
-                q += 9;
-            }
-            if count < 16 {
-                let mut s3 = p + 1;
-                for _ in 0..count {
-                    num!(f64::from_bits(be64(src, s3)));
-                    s3 += 9;
+            while rest > 0 && p < end {
+                let s = *src.add(p);
+                if s == 0xcb {
+                    let start = p;
+                    let mut count = 0usize;
+                    while count < rest && end - p >= 9 && *src.add(p) == 0xcb {
+                        count += 1;
+                        p += 9;
+                    }
+                    if count == 0 {
+                        break;
+                    }
+                    if bin_refs && count >= 16 {
+                        emit!(word(TYPED, FLOAT_ARR));
+                        emit!(count as u32);
+                        emit!(fi as u32);
+                        for i in 0..count {
+                            push_f!(f64::from_bits(be64(src, start + 1 + i * 9)));
+                        }
+                    } else {
+                        for i in 0..count {
+                            num!(f64::from_bits(be64(src, start + 1 + i * 9)));
+                        }
+                    }
+                    rest -= count;
+                } else {
+                    p += 1;
+                    if s < 0x40 {
+                        emit!(((s as u32) << 4) | INT);
+                    } else if !scalar!(s) {
+                        p -= 1;
+                        break;
+                    }
+                    rest -= 1;
                 }
-                p = q;
-                rest -= count;
             }
             rest as u64
-        }};
-    }
-    macro_rules! push_ctx {
-        ($arr:expr) => {{
-            let arr: bool = $arr;
-            while let Some(&top) = contexts.last() {
-                if (top >> 1) >= left {
-                    contexts.pop();
-                } else {
-                    break;
-                }
-            }
-            reserve(&mut contexts, 1)?;
-            contexts.push(((left - 1) << 1) | (arr as u64));
         }};
     }
     macro_rules! fallback {
@@ -1336,7 +1340,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
             return Err(E_EOF);
         }
         left = 1;
-        contexts.clear();
         while left > 0 {
             if p >= end {
                 return Err(E_EOF);
@@ -1467,8 +1470,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
             }
 
             let mut add: u64 = 0;
-            let mut is_array = false;
-            let mut float_run: u64 = 0;
             let mut new_map: Option<(usize, usize, usize, bool)> = None;
 
             if t & 0xe0 == 0xa0 {
@@ -1532,47 +1533,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
                 } else {
                     emit!(((t as u32) << 4) | INT);
                 }
-            } else if t == 0xcb {
-                if bin_refs && end - token_start >= 144 && *src.add(token_start + 9) == 0xcb {
-                    while let Some(&top) = contexts.last() {
-                        if (top >> 1) >= left {
-                            contexts.pop();
-                        } else {
-                            break;
-                        }
-                    }
-                    if let Some(&top) = contexts.last() {
-                        if top & 1 != 0 {
-                            let max = left - (top >> 1);
-                            if max >= 16 {
-                                let mut count: u64 = 0;
-                                let mut q = token_start;
-                                while count < max && end - q >= 9 && *src.add(q) == 0xcb {
-                                    q += 9;
-                                    count += 1;
-                                }
-                                if count >= 16 {
-                                    let f_start = fi;
-                                    let mut s3 = token_start + 1;
-                                    for _ in 0..count {
-                                        push_f!(f64::from_bits(be64(src, s3)));
-                                        s3 += 9;
-                                    }
-                                    emit!(word(TYPED, FLOAT_ARR));
-                                    emit!(count as u32);
-                                    emit!(f_start as u32);
-                                    p = q;
-                                    float_run = count;
-                                }
-                            }
-                        }
-                    }
-                }
-                if float_run == 0 {
-                    need!(8);
-                    num!(f64::from_bits(be64(src, p)));
-                    p += 8;
-                }
             } else if scalar!(t) {
             } else {
                 match t {
@@ -1598,7 +1558,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
                         if !try_bin_array!(n) && !try_big_array!(n) {
                             emit!(word(ARR, n));
                             add = array_items!(n);
-                            is_array = true;
                         }
                     }
                     0x80..=0x8f | 0xde | 0xdf => {
@@ -1975,13 +1934,7 @@ unsafe fn fast_loop<const LIMITED: bool>(
             if map_active {
                 if let Some(top) = frames.last_mut() {
                     match top {
-                        FastFrame::Values { remaining } => {
-                            if float_run != 0 {
-                                *remaining -= float_run;
-                            } else {
-                                *remaining -= 1;
-                            }
-                        }
+                        FastFrame::Values { remaining } => *remaining -= 1,
                         FastFrame::Map {
                             remaining,
                             expecting_key,
@@ -1993,9 +1946,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
                     }
                 }
                 if let Some((obj_pos, pairs, keys_start, wide)) = new_map {
-                    if add > 0 {
-                        push_ctx!(false);
-                    }
                     reserve(&mut frames, 1)?;
                     frames.push(FastFrame::Map {
                         remaining: (pairs as u64) * 2,
@@ -2006,7 +1956,6 @@ unsafe fn fast_loop<const LIMITED: bool>(
                         keys_start,
                     });
                 } else if add != 0 {
-                    push_ctx!(is_array);
                     reserve(&mut frames, 1)?;
                     frames.push(FastFrame::Values { remaining: add });
                 }
@@ -2042,21 +1991,11 @@ unsafe fn fast_loop<const LIMITED: bool>(
                     map_active = false;
                     map_snap = None;
                 }
-                left = match left.checked_sub(if float_run != 0 { float_run } else { 1 })
-                    .and_then(|v| v.checked_add(add))
-                {
-                    Some(v) => v,
-                    None => return Err(E_EOF),
-                };
-            } else if float_run != 0 {
-                left = match left.checked_sub(float_run).and_then(|v| v.checked_add(add)) {
+                left = match left.checked_sub(1).and_then(|v| v.checked_add(add)) {
                     Some(v) => v,
                     None => return Err(E_EOF),
                 };
             } else {
-                if add != 0 {
-                    push_ctx!(is_array);
-                }
                 left -= 1;
                 if add != 0 {
                     left = match left.checked_add(add) {

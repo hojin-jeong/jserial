@@ -6153,6 +6153,136 @@ function testReviewFloatLaneGrowth (Old, Candidate) {
   }
 }
 
+function testFloatRuns (Old, Candidate) {
+  const run = (n) => Array.from({ length: n }, (_, i) => i + 0.5)
+  const mapValue = new Map([
+    [1, [1, ...run(16)]],
+    [2, 'tail'],
+    [3, [...run(17), 'x']],
+    [4, 7],
+  ])
+  const mapExpected = {
+    1: [1, ...run(16)],
+    2: 'tail',
+    3: [...run(17), 'x'],
+    4: 7,
+  }
+  const cases = []
+  for (const n of [15, 16, 17]) {
+    cases.push(
+      [`alone-${n}`, run(n)],
+      [`after-int-${n}`, [7, ...run(n)]],
+      [`after-null-${n}`, [null, ...run(n)]],
+      [`after-false-${n}`, [false, ...run(n)]],
+      [`after-true-${n}`, [true, ...run(n)]]
+    )
+  }
+  cases.push(
+    ['after-uint-16', [300, ...run(16)]],
+    ['leading-scalar-runs', [1.5, null, ...run(16), true, ...run(17)]],
+    ['two-runs-null', [...run(16), null, ...run(16)]],
+    ['two-runs-string', [...run(17), 'x', ...run(16), 'tail']],
+    ['nested-object-fields', {
+      before: 1,
+      list: [2, ...run(17), 'tail'],
+      after: 'more',
+      inner: { values: [...run(16), 3], tail: 4 },
+      last: null,
+    }],
+    ['integer-key-map', mapValue, mapExpected],
+    ['integer-key-object', { 10: [1, ...run(16)], 20: 'tail', 30: [...run(17), 'x'], 40: 7 }]
+  )
+  for (const copyBuffers of [true, false]) {
+    const opts = { options: { copyBuffers } }
+    const oldBase = new Old(opts)
+    const oldWrite = new Old(opts)
+    const oldRead = new Old(opts)
+    const newBase = new Candidate(opts)
+    const newWrite = new Candidate(opts)
+    const newRead = new Candidate(opts)
+    try {
+      for (const [name, value, expectedValue = value] of cases) {
+        const base = `feature=floatRuns copyBuffers=${copyBuffers} case=${name}`
+        const expected = runPair(oldBase, oldBase, value)
+        checks++
+        if (expected.stage !== 'value') {
+          fail(`${base} old`, `${expected.stage}: ${valueText(expected.error || expected.value)}`)
+          continue
+        }
+        let issue = compareValues(expected.value, expectedValue)
+        if (issue) fail(`${base} old`, issue)
+        for (const [direction, actual] of [
+          ['old->new', runPair(oldWrite, newRead, value)],
+          ['new->old', runPair(newWrite, oldRead, value)],
+          ['new->new', runPair(newBase, newBase, value)],
+        ]) {
+          checks++
+          issue = outcomeDiff(actual, expected)
+          if (issue) {
+            fail(`${base} direction=${direction}`, issue)
+            continue
+          }
+          const valueIssue = compareValues(actual.value, expectedValue)
+          if (valueIssue) fail(`${base} direction=${direction}`, valueIssue)
+        }
+      }
+    } finally {
+      for (const serializer of [oldBase, oldWrite, oldRead, newBase, newWrite, newRead]) {
+        try { serializer.destroy && serializer.destroy() } catch {}
+      }
+    }
+  }
+  const floatToken = (v) => {
+    const b = Buffer.alloc(9)
+    b[0] = 0xcb
+    b.writeDoubleBE(v, 1)
+    return b
+  }
+  const header = mpArrayHeader(16)
+  const cutPayload = Buffer.concat([header, ...run(16).map(floatToken)]).subarray(0, header.length + 8 * 9 + 5)
+  const overclaimPayload = Buffer.concat([mpArrayHeader(20), ...run(16).map(floatToken)])
+  const badFrames = [
+    ['cut-mid-float', makeFrame(cutPayload)],
+    ['array-overclaim', makeFrame(overclaimPayload)],
+  ]
+  const validValue = [0, ...run(16), 'tail']
+  for (const copyBuffers of [true, false]) {
+    const opts = { options: { copyBuffers } }
+    const oldReader = new Old(opts)
+    const serializer = new Candidate(opts)
+    try {
+      const validFrame = serializer.serialize(validValue)
+      if (validFrame instanceof Error) {
+        fail(`feature=floatRuns truncated copyBuffers=${copyBuffers} serialize`, validFrame)
+        continue
+      }
+      for (const [name, badFrame] of badFrames) {
+        const context = `feature=floatRuns truncated copyBuffers=${copyBuffers} case=${name}`
+        const expected = syncOutcome(() => oldReader.deserialize(badFrame))
+        checks++
+        if (expected.stage !== 'throw') {
+          fail(`${context} old`, expected.stage === 'value' ? `decoded ${valueText(expected.value)}` : `${expected.stage}: ${valueText(expected.error)}`)
+        }
+        const actual = syncOutcome(() => serializer.deserialize(badFrame))
+        checks++
+        const issue = outcomeDiff(actual, expected)
+        if (issue) fail(context, issue)
+        checks++
+        const recovered = syncOutcome(() => serializer.deserialize(validFrame))
+        if (recovered.stage !== 'value') {
+          fail(`${context} recovery`, `${recovered.stage}: ${valueText(recovered.error || recovered.value)}`)
+        } else {
+          const recoveryIssue = compareValues(recovered.value, validValue)
+          if (recoveryIssue) fail(`${context} recovery`, recoveryIssue)
+        }
+      }
+    } finally {
+      try { oldReader.destroy && oldReader.destroy() } catch {}
+      try { serializer.destroy && serializer.destroy() } catch {}
+    }
+  }
+}
+
 async function testReviewCoreFixes (Old, Candidate) {
   testReviewViewShapeGrowth(Old, Candidate)
   await testReviewBlockStreamIsolation(Old, Candidate)
@@ -8592,6 +8722,7 @@ async function main () {
   await testBlockFrameStreamRejectedWrite(Old, Candidate)
   await testSendFailureRecovery(Old, Candidate)
   await testReviewCoreFixes(Old, Candidate)
+  testFloatRuns(Old, Candidate)
   await testReviewBlockMixedFastPaths(Old, Candidate)
   await testReviewSlotGeneration(Candidate)
   testReviewClearPrevious(Candidate)
