@@ -749,25 +749,41 @@ async function recordsFrameReadPair(ctx) {
 
 async function tcpWritePair(ctx, size, writesPerRound) {
     const value = { d: randomBytes(size) }
+    // Each round uses a fresh connection. On a persistent connection the
+    // send-buffer autotuning outcome depends on which side burst first
+    // during warmup (the first burster wins buffer growth and the other
+    // side stays paced several times slower for the life of the process,
+    // with identical code on both sides), which would measure warmup
+    // order instead of write cost. A fresh connection gives both sides
+    // identical initial TCP state every round.
     const makeSide = async (Cls, label) => {
         const serializer = new Cls({ namespace: `bench-tcp-${label}-${size}-${process.pid}` })
         const chunks = []
+        const live = new Set()
         const server = net.createServer((sock) => {
+            live.add(sock)
             sock.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
             sock.on('error', () => {})
+            sock.on('close', () => live.delete(sock))
         })
         await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-        const socket = net.connect(server.address().port, '127.0.0.1')
-        await new Promise((resolve) => socket.once('connect', resolve))
-        socket.setNoDelay(true)
-        const frame = Cls.createFrameStream(serializer, socket)
-        return { Cls, serializer, server, socket, frame, chunks }
+        const connect = async () => {
+            const socket = net.connect(server.address().port, '127.0.0.1')
+            await new Promise((resolve) => socket.once('connect', resolve))
+            socket.setNoDelay(true)
+            live.add(socket)
+            socket.on('close', () => live.delete(socket))
+            return { socket, frame: Cls.createFrameStream(serializer, socket) }
+        }
+        return { Cls, serializer, server, chunks, live, connect }
     }
     const sides = [await makeSide(ctx.Base, 'base'), await makeSide(ctx.Cand, 'cand')]
     for (const side of sides) {
         const expected = side.serializer.serialize(value).length
         const before = side.chunks.reduce((sum, chunk) => sum + chunk.length, 0)
-        await side.frame.write(value)
+        const { socket, frame } = await side.connect()
+        await frame.write(value)
+        socket.destroy()
         const deadline = Date.now() + 5000
         while (side.chunks.reduce((sum, chunk) => sum + chunk.length, 0) < before + expected) {
             if (Date.now() > deadline) throw new Error('TCP validation timed out')
@@ -785,7 +801,12 @@ async function tcpWritePair(ctx, size, writesPerRound) {
     }
     const makeTimerFor = (side) => makeTimer(() => ({
         run: async () => {
-            for (let i = 0; i < writesPerRound; i++) await side.frame.write(value)
+            const { socket, frame } = await side.connect()
+            try {
+                for (let i = 0; i < writesPerRound; i++) await frame.write(value)
+            } finally {
+                socket.destroy()
+            }
         },
         done: () => { side.chunks.length = 0 }
     }), true)
@@ -794,7 +815,7 @@ async function tcpWritePair(ctx, size, writesPerRound) {
         cand: makeTimerFor(sides[1]),
         cleanup() {
             for (const side of sides) {
-                side.socket.destroy()
+                for (const sock of side.live) sock.destroy()
                 side.server.close()
                 side.serializer.destroy()
             }
