@@ -1209,6 +1209,113 @@ async function testStreamDecodedBinariesSurviveReuse () {
   }
 }
 
+function testDictionaryFrameInsideDictionaryFrame () {
+  const namespace = `dict-nested-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const writer = new JsonSerializer({ namespace })
+  const reader = new JsonSerializer({ namespace })
+  try {
+    const first = Buffer.from(writer.serializeWithDictionary({ payload: Buffer.from([1]) }))
+    reader.deserializeWithDictionary(first)
+    const pad = deterministicBytes(3000, 'dict-nested-pad').toString('hex')
+    const inner = { z1: 1, q: 'inner', list: [{ m: 1, n: pad }, { m: 2, n: 'b' }] }
+    const innerFrame = Buffer.from(writer.serializeWithDictionary(inner))
+    const outer = Buffer.from(writer.serializeWithDictionary({ payload: innerFrame }))
+    const payload = reader.deserializeWithDictionary(outer).payload
+    assert.ok(Buffer.from(payload).equals(innerFrame), 'outer payload changed')
+    assert.deepStrictEqual(reader.deserializeWithDictionary(payload), inner)
+  } finally {
+    writer.destroy()
+    reader.destroy()
+  }
+}
+
+function testForeignSerializerOwnsFrameBytes () {
+  const writer = new JsonSerializer({ options: { useRecords: false } })
+  try {
+    const frame = (i) => Buffer.from(writer.serialize({ i, d: deterministicBytes(64, 'foreign-' + i) }))
+    const check = (frames, label) => {
+      const chunk = Buffer.concat(frames)
+      const expected = frames.map((f) => Buffer.from(f))
+      const processor = new BaseFrameProcessor({ deserializeView: (b) => b })
+      const got = processor.processChunk(chunk)
+      assert.strictEqual(got.length, frames.length, `${label} frame count`)
+      chunk.fill(0)
+      for (let i = 0; i < got.length; i++) {
+        assert.ok(Buffer.from(got[i]).equals(expected[i]), `${label} frame ${i} changed`)
+      }
+    }
+    check([frame(1), frame(2), frame(3)], 'several frames')
+    check([frame(4)], 'single frame')
+  } finally {
+    writer.destroy()
+  }
+}
+
+async function testChunkInExtraCoreWhileWriting () {
+  const srv = net.createServer((sock) => {
+    sock.on('error', () => {})
+    sock.pause()
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const client = net.connect({ port: srv.address().port, host: '127.0.0.1' })
+  client.on('error', () => {})
+  await new Promise((resolve) => client.once('connect', resolve))
+  const ser = new JsonSerializer({ options: { useRecords: false, mapsAsObjects: true }, namespace: `extra-core-${process.pid}-${Date.now()}` })
+  const plain = new JsonSerializer({ options: { useRecords: false } })
+  let pending
+  try {
+    const fs = JsonSerializer.createFrameStream(ser, client)
+    pending = fs.write({ d: deterministicBytes(30 << 20, 'extra-core-write') }).catch(() => {})
+    await new Promise((resolve) => setImmediate(resolve))
+    const frames = Array.from({ length: 12 }, (_, i) =>
+      Buffer.from(plain.serialize({ i: i + 1, d: Buffer.alloc(3000, i + 1) })))
+    const bundle = Buffer.concat(frames)
+    const holder = ser.deserialize(Buffer.from(ser.serialize({ bundle })))
+    const got = new BaseFrameProcessor(ser).processChunk(holder.bundle)
+    assert.strictEqual(got.length, 12)
+    for (let i = 0; i < got.length; i++) {
+      assert.strictEqual(got[i].i, i + 1)
+      assert.ok(Buffer.from(got[i].d).every((b) => b === i + 1), `bundle frame ${i} changed`)
+    }
+  } finally {
+    client.destroy()
+    srv.close()
+    if (pending) await withTimeout(pending, 10000, 'extra-core write settles')
+    ser.destroy()
+    plain.destroy()
+  }
+}
+
+async function testHeldViewLimitAfterThrow () {
+  const HELD_VIEW = Symbol.for('jserial.serializeViewHeld')
+  for (const options of [undefined, { useRecords: false }]) {
+    const serializer = new JsonSerializer({
+      options,
+      namespace: `held-count-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    })
+    const held = []
+    try {
+      assert.strictEqual(typeof serializer[HELD_VIEW], 'function')
+      for (let i = 0; i < 12; i++) {
+        let threw = false
+        let outcome
+        try {
+          outcome = serializer[HELD_VIEW]({ get bad () { throw new Error('held boom') } })
+        } catch {
+          threw = true
+        }
+        assert.ok(i < 4 ? threw : outcome === null, `throwing serialization ${i}`)
+        const view = serializer[HELD_VIEW]({ i })
+        if (view) held.push(view)
+      }
+      assert.strictEqual(held.length, 4, 'at most four held views survive throwing serializations')
+    } finally {
+      for (const view of held) view.release()
+      serializer.destroy()
+    }
+  }
+}
+
 function testCorruptThenGoodFallback () {
   const ser = new JsonSerializer({ options: { useRecords: true, mapsAsObjects: false }, namespace: `corrupt-fb-${process.pid}` })
   try {
@@ -1247,6 +1354,10 @@ async function main () {
   testCorruptThenGoodFallback()
   testCorruptStreamChunks()
   await testStreamDecodedBinariesSurviveReuse()
+  testDictionaryFrameInsideDictionaryFrame()
+  testForeignSerializerOwnsFrameBytes()
+  await testChunkInExtraCoreWhileWriting()
+  await testHeldViewLimitAfterThrow()
   await testBrowserFrameStream()
   testBrowserNoBuffer()
   console.log('STREAM TESTS: ALL PASSED')

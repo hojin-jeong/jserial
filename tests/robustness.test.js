@@ -623,11 +623,17 @@ function testWideKeyMemoryBound () {
 }
 
 function testConstructorMemoryBound () {
+  // 3000 changing 20-key shapes exceed the 98304-unit constructor budget and
+  // force repeated resets. Measured growth after forced GC is about 17 MiB on
+  // Node 26 and 5.5 MiB on Node 20 (V8 retains transiently compiled code until
+  // later GC cycles), so the real bound asserted here is 24 MiB.
+  const CONSTRUCTOR_HEAP_BOUND = 24 * 1024 * 1024
+  const SHAPES = 3000
   const run = (label, scalar) => {
     const writer = new Json({ options: { copyBuffers: true } })
     const frames = []
     try {
-      for (let i = 0; i < 1200; i++) {
+      for (let i = 0; i < SHAPES; i++) {
         const items = Array.from({ length: 32 }, (_, j) => {
           const value = {}
           for (let k = 0; k < 20; k++) {
@@ -661,8 +667,8 @@ function testConstructorMemoryBound () {
       forceGC()
       const after = process.memoryUsage().heapUsed
       const growth = after - base
-      check(`${label} heap growth`, growth <= 16 * 1024 * 1024,
-        `heap grew ${growth} bytes retaining unique constructors (base ${base}, after ${after})`)
+      check(`${label} heap growth`, growth <= CONSTRUCTOR_HEAP_BOUND,
+        `heap grew ${growth} bytes retaining unique constructors (bound ${CONSTRUCTOR_HEAP_BOUND}, base ${base}, after ${after})`)
     } finally {
       try { reader.destroy() } catch {}
     }
@@ -2246,6 +2252,11 @@ async function testFloatArrays () {
     const intFirst = floats.slice()
     intFirst[0] = 0
     roundtrip(intFirst, 'int-first 100k')
+    const run = (n) => Array.from({ length: n }, (_, i) => i + 0.5)
+    for (const n of [15, 16, 17]) roundtrip(run(n), `float run ${n}`)
+    roundtrip([1, 2, ...run(20), 3, 4], 'float run starting mid-array')
+    roundtrip([0, ...run(17), 'x', ...run(16), 2, ...run(15), ...run(16), null], 'several float runs')
+    roundtrip({ a: [1, ...run(16), 'tail'], b: { c: [2, 3, ...run(17), 4] } }, 'nested float runs')
     // -0 reads back as 0 (it encodes as the integer 0), so scalars are
     // compared with === plus Object.is for NaN.
     {
@@ -2267,12 +2278,13 @@ async function testFloatArrays () {
     roundtrip(Array.from({ length: 1000 }, (_, i) => ({ x: i * 0.5 + 0.25, y: `v${i}` })), 'records with floats')
     roundtrip({ samples: floats.slice(0, 5000) }, 'float array field')
 
-    const dict = new Json({ dictionary: true, namespace: `${label}-dict-${process.pid}` })
+    const dict = new Json({ namespace: `${label}-dict-${process.pid}` })
     try {
-      const frame = dict.serialize(intFirst.slice(0, 20000))
+      const values = intFirst.slice(0, 20000)
+      const frame = dict.serializeWithDictionary(values)
       check(`${label} dictionary frame`, !(frame instanceof Error), frame && frame.message)
-      const got = dict.deserialize(frame)
-      check(`${label} dictionary roundtrip`, isDeepStrictEqual(got, intFirst.slice(0, 20000)))
+      const got = dict.deserializeWithDictionary(frame)
+      check(`${label} dictionary roundtrip`, isDeepStrictEqual(got, values))
     } catch (err) {
       if (!noteTrap(`${label} dictionary roundtrip`, err)) fail(`${label} dictionary roundtrip`, `${err.name}: ${err.message}`)
     } finally {
@@ -2357,14 +2369,14 @@ function testShapeCacheLimits () {
     }
     check(`${label} 5000 alternating key sets x2`, failures === 0, `${failures} failures`)
 
-    const dict = new Json({ dictionary: true, namespace: `${label}-dict-${process.pid}` })
+    const dict = new Json({ namespace: `${label}-dict-${process.pid}` })
     try {
       const records = Array.from({ length: 300 }, (_, k) => ({ [`only${k}a`]: k, [`only${k}b`]: `${k}` }))
       let dictFailures = 0
       for (const rec of records) {
-        const frame = dict.serialize(rec)
+        const frame = dict.serializeWithDictionary(rec)
         if (frame instanceof Error) { dictFailures++; continue }
-        const got = dict.deserialize(frame)
+        const got = dict.deserializeWithDictionary(frame)
         if (!isDeepStrictEqual(got, rec)) dictFailures++
       }
       check(`${label} dictionary unique keys 300`, dictFailures === 0, `${dictFailures} failures`)
