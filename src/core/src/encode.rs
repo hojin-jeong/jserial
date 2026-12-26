@@ -227,6 +227,15 @@ impl<'a> Enc<'a> {
         reserve(self.mp, rest.saturating_add(extra))
     }
 
+    /// `room` for a few bytes beyond the tape bound. A small output may double.
+    #[inline(always)]
+    fn extra(&mut self, i: usize, n: usize) -> R<()> {
+        if self.mp.capacity() < crate::util::LARGE_BUFFER {
+            return Ok(());
+        }
+        self.room(i, n)
+    }
+
     fn record_hole(&mut self, offset: usize, len: usize) -> R<()> {
         if offset > u32::MAX as usize || len > u32::MAX as usize {
             return Err(E_TAPE);
@@ -253,7 +262,7 @@ impl<'a> Enc<'a> {
                     self.mp.push(0x40 | slot);
                 } else {
                     let def = self.shapes.shapes[n].enc.len();
-                    self.room(i, def)?;
+                    self.extra(i, def)?;
                     let k = self.nrec & 63;
                     self.nrec += 1;
                     self.owner[k] = n as u32;
@@ -305,20 +314,21 @@ impl<'a> Enc<'a> {
                 if let Some(slot) = existing {
                     self.mp.push(0x40 | slot as u8);
                 } else {
-                    let enc = copy(self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc.as_slice())?;
-                    self.room(i, enc.len())?;
+                    let len = self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc.len();
+                    self.extra(i, len)?;
+                    let shape = &mut self.shapes.shapes[n];
                     let slot = self.seq_enc.next;
                     self.seq_enc.next = (slot + 1) & 31;
                     install_slot(
                         &mut self.seq_enc.slots,
                         &mut self.seq_enc.by_enc,
                         slot,
-                        &enc,
+                        &shape.enc,
                         n as u32,
                     )?;
-                    self.shapes.shapes[n].seq_slot = slot as u8;
+                    shape.seq_slot = slot as u8;
                     self.mp.extend_from_slice(&[0xd4, 0x72, 0x40 | slot as u8]);
-                    self.mp.extend_from_slice(&enc);
+                    self.mp.extend_from_slice(&shape.enc);
                 }
             }
             EncodeMode::Dict => {
@@ -362,21 +372,23 @@ impl<'a> Enc<'a> {
                     self.changed_shared = true;
                     self.mp.push(0x40 | idx as u8);
                 } else {
-                    let enc = copy(self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc.as_slice())?;
+                    let enc = &self.shapes.shapes.get(n).ok_or(E_TAPE)?.enc;
                     let existing_slot = self
                         .dict_enc
                         .slots
                         .iter()
-                        .position(|s| s.as_ref().is_some_and(|s| s.enc == enc));
+                        .position(|s| s.as_ref().is_some_and(|s| s.enc == *enc));
                     if let Some(slot) = existing_slot {
                         self.mp.push(0x60 | slot as u8);
                     } else {
-                        self.room(i, enc.len())?;
+                        let len = enc.len();
+                        self.extra(i, len)?;
+                        let enc = &self.shapes.shapes[n].enc;
                         let slot = self.dict_enc.next & 31;
                         self.dict_enc.next += 1;
-                        set_slot(&mut self.dict_enc.slots, slot, &enc, n as u32)?;
+                        set_slot(&mut self.dict_enc.slots, slot, enc, n as u32)?;
                         self.mp.extend_from_slice(&[0xd4, 0x72, 0x60 | slot as u8]);
-                        self.mp.extend_from_slice(&enc);
+                        self.mp.extend_from_slice(enc);
                     }
                 }
             }
@@ -459,7 +471,7 @@ impl<'a> Enc<'a> {
                 DATE => {
                     let ms = *self.f.get(self.fi).ok_or(E_TAPE)?;
                     self.fi += 1;
-                    self.room(i, 16)?;
+                    self.extra(i, 16)?;
                     date::encode_date(ms, self.mp);
                 }
                 BIGINT => {
@@ -468,7 +480,7 @@ impl<'a> Enc<'a> {
                     }
                     let end = self.bi.checked_add(n).ok_or(E_TAPE)?;
                     let raw = self.b.get(self.bi..end).ok_or(E_TAPE)?;
-                    self.room(i, 16)?;
+                    self.extra(i, 16)?;
                     self.bi = end;
                     if n == 8 {
                         // Already the big-endian i64 payload.
@@ -497,7 +509,7 @@ impl<'a> Enc<'a> {
                     if n > MAX_PAYLOAD {
                         return Err(E_TAPE);
                     }
-                    self.room(i, 8)?;
+                    self.extra(i, 8)?;
                     if self.mode != EncodeMode::Sequential {
                         self.mp.extend_from_slice(&[0xd4, 0x73, 0x00]);
                     }

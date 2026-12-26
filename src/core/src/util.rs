@@ -17,9 +17,6 @@ pub const LARGE_BUFFER: usize = 64 * 1024 * 1024;
 #[inline(never)]
 fn grow_vec<T>(v: &mut Vec<T>, additional: usize) -> Result<(), std::collections::TryReserveError> {
     let cap = v.capacity();
-    if cap.saturating_mul(std::mem::size_of::<T>()) < LARGE_BUFFER {
-        return v.try_reserve(additional);
-    }
     if v.is_empty() {
         // Nothing to copy, so give the old buffer back first.
         *v = Vec::new();
@@ -39,6 +36,9 @@ impl<T> FallibleReserve for Vec<T> {
         &mut self,
         additional: usize,
     ) -> Result<(), std::collections::TryReserveError> {
+        if self.capacity() < LARGE_BUFFER / std::mem::size_of::<T>().max(1) {
+            return self.try_reserve(additional);
+        }
         if additional <= self.capacity() - self.len() {
             return Ok(());
         }
