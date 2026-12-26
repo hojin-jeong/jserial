@@ -850,6 +850,38 @@ async function testTcpLoopbackSockets () {
   ser.destroy()
 }
 
+async function testTcpWritePackBufferBound () {
+  const PACK_BUFFER_LIMIT = 4 * 1024 * 1024
+  const ser = new JsonSerializer({ namespace: `tcp-pack-bound-${process.pid}` })
+  const reader = new JsonSerializer()
+  const pair = await openTcpPair()
+  try {
+    // Reading defaultPacker moves this serializer onto the msgpackr path.
+    ser.defaultPacker
+    const clientFs = JsonSerializer.createFrameStream(ser, pair.client)
+    const serverFs = JsonSerializer.createFrameStream(reader, pair.server)
+    let maxBuffer = 0
+    const originalWrite = pair.client._write
+    pair.client._write = function (chunk, encoding, callback) {
+      if (chunk && chunk.buffer) maxBuffer = Math.max(maxBuffer, chunk.buffer.byteLength)
+      return originalWrite.call(this, chunk, encoding, callback)
+    }
+    for (let i = 0; i < 16; i++) {
+      const value = { i, text: `small-${i}` }
+      const pending = serverFs.read()
+      await withTimeout(clientFs.write(value), 5000, `tcp pack bound write ${i}`)
+      const got = await withTimeout(pending, 5000, `tcp pack bound read ${i}`)
+      assert.deepStrictEqual(got, value, `tcp pack bound value ${i}`)
+    }
+    assert.ok(maxBuffer > 0, 'no socket write buffer observed')
+    assert.ok(maxBuffer <= PACK_BUFFER_LIMIT, `socket write buffer grew to ${maxBuffer} bytes`)
+  } finally {
+    await closeTcpPair(pair)
+    ser.destroy()
+    reader.destroy()
+  }
+}
+
 async function testBrowserFrameStream () {
   const ser = new JsonSerializer()
   const { readable, writable } = new TransformStream()
@@ -1454,6 +1486,7 @@ async function main () {
   // A promise that never settles ends the process early, without an error.
   process.exitCode = 1
   await testLz4Simd()
+  await testTcpWritePackBufferBound()
   testBaseFrameProcessor()
   testFrameProcessorIdleCoreReuse()
   testFrameProcessorErrorRecovery()

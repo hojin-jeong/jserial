@@ -1,7 +1,9 @@
 'use strict'
 
 const assert = require('assert')
+const { execFileSync } = require('node:child_process')
 const crypto = require('node:crypto')
+const path = require('node:path')
 const { PassThrough } = require('node:stream')
 const MsgPackr = require('msgpackr')
 const JsonSerializer = require('../lib/jserial')
@@ -218,6 +220,48 @@ const EXTENSION_OPTIONS = [
     ['useRecords:false copyBuffers:true', { useRecords: false, copyBuffers: true }]
 ]
 
+async function checkExtensionPayloadOwnership (PayloadClass, labelPrefix, optionsList, bytesFirst, bytesSecond) {
+    for (const [label, options] of optionsList) {
+        const optionLabel = labelPrefix ? `${labelPrefix} ${label}` : label
+        const ser = new JsonSerializer({ options })
+        try {
+            const frameFirst = ser.serialize(new PayloadClass(bytesFirst))
+            assert.ok(!(frameFirst instanceof Error), `${optionLabel}: first serialize failed (${frameFirst})`)
+            const frameSecond = ser.serialize(new PayloadClass(bytesSecond))
+            assert.ok(!(frameSecond instanceof Error), `${optionLabel}: second serialize failed (${frameSecond})`)
+            const first = ser.deserialize(frameFirst)
+            const second = ser.deserialize(frameSecond)
+            assert.ok(first instanceof PayloadClass, `${optionLabel}: first standalone value`)
+            assert.ok(second instanceof PayloadClass, `${optionLabel}: second standalone value`)
+            assertSameBytes(first.bytes, bytesFirst, `${optionLabel}: first standalone payload`)
+            assertSameBytes(second.bytes, bytesSecond, `${optionLabel}: second standalone payload`)
+        } finally {
+            ser.destroy()
+        }
+
+        const streamSer = new JsonSerializer({ options })
+        const pass = new PassThrough({ highWaterMark: 1024 * 1024 })
+        try {
+            const frames = [
+                Buffer.from(streamSer.serialize(new PayloadClass(bytesFirst))),
+                Buffer.from(streamSer.serialize(new PayloadClass(bytesSecond)))
+            ]
+            const fs = JsonSerializer.createFrameStream(streamSer, pass)
+            const readP = fs.readV(2)
+            pass.write(Buffer.concat(frames))
+            const got = await withTimeout(readP, 5000, `${optionLabel}: FrameStream readV(2)`)
+            assert.strictEqual(got.length, 2, `${optionLabel}: stream frame count`)
+            assert.ok(got[0] instanceof PayloadClass, `${optionLabel}: first streamed value`)
+            assert.ok(got[1] instanceof PayloadClass, `${optionLabel}: second streamed value`)
+            assertSameBytes(got[0].bytes, bytesFirst, `${optionLabel}: first streamed payload`)
+            assertSameBytes(got[1].bytes, bytesSecond, `${optionLabel}: second streamed payload`)
+        } finally {
+            pass.destroy()
+            streamSer.destroy()
+        }
+    }
+}
+
 async function testExtensionPayloadOwnership () {
     JsonSerializer.addExtension({
         Class: StoredExtPayload,
@@ -227,44 +271,38 @@ async function testExtensionPayloadOwnership () {
     })
     const bytesFirst = Buffer.alloc(128, 0x31)
     const bytesSecond = Buffer.alloc(128, 0x72)
-    for (const [label, options] of EXTENSION_OPTIONS) {
-        const ser = new JsonSerializer({ options })
-        try {
-            const frameFirst = ser.serialize(new StoredExtPayload(bytesFirst))
-            assert.ok(!(frameFirst instanceof Error), `${label}: first serialize failed (${frameFirst})`)
-            const frameSecond = ser.serialize(new StoredExtPayload(bytesSecond))
-            assert.ok(!(frameSecond instanceof Error), `${label}: second serialize failed (${frameSecond})`)
-            const first = ser.deserialize(frameFirst)
-            const second = ser.deserialize(frameSecond)
-            assert.ok(first instanceof StoredExtPayload, `${label}: first standalone value`)
-            assert.ok(second instanceof StoredExtPayload, `${label}: second standalone value`)
-            assertSameBytes(first.bytes, bytesFirst, `${label}: first standalone payload`)
-            assertSameBytes(second.bytes, bytesSecond, `${label}: second standalone payload`)
-        } finally {
-            ser.destroy()
-        }
+    await checkExtensionPayloadOwnership(StoredExtPayload, '', EXTENSION_OPTIONS, bytesFirst, bytesSecond)
 
-        const streamSer = new JsonSerializer({ options })
-        const pass = new PassThrough({ highWaterMark: 1024 * 1024 })
-        try {
-            const frames = [
-                Buffer.from(streamSer.serialize(new StoredExtPayload(bytesFirst))),
-                Buffer.from(streamSer.serialize(new StoredExtPayload(bytesSecond)))
-            ]
-            const fs = JsonSerializer.createFrameStream(streamSer, pass)
-            const readP = fs.readV(2)
-            pass.write(Buffer.concat(frames))
-            const got = await withTimeout(readP, 5000, `${label}: FrameStream readV(2)`)
-            assert.strictEqual(got.length, 2, `${label}: stream frame count`)
-            assert.ok(got[0] instanceof StoredExtPayload, `${label}: first streamed value`)
-            assert.ok(got[1] instanceof StoredExtPayload, `${label}: second streamed value`)
-            assertSameBytes(got[0].bytes, bytesFirst, `${label}: first streamed payload`)
-            assertSameBytes(got[1].bytes, bytesSecond, `${label}: second streamed payload`)
-        } finally {
-            pass.destroy()
-            streamSer.destroy()
+    class BothRegisteredPayload {
+        constructor (bytes) {
+            this.bytes = bytes
         }
     }
+    class MsgpackrOnlyPayload {
+        constructor (bytes) {
+            this.bytes = bytes
+        }
+    }
+    const bothExtension = {
+        Class: BothRegisteredPayload,
+        type: 81,
+        pack: (value) => value.bytes,
+        unpack: (bytes) => new BothRegisteredPayload(bytes)
+    }
+    JsonSerializer.addExtension(bothExtension)
+    MsgPackr.addExtension(bothExtension)
+    MsgPackr.addExtension({
+        Class: MsgpackrOnlyPayload,
+        type: 80,
+        pack: (value) => value.bytes,
+        unpack: (bytes) => new MsgpackrOnlyPayload(bytes)
+    })
+    const fallbackOptions = [
+        ['useRecords:false', { useRecords: false }],
+        ['useRecords:false copyBuffers:true', { useRecords: false, copyBuffers: true }]
+    ]
+    await checkExtensionPayloadOwnership(BothRegisteredPayload, 'both', fallbackOptions, bytesFirst, bytesSecond)
+    await checkExtensionPayloadOwnership(MsgpackrOnlyPayload, 'msgpackr-only', fallbackOptions, bytesFirst, bytesSecond)
 }
 
 function testCachedDefaultPacker () {
@@ -282,6 +320,60 @@ function testCachedDefaultPacker () {
         const decoded = other.deserialize(bigFrame)
         assert.ok(decoded && decoded.data && decoded.data.length === (1 << 20), 'other serializer failed to decode the 1 MiB frame')
         assertSameBytes(packed, copy, 'cached defaultPacker.pack() changed after another serializer decoded a 1 MiB frame')
+
+        class DirectPackPayload {
+            constructor (bytes) {
+                this.bytes = bytes
+            }
+        }
+        JsonSerializer.addExtension({
+            Class: DirectPackPayload,
+            type: 82,
+            pack: (value) => value.bytes,
+            unpack: (bytes) => new DirectPackPayload(bytes)
+        })
+        const packDirect = (value, label) => {
+            other.serialize(1)
+            other.serialize(2)
+            const direct = cached.pack(value)
+            assert.ok(direct.length > 0, `${label}: defaultPacker.pack() returned no bytes`)
+            return { direct, copy: Buffer.from(direct) }
+        }
+
+        {
+            const { direct, copy } = packDirect({ envelope: 'serializeTo' }, 'serializeTo')
+            const frame = other.serializeTo(cached, { payload: direct })
+            assert.ok(!(frame instanceof Error), `serializeTo envelope failed (${frame})`)
+            assertSameBytes(direct, copy, 'serializeTo envelope changed defaultPacker.pack() output')
+            const envelope = other.deserializeTo(cached, Buffer.from(frame))
+            assert.ok(envelope && envelope.payload, 'serializeTo envelope missing payload')
+            assertSameBytes(envelope.payload, copy, 'serializeTo envelope payload differs')
+        }
+        {
+            const { direct, copy } = packDirect({ envelope: 'dictionary' }, 'serializeWithDictionary')
+            const frame = other.serializeWithDictionary({ payload: direct })
+            assert.ok(!(frame instanceof Error), `serializeWithDictionary envelope failed (${frame})`)
+            assertSameBytes(direct, copy, 'serializeWithDictionary envelope changed defaultPacker.pack() output')
+            const envelope = other.deserializeWithDictionary(frame)
+            assert.ok(envelope && envelope.payload, 'serializeWithDictionary envelope missing payload')
+            assertSameBytes(envelope.payload, copy, 'serializeWithDictionary envelope payload differs')
+        }
+        {
+            const { direct, copy } = packDirect({ envelope: 'extension' }, 'extension')
+            other.serialize(1)
+            const extensionWriter = new JsonSerializer()
+            try {
+                const bytes = Buffer.alloc(9, 7)
+                const frame = extensionWriter.serialize({ item: new DirectPackPayload(bytes) })
+                assert.ok(!(frame instanceof Error), `extension pack failed (${frame})`)
+                assertSameBytes(direct, copy, 'pack extension changed defaultPacker.pack() output')
+                const decodedExt = extensionWriter.deserialize(frame)
+                assert.ok(decodedExt.item instanceof DirectPackPayload, 'extension value decoded wrong type')
+                assertSameBytes(decodedExt.item.bytes, bytes, 'extension value bytes differ')
+            } finally {
+                extensionWriter.destroy()
+            }
+        }
     } finally {
         owner.destroy()
         other.destroy()
@@ -349,12 +441,132 @@ function testNestedSerializerGetter () {
             b.destroy()
         }
     }
+
+    const nestedA = new JsonSerializer({ options: { useRecords: false } })
+    const nestedB = new JsonSerializer({ options: { useRecords: false } })
+    const PACK_BUFFER_LIMIT = 4 * 1024 * 1024
+    try {
+        for (let i = 0; i < 16; i++) {
+            const frame = nestedA.serialize({
+                id: i,
+                get data () {
+                    const view = nestedB.serializeView({ nested: i })
+                    assert.ok(view && view.buffer, `nested pack #${i}: serializeView returned no view`)
+                    assert.ok(view.buffer.byteLength <= PACK_BUFFER_LIMIT,
+                        `nested pack #${i}: buffer grew to ${view.buffer.byteLength} bytes`)
+                    return Buffer.from(view)
+                }
+            })
+            assert.ok(!(frame instanceof Error), `nested pack #${i}: serialize failed (${frame})`)
+            const outer = decodeValue(nestedA, frame, `nested pack #${i}: outer decode`)
+            assert.strictEqual(outer.id, i, `nested pack #${i}: outer id`)
+            assert.deepStrictEqual(decodeValue(nestedB, Buffer.from(outer.data), `nested pack #${i}: inner decode`), { nested: i }, `nested pack #${i}: inner value`)
+        }
+    } finally {
+        nestedA.destroy()
+        nestedB.destroy()
+    }
+}
+
+function testClassExtensionPrivateType () {
+    class PrivateTypeValue {
+        constructor (bytes) {
+            this.bytes = bytes
+        }
+    }
+    class PrivateTypeCodec {
+        #type = 83
+        get type () { return this.#type }
+        get Class () { return PrivateTypeValue }
+        pack (value) { return value.bytes }
+        unpack (bytes) { return new PrivateTypeValue(bytes) }
+    }
+    JsonSerializer.addExtension(new PrivateTypeCodec())
+    const expected = deterministicBytes(32, 'private-type')
+    for (const [label, options] of [['defaults', undefined], ['useRecords:false', { useRecords: false }]]) {
+        const ser = new JsonSerializer({ options })
+        try {
+            const frame = ser.serialize({ value: new PrivateTypeValue(expected) })
+            assert.ok(!(frame instanceof Error), `${label}: class extension serialize failed (${frame})`)
+            const decoded = ser.deserialize(frame)
+            assert.ok(decoded.value instanceof PrivateTypeValue, `${label}: class extension decoded wrong type`)
+            assertSameBytes(decoded.value.bytes, expected, `${label}: class extension payload`)
+        } finally {
+            ser.destroy()
+        }
+    }
+
+    const rootDir = path.resolve(__dirname, '..')
+    const script = `
+'use strict'
+const assert = require('node:assert/strict')
+const JsonSerializer = require(${JSON.stringify(path.join(rootDir, 'lib/jserial'))})
+const mpPath = require.resolve('msgpackr', { paths: [${JSON.stringify(path.join(rootDir, 'lib'))}] })
+assert.strictEqual(require.cache[mpPath], undefined, 'msgpackr must not be loaded before addExtension')
+class PrivateTypeValue {
+    constructor (bytes) { this.bytes = bytes }
+}
+class PrivateTypeCodec {
+    #type = 83
+    get type () { return this.#type }
+    get Class () { return PrivateTypeValue }
+    pack (value) { return value.bytes }
+    unpack (bytes) { return new PrivateTypeValue(bytes) }
+}
+JsonSerializer.addExtension(new PrivateTypeCodec())
+assert.strictEqual(require.cache[mpPath], undefined, 'addExtension must not load msgpackr')
+const serializer = new JsonSerializer({ options: { useRecords: false } })
+assert.ok(require.cache[mpPath], 'fallback serializer must load msgpackr')
+const bytes = Buffer.alloc(24, 0x5a)
+const frame = serializer.serialize(new PrivateTypeValue(bytes))
+assert.ok(!(frame instanceof Error), 'serialize failed')
+const decoded = serializer.deserialize(Buffer.from(frame))
+assert.ok(decoded instanceof PrivateTypeValue, 'decoded wrong type')
+assert.ok(Buffer.from(decoded.bytes).equals(bytes), 'decoded bytes differ')
+serializer.destroy()
+`
+    execFileSync(process.execPath, ['-e', script], { stdio: 'inherit' })
+}
+
+function testDeserializeToAfterCoreMove () {
+    const ser = new JsonSerializer()
+    const producer = new JsonSerializer()
+    const verifier = new JsonSerializer()
+    const packer = new MsgPackr.Packr()
+    const makeFrame = (value) => Buffer.from(producer.serialize(value))
+    try {
+        const first = makeFrame({ id: 1, text: 'first-value' })
+        const second = makeFrame({ id: 2, text: 'other-value' })
+        const binary = makeFrame({ data: Buffer.alloc(1000, 7) })
+        assert.deepStrictEqual(ser.deserializeTo(packer, first), { id: 1, text: 'first-value' })
+        const held = ser.deserialize(binary)
+        const bigFrame = ser.serialize({
+            held: held.data,
+            rows: Array.from({ length: 60000 }, (_, i) => ({ i, s: `row ${i} ${' '.repeat(40)}` }))
+        })
+        assert.ok(!(bigFrame instanceof Error), `big frame serialize failed (${bigFrame})`)
+        const back = verifier.deserialize(bigFrame)
+        assert.strictEqual(back.rows.length, 60000, 'big frame row count')
+        assertSameBytes(back.held, Buffer.alloc(1000, 7), 'big frame held bytes')
+        assertSameBytes(held.data, Buffer.alloc(1000, 7), 'held view changed after the core moved')
+        assert.deepStrictEqual(ser.deserializeTo(packer, second), { id: 2, text: 'other-value' },
+            'external packer decoded the previous message after the core moved')
+        const third = ser.serializeTo(packer, { id: 3, text: 'third-value' })
+        assert.deepStrictEqual(ser.deserializeTo(packer, third), { id: 3, text: 'third-value' },
+            'external packer decoded the previous message after a nested serializeTo')
+    } finally {
+        ser.destroy()
+        producer.destroy()
+        verifier.destroy()
+    }
 }
 
 ;(async () => {
     await testExtensionPayloadOwnership()
     testCachedDefaultPacker()
     testNestedSerializerGetter()
+    testClassExtensionPrivateType()
+    testDeserializeToAfterCoreMove()
     console.log('SUCCESS')
 })().catch((err) => {
     console.error(err)
