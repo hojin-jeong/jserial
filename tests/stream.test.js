@@ -1399,7 +1399,8 @@ function testForeignSerializerOwnsFrameBytes () {
       assert.strictEqual(got.length, frames.length, `${label} frame count`)
       chunk.fill(0)
       for (let i = 0; i < got.length; i++) {
-        assert.ok(Buffer.from(got[i]).equals(expected[i]), `${label} frame ${i} changed`)
+        assert.ok(Buffer.isBuffer(got[i]), `${label} frame ${i} is not a Buffer`)
+        assert.ok(got[i].equals(expected[i]), `${label} frame ${i} changed`)
       }
     }
     check([frame(1), frame(2), frame(3)], 'several frames')
@@ -1451,18 +1452,110 @@ async function testHeldViewLimitAfterThrow () {
         let threw = false
         let outcome
         try {
-          outcome = serializer[HELD_VIEW]({ get bad () { throw new Error('held boom') } })
+          outcome = serializer[HELD_VIEW]({ get bad () { throw new Error('held boom') } }, serializer.serializeView)
         } catch {
           threw = true
         }
         assert.ok(i < 4 ? threw : outcome === null, `throwing serialization ${i}`)
-        const view = serializer[HELD_VIEW]({ i })
+        const view = serializer[HELD_VIEW]({ i }, serializer.serializeView)
         if (view) held.push(view)
       }
       assert.strictEqual(held.length, 4, 'at most four held views survive throwing serializations')
     } finally {
       for (const view of held) view.release()
       serializer.destroy()
+    }
+  }
+}
+
+// With an explicit copyBuffers a stream decodes with the packer of its serializer,
+// which can hold the record table, and still hands out values that stay intact.
+async function testExplicitCopyUsesSerializerPacker () {
+  for (const copyBuffers of [true, false]) {
+    for (const prepare of ['shared records', 'defaultPacker before', 'defaultPacker after']) {
+      const label = `${prepare}, copyBuffers ${copyBuffers}`
+      const options = prepare === 'shared records' ? { useRecords: true, maxSharedStructures: 32, copyBuffers } : { copyBuffers }
+      const ser = new JsonSerializer({ options, namespace: `own-packer-${process.pid}` })
+      try {
+        const values = () => [{}, { id: 7 }, { id: 8, big: 2n ** 60n }, ...[1, 2, 3].map((i) => ({ id: i, data: deterministicBytes(200, 'own-packer-' + i) }))]
+        const expected = values()
+        if (prepare === 'defaultPacker before') {
+          ser.defaultPacker.int64AsType = 'string'
+          expected[2].big = String(2n ** 60n)
+        }
+        const pt = new PassThrough()
+        const errors = []
+        pt.on('error', (err) => errors.push(err.message))
+        const fs = JsonSerializer.createFrameStream(ser, pt)
+        if (prepare === 'defaultPacker after') assert.ok(ser.defaultPacker)
+        const single = []
+        for (const value of values()) {
+          await fs.write(value)
+          single.push(await withTimeout(fs.read(), 5000, label))
+        }
+        const batch = fs.readV(expected.length)
+        await fs.writeV(values())
+        const joined = await withTimeout(batch, 5000, label)
+        ser.deserialize(ser.serialize({ data: deterministicBytes(2000, 'own-packer-churn') }))
+        assert.deepStrictEqual(errors, [], label)
+        assert.deepStrictEqual(single, expected, `${label}: one frame per chunk`)
+        assert.deepStrictEqual(joined, expected, `${label}: several frames per chunk`)
+        const corrupt = Buffer.from(ser.serialize({ data: deterministicBytes(4096, 'own-packer-corrupt') }))
+        corrupt[10] ^= 0xff
+        assert.throws(() => new BaseFrameProcessor(ser).processChunk(corrupt), /Decompression failed/)
+        assert.strictEqual(ser.defaultPacker.copyBuffers, copyBuffers, `${label}: copyBuffers of the packer changed`)
+        pt.destroy()
+      } finally {
+        ser.destroy()
+      }
+    }
+  }
+}
+
+// A stream must not go around the serializeView() and deserializeView() it was given.
+async function testStreamsUseOverriddenViews () {
+  class Envelope extends JsonSerializer {
+    serialize (value) { return super.serialize({ msg: value }) }
+    serializeView (value) { return super.serializeView({ msg: value }) }
+    deserialize (bytes) { return super.deserialize(bytes).msg }
+    deserializeView (bytes) { return super.deserializeView(bytes).msg }
+  }
+  const patched = (options) => {
+    const ser = new JsonSerializer(options)
+    const { serializeView, deserializeView } = ser
+    ser.serializeView = (value) => serializeView.call(ser, { msg: value })
+    ser.deserializeView = (bytes) => deserializeView.call(ser, bytes).msg
+    return ser
+  }
+  const sent = [1, 2, 3, 4].map((i) => ({ i, data: deterministicBytes(100, 'envelope-' + i) }))
+  const wrapped = sent.map((msg) => ({ msg }))
+  for (const [label, make] of [['subclass', (options) => new Envelope(options)], ['instance', patched]]) {
+    const writer = make({})
+    const plain = new JsonSerializer()
+    const pair = await openTcpPair()
+    try {
+      const out = JsonSerializer.createFrameStream(writer, pair.client)
+      const got = JsonSerializer.createFrameStream(plain, pair.server).readV(4)
+      await out.write(sent[0])
+      await out.writeV([sent[1]])
+      await out.writeV(sent.slice(2))
+      assert.deepStrictEqual(await withTimeout(got, 5000, label), wrapped, `${label}: TCP writes`)
+    } finally {
+      await closeTcpPair(pair)
+      writer.destroy()
+      plain.destroy()
+    }
+    for (const copyBuffers of [true, false]) {
+      const reader = make({ options: { copyBuffers } })
+      try {
+        const frames = wrapped.map((value) => Buffer.from(JsonSerializer.prototype.serialize.call(reader, value)))
+        assert.deepStrictEqual(reader.deserializeView(frames[0]), sent[0], `${label}: deserializeView`)
+        const got = new BaseFrameProcessor(reader).processChunk(Buffer.concat(frames))
+        assert.deepStrictEqual(got, sent, `${label}: several frames per chunk, copyBuffers ${copyBuffers}`)
+        assert.deepStrictEqual(new BaseFrameProcessor(reader).processChunk(frames[3]), [sent[3]], `${label}: one frame per chunk`)
+      } finally {
+        reader.destroy()
+      }
     }
   }
 }
@@ -1511,6 +1604,8 @@ async function main () {
   testForeignSerializerOwnsFrameBytes()
   await testChunkInExtraCoreWhileWriting()
   await testHeldViewLimitAfterThrow()
+  await testExplicitCopyUsesSerializerPacker()
+  await testStreamsUseOverriddenViews()
   await testBrowserFrameStream()
   testBrowserNoBuffer()
   console.log('STREAM TESTS: ALL PASSED')
