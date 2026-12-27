@@ -145,9 +145,9 @@ console.log(deserialized); // { hello: 'world' }
 
 ## Stream Framing
 
-For TCP sockets, WebSockets, or other stream-based communication, use `FrameStream` to handle message framing automatically. `FrameStream` copies decoded binary fields by default. If the serializer already uses msgpackr when the stream is created, the stream always copies decoded binary fields, even with `options.copyBuffers: false`.
+For TCP sockets, WebSockets, or other stream-based communication, use `FrameStream` to handle message framing automatically. `FrameStream` copies decoded binary fields by default. As soon as the serializer uses msgpackr, whether by its options or because `defaultPacker` was read, before or after the stream is created, the stream copies decoded binary fields, even with `options.copyBuffers: false`.
 
-If the serializer uses the default path when the stream is created and `options.copyBuffers` is `false`, `FrameStream` can return a view when a chunk contains exactly one complete frame and no partial frame is buffered. This remains possible if you access `defaultPacker` later. A later decode can overwrite or detach the view. Copy fields you need before more data is decoded. Don't rely on these views in a `readV()` batch, which can span several chunks. Leave copying enabled if you need binary fields to remain valid across chunks.
+Only a serializer on the default path with `options.copyBuffers: false` can still return a view. That happens only when a chunk is exactly one complete frame and no partial frame is buffered. A later decode can overwrite or detach the view. Copy fields you need before more data is decoded. Don't rely on these views in a `readV()` batch, which can span several chunks. Leave copying enabled if you need binary fields to remain valid across chunks.
 
 ### Node.js (Native Streams)
 
