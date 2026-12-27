@@ -6,7 +6,7 @@ const crypto = require('node:crypto')
 const net = require('node:net')
 const path = require('node:path')
 const EventEmitter = require('node:events')
-const { PassThrough } = require('node:stream')
+const { Duplex, PassThrough } = require('node:stream')
 const { isDeepStrictEqual } = require('node:util')
 
 const Core = require('../lib/core')
@@ -15,6 +15,7 @@ const LZ4 = require('../lib/lz4')
 const BaseFrameProcessor = require('../lib/stream')
 const BrowserPlatform = require('../lib/platform/browser')
 const { installExportTrap } = require('./core-helpers')
+const { createDictionaryNamespace, cleanupDictionaryNamespace } = require('./dictionary-cleanup')
 
 // Frames are decoded in the receive core, in the serializer's core or by msgpackr.
 const FRAME_DECODERS = [{}, { copyBuffers: false }, { useRecords: false }]
@@ -775,6 +776,332 @@ async function testNodeBlockFrameStream () {
   }
 }
 
+async function testMsgpackrBlockStreamGetterFailure () {
+  // First failure: the failed pack must not leave a record shape whose
+  // definition never reached the stream.
+  for (const packrOptions of [{ useRecords: true }, { useRecords: false }]) {
+    const label = `msgpackr BlockFrameStream first failure ${JSON.stringify(packrOptions)}`
+    const pt = new PassThrough({ highWaterMark: 1 << 20 })
+    const errors = []
+    pt.on('error', (err) => errors.push(err))
+    const bfs = JsonSerializer.createBlockFrameStream(pt, { blockSize: 4096, flushInterval: 0, packrOptions })
+    const failure = new Error(`first getter failure ${label}`)
+    try {
+      await assert.rejects(
+        bfs.write({ id: 1, get field () { throw failure } }),
+        (err) => err === failure,
+        `${label}: write error`
+      )
+      await bfs.writeV([{ id: 2, field: 'two' }, { id: 3, field: 'three' }])
+      await bfs.flush()
+      const got = await withTimeout(bfs.readV(2), 3000, label)
+      assert.deepStrictEqual(got, [{ id: 2, field: 'two' }, { id: 3, field: 'three' }], label)
+      assert.deepStrictEqual(errors, [], label)
+    } finally {
+      bfs.destroy()
+      pt.destroy()
+    }
+  }
+
+  // Existing queued messages survive both write and writeV failures. A writeV
+  // failure keeps the already packed prefix and drops the failed and later
+  // elements; retries and later messages stay in order across blocks.
+  {
+    const label = 'msgpackr BlockFrameStream queued and partial writeV'
+    const pt = new PassThrough({ highWaterMark: 1 << 20 })
+    const errors = []
+    pt.on('error', (err) => errors.push(err))
+    const bfs = JsonSerializer.createBlockFrameStream(pt, {
+      blockSize: 128,
+      flushInterval: 0,
+      packrOptions: { useRecords: true }
+    })
+    const writeFailure = new Error('queued write getter')
+    const batchFailure = new Error('writeV getter')
+    const queued = [
+      { id: 1, field: 'one' },
+      { id: 2, field: 'two' },
+      { id: 5, field: 'five' },
+      { id: 6, field: 'six' },
+      { id: 7, other: 'seven' }
+    ]
+    const expected = [
+      queued[0],
+      queued[1],
+      { id: 3, field: 'three' },
+      { id: 3, field: 'retried' },
+      queued[2],
+      queued[3],
+      queued[4]
+    ]
+    try {
+      await bfs.write(queued[0])
+      await bfs.write(queued[1])
+      await assert.rejects(
+        bfs.write({ id: 3, get extra () { throw writeFailure } }),
+        (err) => err === writeFailure,
+        `${label}: write error`
+      )
+      await assert.rejects(
+        bfs.writeV([
+          { id: 3, field: 'three' },
+          { id: 4, get extra () { throw batchFailure } },
+          { id: 99, field: 'not queued' }
+        ]),
+        (err) => err === batchFailure,
+        `${label}: writeV error`
+      )
+      await bfs.write({ id: 3, field: 'retried' })
+      await bfs.write(queued[2])
+      await bfs.writeV(queued.slice(3))
+      await bfs.flush()
+      const got = await withTimeout(bfs.readV(expected.length), 3000, label)
+      assert.deepStrictEqual(got, expected, label)
+      assert.deepStrictEqual(errors, [], label)
+    } finally {
+      bfs.destroy()
+      pt.destroy()
+    }
+  }
+
+  // A failed writeV still schedules the flush timer for its successful prefix.
+  {
+    const label = 'msgpackr BlockFrameStream writeV failure flush timer'
+    const pt = new PassThrough({ highWaterMark: 1 << 20 })
+    const errors = []
+    pt.on('error', (err) => errors.push(err))
+    const bfs = JsonSerializer.createBlockFrameStream(pt, {
+      blockSize: 64 * 1024,
+      flushInterval: 15,
+      packrOptions: { useRecords: true }
+    })
+    const failure = new Error('timer getter')
+    try {
+      const pending = bfs.read()
+      await assert.rejects(
+        bfs.writeV([{ id: 1, field: 'timer' }, { id: 2, get field () { throw failure } }]),
+        (err) => err === failure,
+        `${label}: writeV error`
+      )
+      assert.deepStrictEqual(await withTimeout(pending, 2000, label), { id: 1, field: 'timer' }, label)
+      assert.deepStrictEqual(errors, [], label)
+    } finally {
+      bfs.destroy()
+      pt.destroy()
+    }
+  }
+
+  // Seeded shared records stay valid after a failed pack on both write and
+  // writeV, including with separate sender and receiver streams.
+  for (const mode of ['write', 'writeV']) {
+    const label = `msgpackr BlockFrameStream seeded structures ${mode}`
+    const seededStructures = [['id']]
+    const seededOptions = () => ({ useRecords: true, maxSharedStructures: 3, structures: seededStructures })
+    const chunks = []
+    const sendPt = new PassThrough({ highWaterMark: 1 << 20 })
+    sendPt.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    const sender = JsonSerializer.createBlockFrameStream(sendPt, {
+      blockSize: 4096,
+      flushInterval: 0,
+      packrOptions: seededOptions()
+    })
+    const failure = new Error(`${label} getter`)
+    const queued = { id: 1 }
+    const prefix = { id: 3 }
+    const later = { other: 2 }
+    const retry = { id: 4, other: 5 }
+    const expected = mode === 'writeV' ? [queued, prefix, later, retry] : [queued, later, retry]
+    try {
+      await sender.write(queued)
+      const bad = { id: 4, get other () { throw failure } }
+      await assert.rejects(
+        mode === 'write' ? sender.write(bad) : sender.writeV([prefix, bad, { id: 99 }]),
+        (err) => err === failure,
+        `${label}: rejection`
+      )
+      await sender.write(later)
+      await sender.write(retry)
+      await sender.flush()
+    } finally {
+      sender.destroy()
+      sendPt.destroy()
+    }
+    const recvPt = new PassThrough({ highWaterMark: 1 << 20 })
+    const errors = []
+    recvPt.on('error', (err) => errors.push(err))
+    const receiver = JsonSerializer.createBlockFrameStream(recvPt, {
+      blockSize: 4096,
+      flushInterval: 0,
+      packrOptions: seededOptions()
+    })
+    try {
+      const pending = receiver.readV(expected.length)
+      const wire = Buffer.concat(chunks)
+      for (let offset = 0; offset < wire.length; offset += 37) {
+        recvPt.write(wire.subarray(offset, Math.min(offset + 37, wire.length)))
+      }
+      assert.deepStrictEqual(await withTimeout(pending, 3000, label), expected, label)
+      assert.deepStrictEqual(errors, [], label)
+    } finally {
+      receiver.destroy()
+      recvPt.destroy()
+    }
+  }
+
+  // Duplex peers sharing one seeded options object: sequential record state
+  // stays private per stream, so the same nonshared shape round-trips in both
+  // directions before and after a local getter failure, while the inbound
+  // record definition and shared prefix remain usable.
+  for (const method of ['write', 'writeV']) {
+    const label = `msgpackr BlockFrameStream duplex seeded ${method}`
+    const options = {
+      blockSize: 4096,
+      flushInterval: 0,
+      packrOptions: { useRecords: true, structures: [['id']], maxSharedStructures: 1 }
+    }
+    let a
+    let b
+    const open = (getPeer) => {
+      const stream = new Duplex({
+        read () {},
+        write (chunk, encoding, callback) {
+          getPeer().stream.push(Buffer.from(chunk))
+          callback()
+        }
+      })
+      const errors = []
+      stream.on('error', (err) => errors.push(err))
+      const bfs = JsonSerializer.createBlockFrameStream(stream, options)
+      return { stream, bfs, errors }
+    }
+    a = open(() => b)
+    b = open(() => a)
+    const send = async (from, to, value) => {
+      await from.bfs.write(value)
+      await from.bfs.flush()
+      assert.deepStrictEqual(
+        await withTimeout(to.bfs.read(), 3000, label),
+        value,
+        `${label}: ${JSON.stringify(value)}`
+      )
+    }
+    try {
+      await send(a, b, { other: 1 })
+      await send(b, a, { other: 2 })
+
+      const failure = new Error(`${label} getter`)
+      const bad = { get id () { throw failure } }
+      await assert.rejects(
+        method === 'write' ? b.bfs.write(bad) : b.bfs.writeV([bad]),
+        (err) => err === failure,
+        `${label}: rejection`
+      )
+
+      await send(a, b, { other: 3 })
+      await send(b, a, { other: 4 })
+      await send(b, a, { id: 5 })
+      await send(a, b, { id: 6 })
+      assert.deepStrictEqual(a.errors, [], label)
+      assert.deepStrictEqual(b.errors, [], label)
+    } finally {
+      a.bfs.destroy()
+      b.bfs.destroy()
+      a.stream.destroy()
+      b.stream.destroy()
+    }
+  }
+
+  // Independently seeded 40-row tables exercise two-byte shared id slot 32,
+  // where the receiver needs high-byte reader metadata on its private copy.
+  {
+    const label = 'msgpackr BlockFrameStream independent shared slot 32'
+    const makeOptions = () => ({
+      blockSize: 4096,
+      flushInterval: 0,
+      packrOptions: {
+        useRecords: true,
+        maxSharedStructures: 40,
+        structures: Array.from({ length: 40 }, (_, i) => [`k${i}`])
+      }
+    })
+    let a
+    let b
+    const open = (getPeer) => {
+      const stream = new Duplex({
+        read () {},
+        write (chunk, encoding, callback) {
+          getPeer().stream.push(Buffer.from(chunk))
+          callback()
+        }
+      })
+      const errors = []
+      stream.on('error', (err) => errors.push(err))
+      const bfs = JsonSerializer.createBlockFrameStream(stream, makeOptions())
+      return { stream, bfs, errors }
+    }
+    a = open(() => b)
+    b = open(() => a)
+    const send = async (from, to, value) => {
+      await from.bfs.write(value)
+      await from.bfs.flush()
+      assert.deepStrictEqual(
+        await withTimeout(to.bfs.read(), 3000, label),
+        value,
+        `${label}: ${JSON.stringify(value)}`
+      )
+    }
+    try {
+      const failure = new Error(`${label} getter`)
+      await assert.rejects(
+        a.bfs.write({ get k0 () { throw failure } }),
+        (err) => err === failure,
+        `${label}: rejection`
+      )
+      await send(a, b, { k32: 7 })
+      await send(b, a, { k32: 8 })
+      assert.deepStrictEqual(a.errors, [], label)
+      assert.deepStrictEqual(b.errors, [], label)
+    } finally {
+      a.bfs.destroy()
+      b.bfs.destroy()
+      a.stream.destroy()
+      b.stream.destroy()
+    }
+  }
+
+  // A successful prefix that already fills a block is flushed despite the
+  // rejection at the block boundary.
+  {
+    const label = 'msgpackr BlockFrameStream writeV failure block boundary'
+    const pt = new PassThrough({ highWaterMark: 1 << 20 })
+    const errors = []
+    pt.on('error', (err) => errors.push(err))
+    const bfs = JsonSerializer.createBlockFrameStream(pt, {
+      blockSize: 64,
+      flushInterval: 0,
+      packrOptions: { useRecords: true }
+    })
+    const failure = new Error('boundary getter')
+    const firstValue = { id: 1, field: 'b'.repeat(200) }
+    const later = [{ id: 3, field: 'c'.repeat(200) }, { id: 4, field: 'd'.repeat(200) }]
+    try {
+      await assert.rejects(
+        bfs.writeV([firstValue, { id: 2, get field () { throw failure } }]),
+        (err) => err === failure,
+        `${label}: writeV error`
+      )
+      assert.deepStrictEqual(await withTimeout(bfs.read(), 2000, `${label}: first block`), firstValue, label)
+      await bfs.writeV(later)
+      await bfs.flush()
+      assert.deepStrictEqual(await withTimeout(bfs.readV(2), 2000, `${label}: later blocks`), later, label)
+      assert.deepStrictEqual(errors, [], label)
+    } finally {
+      bfs.destroy()
+      pt.destroy()
+    }
+  }
+}
+
 async function testTcpLoopbackSockets () {
   const ser = new JsonSerializer()
 
@@ -922,9 +1249,11 @@ function testBrowserNoBuffer () {
     globalThis.Buffer = undefined
     const JsonSerializer = require(${JSON.stringify(path.join(rootDir, 'lib/jserial'))})
     const BrowserPlatform = require(${JSON.stringify(path.join(rootDir, 'lib/platform/browser'))})
+    const { createDictionaryNamespace, cleanupDictionaryNamespace } = require(${JSON.stringify(path.join(rootDir, 'tests/dictionary-cleanup'))})
 
     ;(async () => {
-      const ser = new JsonSerializer({ namespace: 'no-buf-ns', options: { copyBuffers: true } })
+      const namespace = createDictionaryNamespace('no-buf-ns')
+      const ser = new JsonSerializer({ namespace, options: { copyBuffers: true } })
       const small = { msg: '한글::🧪', arr: [1, 2, 3], bin: new Uint8Array([10, 20, 30]) }
       const big = { id: 99, bin: new Uint8Array(100000).fill(0x5a) }
 
@@ -960,6 +1289,7 @@ function testBrowserNoBuffer () {
       bfs.close()
       await writable.close()
       ser.destroy()
+      cleanupDictionaryNamespace(namespace)
     })().catch((e) => { console.error(e); process.exit(1) })
   `
   execFileSync(process.execPath, ['-e', script], { stdio: 'inherit' })
@@ -1368,7 +1698,7 @@ async function testStreamDecodedBinariesSurviveReuse () {
 }
 
 function testDictionaryFrameInsideDictionaryFrame () {
-  const namespace = `dict-nested-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const namespace = createDictionaryNamespace('dict-nested')
   const writer = new JsonSerializer({ namespace })
   const reader = new JsonSerializer({ namespace })
   try {
@@ -1384,6 +1714,7 @@ function testDictionaryFrameInsideDictionaryFrame () {
   } finally {
     writer.destroy()
     reader.destroy()
+    cleanupDictionaryNamespace(namespace)
   }
 }
 
@@ -1575,7 +1906,7 @@ async function testExtensionsDecodingFrames () {
   class Part { constructor (bytes) { this.bytes = bytes } }
   const AnotherCopy = loadAnotherCopy()
   assert.notStrictEqual(AnotherCopy, JsonSerializer)
-  // Every copy has its own list of extensions.
+  // Copies in one process share extensions; registering on both is harmless.
   for (const Copy of [JsonSerializer, AnotherCopy]) {
     Copy.addExtension({ Class: Part, type: 198, write: (part) => part.bytes, read: (frame) => new Part(decode(frame)) })
   }
@@ -1596,11 +1927,12 @@ async function testExtensionsDecodingFrames () {
   }
   // Every part holds a frame of its bytes.
   const sent = () => values().map(({ id, parts }) => ({ id, parts: parts.map((part) => new Part(inner.serialize(part.bytes))) }))
+  const namespace = createDictionaryNamespace('ext-frames')
   try {
     for (const options of [{}, { copyBuffers: false }, { useRecords: true }, { useRecords: false, copyBuffers: false }]) {
       for (const [name, make] of Object.entries(decoders)) {
         const label = `${name}, ${JSON.stringify(options)}`
-        const ser = new JsonSerializer({ options, namespace: `ext-frames-${process.pid}` })
+        const ser = new JsonSerializer({ options, namespace })
         decode = make(ser)
         try {
           for (const [i, value] of sent().entries()) check(ser.deserialize(ser.serialize(value)), expected[i], `deserialize: ${label}`)
@@ -1631,6 +1963,7 @@ async function testExtensionsDecodingFrames () {
     }
   } finally {
     for (const ser of [inner, foreign, foreignRecords]) ser.destroy()
+    cleanupDictionaryNamespace(namespace)
   }
 }
 
@@ -1819,6 +2152,7 @@ async function main () {
   await testNodeFrameStream()
   await testNodeFrameStreamReuseListener()
   await testNodeBlockFrameStream()
+  await testMsgpackrBlockStreamGetterFailure()
   await testTcpLoopbackSockets()
   await testTcpHeldWriteStallReuse()
   await testTcpDestroyBetweenPendingWrites()

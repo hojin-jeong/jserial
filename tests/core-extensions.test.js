@@ -1,7 +1,10 @@
 'use strict'
 
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
-const { PassThrough, Writable } = require('node:stream')
+const { Duplex, PassThrough, Writable } = require('node:stream')
 const { spawnSync } = require('node:child_process')
 const {
   withTimeout,
@@ -370,6 +373,228 @@ function makeExtValueClass () {
     constructor (fields) {
       if (fields && typeof fields === 'object') Object.assign(this, fields)
     }
+  }
+}
+
+function loadAnotherCandidateCopy () {
+  const dir = path.dirname(CANDIDATE_PATH) + path.sep
+  const cached = Object.entries(require.cache).filter(([key]) => key.startsWith(dir))
+  for (const [key] of cached) delete require.cache[key]
+  try {
+    return require(CANDIDATE_PATH)
+  } finally {
+    for (const [key, module] of cached) require.cache[key] = module
+  }
+}
+
+function createIsolatedCandidateCopy () {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jserial-copy-'))
+  try {
+    const repo = path.resolve(__dirname, '..')
+    fs.cpSync(path.join(repo, 'lib'), path.join(root, 'lib'), { recursive: true })
+    const msgpackr = path.join(root, 'node_modules', 'msgpackr')
+    fs.mkdirSync(path.join(msgpackr, 'dist'), { recursive: true })
+    fs.copyFileSync(path.join(repo, 'node_modules', 'msgpackr', 'package.json'), path.join(msgpackr, 'package.json'))
+    fs.copyFileSync(path.join(repo, 'node_modules', 'msgpackr', 'dist', 'node.cjs'), path.join(msgpackr, 'dist', 'node.cjs'))
+    const file = path.join(root, 'lib', 'jserial.js')
+    return {
+      load () { return require(file) },
+      cleanup () {
+        for (const key of Object.keys(require.cache)) {
+          if (key.startsWith(root + path.sep)) delete require.cache[key]
+        }
+        fs.rmSync(root, { recursive: true, force: true })
+      },
+    }
+  } catch (err) {
+    fs.rmSync(root, { recursive: true, force: true })
+    throw err
+  }
+}
+
+async function exerciseCopyExtension (LibA, LibB, Part, modes = ['core', 'records']) {
+  const pairs = [[LibA, LibB], [LibB, LibA]]
+  const optionList = []
+  if (modes.includes('core')) optionList.push({})
+  if (modes.includes('records')) optionList.push({ useRecords: true })
+  for (const options of optionList) {
+    for (const [WLib, RLib] of pairs) {
+      const writerSer = new WLib({ options })
+      const readerSer = new RLib({ options })
+      const capture = createCapture()
+      const input = new PassThrough({ highWaterMark: 1 << 20 })
+      try {
+        const value = { id: 1, part: new Part('value') }
+        const frame = writerSer.serialize(value)
+        assert.ok(!(frame instanceof Error), frame && frame.message)
+        assert.deepStrictEqual(readerSer.deserialize(frame), value)
+        const writer = WLib.createFrameStream(writerSer, capture.sink)
+        const reader = RLib.createFrameStream(readerSer, input)
+        const pending = reader.read()
+        await withTimeout(writer.write(value), CANDIDATE_TIMEOUT, 'FrameStream write')
+        feed(input, capture.take())
+        assert.deepStrictEqual(await withTimeout(pending, CANDIDATE_TIMEOUT, 'FrameStream read'), value)
+      } finally {
+        writerSer.destroy()
+        readerSer.destroy()
+        capture.sink.destroy()
+        input.destroy()
+      }
+    }
+  }
+  const blockOptionsList = []
+  if (modes.includes('core')) blockOptionsList.push(BLOCK_OPTIONS)
+  if (modes.includes('records')) blockOptionsList.push({ ...BLOCK_OPTIONS, packrOptions: { useRecords: true } })
+  for (const blockOptions of blockOptionsList) {
+    for (const [WLib, RLib] of pairs) {
+      const capture = createCapture()
+      const input = new PassThrough({ highWaterMark: 1 << 20 })
+      const writer = WLib.createBlockFrameStream(capture.sink, blockOptions)
+      const reader = RLib.createBlockFrameStream(input, blockOptions)
+      try {
+        const value = { id: 2, part: new Part('block') }
+        const pending = reader.read()
+        await withTimeout(writer.write(value), CANDIDATE_TIMEOUT, 'BlockFrameStream write')
+        await withTimeout(writer.flush(), CANDIDATE_TIMEOUT, 'BlockFrameStream flush')
+        feed(input, capture.take())
+        assert.deepStrictEqual(await withTimeout(pending, CANDIDATE_TIMEOUT, 'BlockFrameStream read'), value)
+      } finally {
+        writer.destroy()
+        reader.destroy()
+        capture.sink.destroy()
+        input.destroy()
+      }
+    }
+  }
+}
+
+async function exerciseSeededDuplexCopy (LibA, LibB, Part) {
+  const options = {
+    blockSize: 1 << 20,
+    flushInterval: 0,
+    packrOptions: {
+      useRecords: true,
+      structures: [['id']],
+      maxSharedStructures: 1,
+    },
+  }
+  let a
+  let b
+  const open = (Lib, getPeer) => {
+    const stream = new Duplex({
+      read () {},
+      write (chunk, _encoding, callback) {
+        getPeer().stream.push(chunk)
+        callback()
+      },
+    })
+    const errors = []
+    stream.on('error', (err) => errors.push(err))
+    const bfs = Lib.createBlockFrameStream(stream, options)
+    return { stream, bfs, errors }
+  }
+  a = open(LibA, () => b)
+  b = open(LibB, () => a)
+  const send = async (from, to, value) => {
+    await withTimeout(from.bfs.write(value), CANDIDATE_TIMEOUT, 'seeded duplex write')
+    await withTimeout(from.bfs.flush(), CANDIDATE_TIMEOUT, 'seeded duplex flush')
+    assert.deepStrictEqual(
+      await withTimeout(to.bfs.read(), CANDIDATE_TIMEOUT, 'seeded duplex read'),
+      value,
+    )
+  }
+  try {
+    await send(a, b, { id: 1 })
+    await send(b, a, { id: new Part('reply') })
+    const failure = new Error('seeded duplex getter')
+    await assert.rejects(
+      b.bfs.write({ get id () { throw failure } }),
+      (err) => err === failure,
+      'seeded duplex rejection',
+    )
+    await send(a, b, { id: new Part('after rejection') })
+    await send(b, a, { id: 2 })
+    assert.deepStrictEqual(a.errors, [], 'seeded duplex A errors')
+    assert.deepStrictEqual(b.errors, [], 'seeded duplex B errors')
+  } finally {
+    a.bfs.destroy()
+    b.bfs.destroy()
+    a.stream.destroy()
+    b.stream.destroy()
+  }
+}
+
+async function runDuplicateCopyExtension (def, ctx) {
+  const { New, report } = ctx
+  let isolated = null
+  try {
+    class LazyPart { constructor (text) { this.text = text } }
+    assert.equal(hasMsgpackrLoaded(), false, 'msgpackr loaded before registering')
+    New.addExtension({
+      Class: LazyPart,
+      type: 55,
+      write: (value) => value.text,
+      read: (text) => new LazyPart(text),
+    })
+    assert.equal(hasMsgpackrLoaded(), false, 'addExtension loaded msgpackr')
+    const CopyB = loadAnotherCandidateCopy()
+    assert.notEqual(CopyB, New, 'second copy returned the same constructor')
+    assert.equal(hasMsgpackrLoaded(), false, 'loading a copy loaded msgpackr')
+    await exerciseCopyExtension(New, CopyB, LazyPart, ['core'])
+    assert.equal(hasMsgpackrLoaded(), false, 'core paths loaded msgpackr')
+
+    class LoadedPart { constructor (text) { this.text = text } }
+    const seed = new CopyB({ options: { useRecords: true } })
+    try {
+      const frame = seed.serialize({ seed: 1 })
+      assert.ok(!(frame instanceof Error), frame && frame.message)
+    } finally {
+      seed.destroy()
+    }
+    assert.equal(hasMsgpackrLoaded(), true, 'msgpackr was not loaded')
+    New.addExtension({
+      Class: LoadedPart,
+      type: 56,
+      write: (value) => value.text,
+      read: (text) => new LoadedPart(text),
+    })
+    const writerB = new CopyB({ options: { useRecords: true } })
+    const readerB = new CopyB({ options: { useRecords: true } })
+    try {
+      const value = { id: 1, part: new LoadedPart('late') }
+      assert.deepStrictEqual(readerB.deserialize(writerB.serialize(value)), value)
+    } finally {
+      writerB.destroy()
+      readerB.destroy()
+    }
+    await exerciseCopyExtension(New, CopyB, LoadedPart)
+    await exerciseCopyExtension(New, CopyB, LazyPart, ['records'])
+
+    class SeparatePart { constructor (text) { this.text = text } }
+    isolated = createIsolatedCandidateCopy()
+    const Isolated = isolated.load()
+    assert.notEqual(Isolated, New, 'isolated copy returned the same constructor')
+    assert.notEqual(Isolated, CopyB, 'isolated copy returned the other copy')
+    const seedIsolated = new Isolated({ options: { useRecords: true } })
+    try {
+      const frame = seedIsolated.serialize({ seed: 2 })
+      assert.ok(!(frame instanceof Error), frame && frame.message)
+    } finally {
+      seedIsolated.destroy()
+    }
+    New.addExtension({
+      Class: SeparatePart,
+      type: 57,
+      write: (value) => value.text,
+      read: (text) => new SeparatePart(text),
+    })
+    await exerciseCopyExtension(New, Isolated, SeparatePart)
+    await exerciseSeededDuplexCopy(New, Isolated, SeparatePart)
+    report.check(`${def.id} both copies`, true, '')
+  } catch (err) {
+    report.fail(def.id, `${err && err.name ? err.name : 'Error'}: ${err && err.message ? err.message : String(err)}`)
+  } finally {
+    if (isolated) isolated.cleanup()
   }
 }
 
@@ -917,6 +1142,7 @@ const DEFINITIONS = [
   { id: 'new-pack-undefined', kind: 'new-pack-undefined', candidateOnly: true },
   { id: 'new-unpack-readat', kind: 'new-unpack-readat', candidateOnly: true },
   { id: 'new-write-no-pack-no-msgpackr', kind: 'new-write-no-pack-no-msgpackr', candidateOnly: true },
+  { id: 'duplicate-copy-extension', kind: 'duplicate-copy', candidateOnly: true },
   { id: 'date-extension', kind: 'date-extension' },
 ]
 
@@ -1021,6 +1247,8 @@ async function childMain (definitionId) {
       await runNewUnpackReadAt(def, ctx)
     } else if (def.kind === 'new-write-no-pack-no-msgpackr') {
       await runNewWriteNoPackNoMsgpackr(def, ctx)
+    } else if (def.kind === 'duplicate-copy') {
+      await runDuplicateCopyExtension(def, ctx)
     } else if (def.kind === 'date-extension') {
       await runDateExtension(def, ctx)
     } else {

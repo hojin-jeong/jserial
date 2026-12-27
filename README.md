@@ -115,6 +115,8 @@ console.log(result instanceof CustomClass, result.customData); // true { hello: 
 
 Register the same extension on both sides. `write` returns a value for jserial to serialize, and `read` receives that value. Use `pack` and `unpack` instead to work with a custom byte payload. On the default path, `unpack` receives the payload bytes as its first argument; its second argument, `readAt`, throws if called.
 
+Copies of this version loaded in the same JavaScript realm (for example, two module paths in one Node.js process) share one extension list, including through their own msgpackr dependencies. Registering an extension on one copy makes it available to the other copies, and registering the same extension again on another copy is harmless. Separate workers or worker threads have their own realm and need their own registration. A 0.2.8 copy in the same realm does not share this registry.
+
 ### When msgpackr loads
 
 The default serializer, dictionaries, and streams don't load `msgpackr`. It loads when you:
@@ -218,6 +220,8 @@ If a received block decompresses but contains invalid MessagePack, the underlyin
 A block is skipped without an error when its decompressed length or its compressed length is above 64 MiB (67,108,864 bytes). The writer does not check this and reports success. A block is sent once it reaches `blockSize`, but one `write()` value, and all the values of one `writeV()` call, always go into the same block, even when they are larger than `blockSize`. Two 40 MB values sent with one `writeV()` therefore form one 80 MB block, which the reader skips. The reader then looks for the next block header inside the skipped data, so the messages in that block and the messages after it can be lost. Keep each value, and each `writeV()` call in total, well below 64 MiB. jserial 0.2.8 has the same limit.
 
 If an automatic flush (see `flushInterval`) fails while encoding or compressing a block, the error is not thrown from the timer, and the messages buffered in that block are discarded. The next `write()`, `writeV()`, or `flush()` rejects with the error once. For `write()` and `writeV()`, the value was not buffered, so send it again. Later calls continue normally.
+
+If serializing a value fails, for example because a getter throws, the returned Promise rejects with that error. `write()` does not queue the failed value, and messages already queued keep their order. `writeV()` stops at the failing element: values before it stay queued, the failing value and later values in that call are not queued, and later writes follow the queued values in order.
 
 **Wire format**: `[4B decompressed_len (LE)][4B compressed_len (LE)][LZ4(sequential msgpack...)]`
 

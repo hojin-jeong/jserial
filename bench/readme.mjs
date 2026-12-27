@@ -18,6 +18,7 @@ const scriptPath = fileURLToPath(import.meta.url)
 const scriptDir = dirname(scriptPath)
 const candidateJserialPath = resolve(scriptDir, '../lib/jserial.js')
 const candidateLz4Path = resolve(scriptDir, '../lib/lz4.js')
+const { createDictionaryNamespace, cleanupDictionaryNamespace } = require(resolve(scriptDir, '../tests/dictionary-cleanup.js'))
 
 const RECORD_COUNT = 2450
 const STREAM_MESSAGE_COUNT = 1000
@@ -683,23 +684,42 @@ function keysetsReadPair(ctx, keyCount, perFrame) {
 function dictionaryUniquePair(ctx) {
     const value = new Array(300)
     for (let i = 0; i < 300; i++) value[i] = { ['only' + i]: i, b: 1 }
-    const baseSerializer = new ctx.Base({ namespace: `bench-dict-base-${process.pid}` })
-    const candSerializer = new ctx.Cand({ namespace: `bench-dict-cand-${process.pid}` })
-    const baseFrame = Buffer.from(baseSerializer.serializeWithDictionary(value))
-    const candFrame = Buffer.from(candSerializer.serializeWithDictionary(value))
-    assert.deepStrictEqual(baseSerializer.deserializeWithDictionary(baseFrame), value)
-    assert.deepStrictEqual(candSerializer.deserializeWithDictionary(candFrame), value)
-    const crossReader = new ctx.Base({ namespace: `bench-dict-cand-${process.pid}` })
-    assert.deepStrictEqual(crossReader.deserializeWithDictionary(candFrame), value)
-    crossReader.destroy()
-    const makeOperation = (serializer) => () => serializer.serializeWithDictionary(value)
-    return {
-        base: makeTimer(makeOperation(baseSerializer)),
-        cand: makeTimer(makeOperation(candSerializer)),
-        cleanup() {
-            baseSerializer.destroy()
-            candSerializer.destroy()
+    const baseNamespace = createDictionaryNamespace('bench-dict-base')
+    const candNamespace = createDictionaryNamespace('bench-dict-cand')
+    let baseSerializer = null
+    let candSerializer = null
+    let crossReader = null
+    const cleanup = () => {
+        try {
+            if (baseSerializer) baseSerializer.destroy()
+            if (candSerializer) candSerializer.destroy()
+            if (crossReader) crossReader.destroy()
+        } finally {
+            baseSerializer = candSerializer = crossReader = null
+            cleanupDictionaryNamespace(baseNamespace)
+            cleanupDictionaryNamespace(candNamespace)
         }
+    }
+    try {
+        baseSerializer = new ctx.Base({ namespace: baseNamespace })
+        candSerializer = new ctx.Cand({ namespace: candNamespace })
+        const baseFrame = Buffer.from(baseSerializer.serializeWithDictionary(value))
+        const candFrame = Buffer.from(candSerializer.serializeWithDictionary(value))
+        assert.deepStrictEqual(baseSerializer.deserializeWithDictionary(baseFrame), value)
+        assert.deepStrictEqual(candSerializer.deserializeWithDictionary(candFrame), value)
+        crossReader = new ctx.Base({ namespace: candNamespace })
+        assert.deepStrictEqual(crossReader.deserializeWithDictionary(candFrame), value)
+        crossReader.destroy()
+        crossReader = null
+        const makeOperation = (serializer) => () => serializer.serializeWithDictionary(value)
+        return {
+            base: makeTimer(makeOperation(baseSerializer)),
+            cand: makeTimer(makeOperation(candSerializer)),
+            cleanup
+        }
+    } catch (err) {
+        cleanup()
+        throw err
     }
 }
 
