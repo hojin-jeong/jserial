@@ -1512,6 +1512,49 @@ async function testExplicitCopyUsesSerializerPacker () {
   }
 }
 
+// deserializeView() of a subclass can select msgpackr itself and can use the
+// methods of the Buffer that Node streams deliver.
+async function testOverriddenViewInspectsFrame () {
+  class Reader extends JsonSerializer {
+    deserializeView (bytes) {
+      if (bytes.readUIntBE(2, bytes[0]) > 4096) throw new Error('too large')
+      this.defaultPacker.int64AsType = 'string'
+      return super.deserializeView(bytes)
+    }
+  }
+  const values = () => [1, 2, 3].map((i) => ({ id: 2n ** 60n + BigInt(i), data: deterministicBytes(100, 'inspect-' + i) }))
+  const expected = values().map((value) => ({ ...value, id: String(value.id) }))
+  const plain = new JsonSerializer()
+  const frames = values().map((value) => Buffer.from(plain.serialize(value)))
+  try {
+    for (const copyBuffers of [true, false]) {
+      const read = async (label, feed) => {
+        const ser = new Reader({ options: { copyBuffers } })
+        const pt = new PassThrough()
+        const errors = []
+        pt.on('error', (err) => errors.push(err.message))
+        try {
+          const got = JsonSerializer.createFrameStream(ser, pt).readV(3)
+          feed(pt)
+          assert.deepStrictEqual([await withTimeout(got, 5000, label), errors], [expected, []], `${label}, copyBuffers ${copyBuffers}`)
+          assert.strictEqual(ser.defaultPacker.copyBuffers, copyBuffers, `${label}: copyBuffers of the packer changed`)
+        } finally {
+          pt.destroy()
+          ser.destroy()
+        }
+      }
+      await read('one chunk', (pt) => pt.write(Buffer.concat(frames)))
+      await read('one chunk per frame', (pt) => frames.forEach((frame) => pt.write(frame)))
+      await read('split frames', (pt) => {
+        const all = Buffer.concat(frames)
+        for (let i = 0; i < all.length; i += 9) pt.write(all.subarray(i, i + 9))
+      })
+    }
+  } finally {
+    plain.destroy()
+  }
+}
+
 // A stream must not go around the serializeView() and deserializeView() it was given.
 async function testStreamsUseOverriddenViews () {
   class Envelope extends JsonSerializer {
@@ -1606,6 +1649,7 @@ async function main () {
   await testHeldViewLimitAfterThrow()
   await testExplicitCopyUsesSerializerPacker()
   await testStreamsUseOverriddenViews()
+  await testOverriddenViewInspectsFrame()
   await testBrowserFrameStream()
   testBrowserNoBuffer()
   console.log('STREAM TESTS: ALL PASSED')
