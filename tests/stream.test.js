@@ -1555,20 +1555,43 @@ async function testOverriddenViewInspectsFrame () {
   }
 }
 
+// Another copy of the package in this process, as when a dependency brings its own.
+function loadAnotherCopy () {
+  const file = require.resolve('../lib/jserial')
+  const cached = Object.entries(require.cache).filter(([key]) => key.startsWith(path.dirname(file) + path.sep))
+  for (const [key] of cached) delete require.cache[key]
+  try {
+    return require(file)
+  } finally {
+    for (const [key, module] of cached) require.cache[key] = module
+  }
+}
+
 // Extensions can decode embedded frames themselves. The library calls them several
 // times per value and per chunk, so one result must survive the next one.
 async function testExtensionsDecodingFrames () {
   const { Packr, Unpackr } = Core.loadMsgPackr()
   let decode
   class Part { constructor (bytes) { this.bytes = bytes } }
-  JsonSerializer.addExtension({ Class: Part, type: 198, write: (part) => part.bytes, read: (frame) => new Part(decode(frame)) })
+  const AnotherCopy = loadAnotherCopy()
+  assert.notStrictEqual(AnotherCopy, JsonSerializer)
+  // Every copy has its own list of extensions.
+  for (const Copy of [JsonSerializer, AnotherCopy]) {
+    Copy.addExtension({ Class: Part, type: 198, write: (part) => part.bytes, read: (frame) => new Part(decode(frame)) })
+  }
   const values = () => [1, 2].map((id) => ({ id, parts: [3, 40000].map((size) => new Part(deterministicBytes(size, `part-${id}-${size}`))) }))
   const expected = values()
+  // Not deepStrictEqual: printing the difference of these binaries takes gigabytes.
+  const check = (got, want, label) => assert.ok(isDeepStrictEqual(got, want), label)
   const inner = new JsonSerializer()
+  const foreign = new AnotherCopy()
+  const foreignRecords = new AnotherCopy({ options: { useRecords: true } })
   const frozen = Object.freeze(new Unpackr({ useRecords: false }))
   const decoders = {
     'the same serializer': (ser) => (frame) => ser.deserialize(frame),
     'another serializer': () => (frame) => inner.deserialize(frame),
+    'another copy of the package': () => (frame) => foreign.deserialize(frame),
+    'another copy with msgpackr': () => (frame) => foreignRecords.deserialize(frame),
     'a frozen Unpackr': (ser) => (frame) => ser.deserializeTo(frozen, frame)
   }
   // Every part holds a frame of its bytes.
@@ -1580,13 +1603,14 @@ async function testExtensionsDecodingFrames () {
         const ser = new JsonSerializer({ options, namespace: `ext-frames-${process.pid}` })
         decode = make(ser)
         try {
-          for (const [i, value] of sent().entries()) assert.deepStrictEqual(ser.deserialize(ser.serialize(value)), expected[i], `deserialize: ${label}`)
+          for (const [i, value] of sent().entries()) check(ser.deserialize(ser.serialize(value)), expected[i], `deserialize: ${label}`)
           const dictionary = ser.serializeWithDictionary(sent()[0])
-          assert.deepStrictEqual(ser.deserializeWithDictionary(dictionary), expected[0], `deserializeWithDictionary: ${label}`)
+          check(ser.deserializeWithDictionary(dictionary), expected[0], `deserializeWithDictionary: ${label}`)
           const packr = new Packr({ useRecords: false })
-          assert.deepStrictEqual(ser.deserializeTo(packr, ser.serializeTo(packr, sent()[0])), expected[0], `deserializeTo: ${label}`)
+          check(ser.deserializeTo(packr, ser.serializeTo(packr, sent()[0])), expected[0], `deserializeTo: ${label}`)
           const streams = {
             FrameStream: (pt) => JsonSerializer.createFrameStream(ser, pt),
+            'FrameStream of another copy': (pt) => AnotherCopy.createFrameStream(ser, pt),
             BlockFrameStream: (pt) => JsonSerializer.createBlockFrameStream(pt),
             'BlockFrameStream with msgpackr': (pt) => JsonSerializer.createBlockFrameStream(pt, { packrOptions: { useRecords: true } })
           }
@@ -1596,7 +1620,7 @@ async function testExtensionsDecodingFrames () {
             const got = fs.readV(2)
             await fs.writeV(sent())
             if (fs.flush) await fs.flush()
-            assert.deepStrictEqual(await withTimeout(got, 5000, `${stream}: ${label}`), expected, `${stream}: ${label}`)
+            check(await withTimeout(got, 5000, `${stream}: ${label}`), expected, `${stream}: ${label}`)
             fs.destroy?.()
             pt.destroy()
           }
@@ -1606,7 +1630,67 @@ async function testExtensionsDecodingFrames () {
       }
     }
   } finally {
-    inner.destroy()
+    for (const ser of [inner, foreign, foreignRecords]) ser.destroy()
+  }
+}
+
+// Getters and extensions can serialize while msgpackr packs the value around them,
+// also with another copy of the package. Both share the pack target of msgpackr.
+function testSerializingWhileMsgpackrPacks () {
+  const { unpack } = Core.loadMsgPackr()
+  const AnotherCopy = loadAnotherCopy()
+  let inner
+  class Allocated { constructor (value) { this.value = value } }
+  class Packed { constructor (value) { this.value = value } }
+  JsonSerializer.addExtension({
+    Class: Allocated,
+    type: 196,
+    pack ({ value }, allocateForWrite) {
+      const frame = inner.serialize(value)
+      if (value === 'fail') throw new Error('extension failed')
+      const { target, position } = allocateForWrite(6 + frame.length)
+      target[position] = 0xc9
+      target.writeUInt32BE(frame.length, position + 1)
+      target[position + 5] = 196
+      target.set(frame, position + 6)
+    },
+    unpack: (frame) => new Allocated(inner.deserialize(frame))
+  })
+  JsonSerializer.addExtension({
+    Class: Packed,
+    type: 197,
+    write ({ value }) { return this.pack({ before: 1, get frame () { return inner.serialize(value) }, after: 2 }) },
+    read (bytes) {
+      const { before, frame, after } = unpack(bytes)
+      assert.deepStrictEqual([before, after], [1, 2])
+      return new Packed(inner.deserialize(frame))
+    }
+  })
+  for (const options of [{}, { useRecords: true }, { useRecords: false }]) {
+    for (const [name, Inner] of [['the same copy', JsonSerializer], ['another copy', AnotherCopy]]) {
+      for (const innerOptions of [{}, { useRecords: true }]) {
+        const label = `${JSON.stringify(options)}, ${JSON.stringify(innerOptions)} of ${name}`
+        const ser = new JsonSerializer({ options })
+        inner = new Inner({ options: innerOptions })
+        try {
+          for (const size of [3, 3, 40000, 3]) {
+            const text = 'x'.repeat(size)
+            const got = ser.deserialize(ser.serialize({ before: 1, get frame () { return inner.serialize(text) }, after: 2 }))
+            assert.deepStrictEqual({ ...got, frame: inner.deserialize(Buffer.from(got.frame)) }, { before: 1, frame: text, after: 2 }, `getter: ${label}`)
+            for (const Class of [Allocated, Packed]) {
+              const value = [new Class(text), 'between', new Class([text, 1])]
+              assert.deepStrictEqual(ser.deserialize(ser.serialize(value)), value, `${Class.name}: ${label}`)
+              // The value itself, so msgpackr starts with the extension.
+              assert.deepStrictEqual(ser.deserialize(ser.serialize(value[0])), value[0], `${Class.name} alone: ${label}`)
+            }
+            assert.throws(() => ser.serialize([new Allocated('fail')]), /extension failed/, label)
+          }
+        } finally {
+          ser.destroy()
+          inner.destroy()
+        }
+      }
+    }
   }
 }
 
@@ -1752,6 +1836,7 @@ async function main () {
   await testStreamsUseOverriddenViews()
   await testOverriddenViewInspectsFrame()
   await testExtensionsDecodingFrames()
+  testSerializingWhileMsgpackrPacks()
   await testOverriddenViewDecodesElsewhere()
   await testBrowserFrameStream()
   testBrowserNoBuffer()
