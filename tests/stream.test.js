@@ -1555,6 +1555,107 @@ async function testOverriddenViewInspectsFrame () {
   }
 }
 
+// Extensions can decode embedded frames themselves. The library calls them several
+// times per value and per chunk, so one result must survive the next one.
+async function testExtensionsDecodingFrames () {
+  const { Packr, Unpackr } = Core.loadMsgPackr()
+  let decode
+  class Part { constructor (bytes) { this.bytes = bytes } }
+  JsonSerializer.addExtension({ Class: Part, type: 198, write: (part) => part.bytes, read: (frame) => new Part(decode(frame)) })
+  const values = () => [1, 2].map((id) => ({ id, parts: [3, 40000].map((size) => new Part(deterministicBytes(size, `part-${id}-${size}`))) }))
+  const expected = values()
+  const inner = new JsonSerializer()
+  const frozen = Object.freeze(new Unpackr({ useRecords: false }))
+  const decoders = {
+    'the same serializer': (ser) => (frame) => ser.deserialize(frame),
+    'another serializer': () => (frame) => inner.deserialize(frame),
+    'a frozen Unpackr': (ser) => (frame) => ser.deserializeTo(frozen, frame)
+  }
+  // Every part holds a frame of its bytes.
+  const sent = () => values().map(({ id, parts }) => ({ id, parts: parts.map((part) => new Part(inner.serialize(part.bytes))) }))
+  try {
+    for (const options of [{}, { copyBuffers: false }, { useRecords: true }, { useRecords: false, copyBuffers: false }]) {
+      for (const [name, make] of Object.entries(decoders)) {
+        const label = `${name}, ${JSON.stringify(options)}`
+        const ser = new JsonSerializer({ options, namespace: `ext-frames-${process.pid}` })
+        decode = make(ser)
+        try {
+          for (const [i, value] of sent().entries()) assert.deepStrictEqual(ser.deserialize(ser.serialize(value)), expected[i], `deserialize: ${label}`)
+          const dictionary = ser.serializeWithDictionary(sent()[0])
+          assert.deepStrictEqual(ser.deserializeWithDictionary(dictionary), expected[0], `deserializeWithDictionary: ${label}`)
+          const packr = new Packr({ useRecords: false })
+          assert.deepStrictEqual(ser.deserializeTo(packr, ser.serializeTo(packr, sent()[0])), expected[0], `deserializeTo: ${label}`)
+          const streams = {
+            FrameStream: (pt) => JsonSerializer.createFrameStream(ser, pt),
+            BlockFrameStream: (pt) => JsonSerializer.createBlockFrameStream(pt),
+            'BlockFrameStream with msgpackr': (pt) => JsonSerializer.createBlockFrameStream(pt, { packrOptions: { useRecords: true } })
+          }
+          for (const [stream, create] of Object.entries(streams)) {
+            const pt = new PassThrough({ highWaterMark: 1 << 20 })
+            const fs = create(pt)
+            const got = fs.readV(2)
+            await fs.writeV(sent())
+            if (fs.flush) await fs.flush()
+            assert.deepStrictEqual(await withTimeout(got, 5000, `${stream}: ${label}`), expected, `${stream}: ${label}`)
+            fs.destroy?.()
+            pt.destroy()
+          }
+        } finally {
+          ser.destroy()
+        }
+      }
+    }
+  } finally {
+    inner.destroy()
+  }
+}
+
+// deserializeView() can decode with any serializer and any Unpackr. A stream must
+// keep the values apart without changing the settings of an Unpackr it was not given.
+async function testOverriddenViewDecodesElsewhere () {
+  const { Unpackr } = Core.loadMsgPackr()
+  const options = { useRecords: false, int64AsType: 'string' }
+  const copying = new Unpackr({ ...options, copyBuffers: true })
+  const viewing = new Unpackr(options)
+  const settings = () => [copying, viewing].map((unpackr) => Object.entries(unpackr))
+  const before = settings()
+  const other = new JsonSerializer({ options })
+  const decoders = {
+    'copying Unpackr': (ser, frame) => ser.deserializeTo(copying, frame),
+    'Unpackr that returns views': (ser, frame) => ser.deserializeTo(viewing, frame),
+    'frozen copying Unpackr': (ser, frame) => ser.deserializeTo(Object.freeze(new Unpackr({ ...options, copyBuffers: true })), frame),
+    'frozen Unpackr that returns views': (ser, frame) => ser.deserializeTo(Object.freeze(new Unpackr(options)), frame),
+    'another serializer': (ser, frame) => other.deserialize(frame)
+  }
+  const values = () => [1, 2, 3].map((i) => ({ id: 2n ** 60n + BigInt(i), data: deterministicBytes(100, 'elsewhere-' + i) }))
+  const expected = values().map((value) => ({ ...value, id: String(value.id) }))
+  const plain = new JsonSerializer()
+  const frames = values().map((value) => Buffer.from(plain.serialize(value)))
+  try {
+    for (const streamOptions of [{}, { copyBuffers: true }, { copyBuffers: false }]) {
+      for (const [name, decode] of Object.entries(decoders)) {
+        const ser = new JsonSerializer({ options: streamOptions })
+        class Reader extends JsonSerializer {
+          deserializeView (frame) { return decode(this, frame) }
+        }
+        const readers = { wrapper: { deserializeView: (frame) => decode(ser, frame) } }
+        if (streamOptions.copyBuffers !== undefined) readers.subclass = new Reader({ options: streamOptions })
+        for (const [kind, reader] of Object.entries(readers)) {
+          const label = `${kind}, ${name}, ${JSON.stringify(streamOptions)}`
+          assert.deepStrictEqual(new BaseFrameProcessor(reader).processChunk(Buffer.concat(frames)), expected, `one chunk: ${label}`)
+          const processor = new BaseFrameProcessor(reader)
+          const got = frames.flatMap((frame) => processor.processChunk(frame))
+          assert.deepStrictEqual(got, expected, `one chunk per frame: ${label}`)
+        }
+      }
+    }
+    assert.deepStrictEqual(settings(), before, 'settings of the Unpackr changed')
+  } finally {
+    plain.destroy()
+    other.destroy()
+  }
+}
+
 // A stream must not go around the serializeView() and deserializeView() it was given.
 async function testStreamsUseOverriddenViews () {
   class Envelope extends JsonSerializer {
@@ -1650,6 +1751,8 @@ async function main () {
   await testExplicitCopyUsesSerializerPacker()
   await testStreamsUseOverriddenViews()
   await testOverriddenViewInspectsFrame()
+  await testExtensionsDecodingFrames()
+  await testOverriddenViewDecodesElsewhere()
   await testBrowserFrameStream()
   testBrowserNoBuffer()
   console.log('STREAM TESTS: ALL PASSED')
